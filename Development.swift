@@ -1,5 +1,24 @@
 import Foundation
 
+struct DevProgress: Codable, Equatable, Sendable {
+    let seq: Int
+    let phase: String
+    let message: String
+    let updatedAt: Date
+
+    static let phases = ["developing", "testing", "waiting_approval", "publishing", "network_issue"]
+
+    func validate() throws {
+        guard seq > 0, Self.phases.contains(phase),
+              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              message.utf8.count <= 240,
+              message.rangeOfCharacter(from: .newlines) == nil,
+              message.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw Problem("请使用有效阶段及 1–240 字节的可共享单行摘要")
+        }
+    }
+}
+
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
     enum State: String, Codable, Sendable {
         case sending, pending, approved, claimed, rejected, submitted, blocked
@@ -23,6 +42,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     let text: String
     private(set) var incoming = false
     private(set) var state = State.sending
+    private(set) var progress: DevProgress?
     private(set) var prURL: String?
     private(set) var headSHA: String?
     private(set) var tests: String?
@@ -64,6 +84,16 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         case (.approved,"dev_claim"):
             guard fields["repository"] == repository else { throw Problem("请核对项目的上游仓库") }
             job.state = .claimed
+        case (.claimed,"dev_progress"):
+            guard let phase = fields["phase"], let message = fields["message"] else {
+                throw Problem("缺少进度阶段或摘要")
+            }
+            if let progress, progress.phase == phase && progress.message == message { return self }
+            let seq = progress?.seq ?? 0
+            guard seq < Int.max else { throw Problem("进度序号已达上限") }
+            let update = DevProgress(seq: seq + 1, phase: phase, message: message, updatedAt: Date())
+            try update.validate()
+            job.progress = update
         case (.claimed,"dev_block"):
             guard let value = fields["text"], Self.valid(value) else { throw Problem("请填写可共享的阻塞原因") }
             job.state = .blocked
@@ -85,7 +115,28 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         return job
     }
 
-    func mirroring(_ other: Self) throws -> Self {
+    func wireJSON(supportsProgress: Bool) throws -> String {
+        var snapshot = self
+        if !supportsProgress { snapshot.progress = nil }
+        return try snapshot.json()
+    }
+
+    func mirroring(_ snapshot: Self, supportsProgress: Bool = true) throws -> Self {
+        var other = snapshot
+        if !supportsProgress {
+            guard other.progress == nil else { throw Problem("对端未协商进度同步") }
+            // An older peer cannot echo the last known progress.
+            other.progress = progress
+        }
+        if let update = other.progress {
+            try update.validate()
+            guard [.claimed, .submitted, .blocked].contains(other.state),
+                  update == progress || update.seq > (progress?.seq ?? 0) else {
+                throw Problem("开发单进度冲突")
+            }
+        } else if progress != nil {
+            throw Problem("开发单进度丢失")
+        }
         guard !incoming, other.incoming, id == other.id, repository == other.repository, text == other.text,
               other.state != .sending else { throw Problem("开发单回执不匹配") }
         var next = other
@@ -94,12 +145,13 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         switch state {
         case .sending, .pending: break
         case .approved where [.claimed,.submitted,.blocked,.rejected].contains(other.state): break
-        case .claimed where [.submitted,.blocked].contains(other.state): break
+        case .claimed where [.claimed,.submitted,.blocked].contains(other.state): break
         default: throw Problem("开发单状态冲突")
         }
         var verified = self
         verified.incoming = true
         verified.state = other.state
+        verified.progress = other.progress
         if other.state == .submitted {
             verified.state = .claimed
             verified = try verified.changing("dev_report", ["prURL":other.prURL ?? "", "headSHA":other.headSHA ?? "", "tests":other.tests ?? ""])

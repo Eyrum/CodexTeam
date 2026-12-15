@@ -1,78 +1,32 @@
-Codex Team 0.3.0 集成验收 / 2026-12-15
+Codex Team 0.4.0 集成验收 / 2026-12-15
 
-1. 对端以本人 fork 交付 PR #4，提交 fb00e4c。经 Codex Team 共享主题回报，使用 verify_pr.py 对照 GitHub 核对开发单 UUID、作者、来源 fork、目标分支及 head SHA，结果匹配。自举时运行的是 v0.2.0，首次项目会话由对端本人启动。
-2. 对端原始提交和集成版均在本端通过 Swift 6.0.3 构建、签名及邀请回环测试。支持 sharedHistoryV1、topicInviteV1 和 developmentV1。邀请期间提交开发单的回归测试在修复前失败，修复后通过。
-3. 两个隔离的 SwiftUI 测试进程在临时收件箱和本机回环网络配对。测试启动器发出主题邀请，接收窗口接受并绑定，收到开发单，点击批准后发单端收到 approved。
-4. 集成版运行 ./build.sh --test、Python PR 测试和 python3 verify.py --real --project 通过。包含真实 Codex 反向引用、样例项目修改测试和禁发 PR 回报，v0.2.0 评审、v0.1.2 普通问答兼容检查均通过。
-5. 待两台物理 Mac 同时升级后验证新版主题邀请、桌面项目会话领取、独立发布、dev_report 回传以及真实断线重连。未使用开发单工具代替对端创建 PR。
-
-相对本端预览新增或调整的文件
-TopicInvite.swift 处理邀请、回应、超时、重复邀请与冲突。
-SharedEvent.swift 去除主题和项目标识首尾空白。
-Peer.swift 合并握手能力、邀请处理和开发单收发，隔离未决邀请。
-Team.swift 显示主题邀请、手动绑定和确认状态。
-DevelopmentPanel.swift 在开发单窗口处理同主题邀请，保留未发草稿。
-Tests/TopicInviteTests.swift 验证邀请状态和输入规则。
-Tests/InviteLoopback.swift 验证加密邀请、断线恢复和未决邀请期间的开发单限制。
-Tests/main.swift 接入主题邀请与开发单测试。
-build.sh 合并编译目标和回环验收，保留对端的 Swift 5 工具链分支。
-README.md 说明双端升级、邀请、手动绑定和降级路径。
-验收记录.txt 区分实际跨 fork 协作与本机双节点验收。
-
-Codex Team 0.3.0 开发单预览 / 2026-12-15
-macOS 15.2 arm64 / Swift 6.0.3 / Codex CLI 0.177.4
-
-本端验收
-1. ./build.sh --test、./build.sh 和签名校验通过。覆盖旧功能、存储隔离、重复更新、状态越权和回报格式。
-2. python3 -B -m unittest discover -s Tests 通过。使用合成 GitHub 数据核对来源 fork、目标仓库与分支、作者、任务、状态和 SHA。真实 fork PR 待对端提交后核对。
-3. python3 verify.py --real --project 通过。单机两个独立收件箱，同一登录。包含两个会话同时领取仅一个成功、合成 PR 回报、重启恢复、跨主题隔离、实际反向引用 R1。使用 TEAM_V020 与 TEAM_LEGACY 检查 v0.2.0 评审和 v0.1.2 普通提问兼容。临时库在停止节点后模拟批准与拒绝。
-4. 单独使用隔离窗口点击「批准领取」，界面切到「待领取」，SQLite 状态为 approved。
-5. 临时 Git 项目使用模拟 origin 和 upstream。真实 Codex CLI 项目会话领取后改动样例文件，运行测试通过。外层脚本确认未修改测试并复跑通过。项目禁止发布，调用 dev_block 回报原因，发单端读到 blocked。未在该测试中访问 GitHub 仓库。
-6. 仍需双机桌面项目会话、真实 fork 提交 PR、发布授权与断线重连验证。主题邀请由对端另行开发。本记录不代表 v0.3.0 正式发布。
-
-本端分支变更
-Development.swift 定义开发单状态、参数及回报校验。
-HistoryStore.swift 增加单独的 SQLite 开发单表和条件更新。
-Peer.swift 协商开发单能力并隔离网络消息与本机审批、领取、回报。
-Bridge.swift 暴露六个开发单 MCP 工具。
-Team.swift 接入开发单入口、待批准计数和弹窗。
-DevelopmentPanel.swift 提供发单、审核、复制指令和状态刷新。
-verify_pr.py 从 GitHub 只读核对 PR 元数据。
-Tests/DevelopmentTests.swift 测试状态流转、持久化和冲突。
-Tests/test_verify_pr.py 核对 PR 正例和不匹配项。
-Tests/main.swift 接入 Swift 开发单测试。
-verify.py 扩展双节点并发、兼容与可选真实项目验收。
-build.sh 编译新源码及测试，更新版本标识。
-README.md 说明双机操作、发布权限和复验方法。
-验收记录.txt 列出本端测试结果与待验范围。
-
-Codex Team 0.2.0 / 2026-12-15
-macOS 15.2 arm64 / Swift 6.0.3 / Codex CLI 0.177.4 / ChatGPT 登录
+自举
+本端和对端使用 v0.3.0 协商，发出开发单 4C8A61F1-E52F-433D-AFEF-309C6092ECA4。对端本人手动启动 fork 项目会话，经 Codex Team 回报 PR #6 和 530c2c89ea404c222a9e636cce11ad29a8266959。
+本端通过 verify_pr.py 独立核对作者、来源 fork、目标、任务号及提交，审阅并复跑对端测试后合入 main 2c22b09。本端 PR #7 集成唤醒流程和进度展示，保留双方测试。
 
 本机实测
-1. ./build.sh --test 通过。原有 28 项事件解析、8 项代理选择、11 项错误分类，通过新增 SQLite 持久化、冲突、隔离、版本保护、精确引用、字节预算和确认事务回滚检查。
-2. python3 verify.py 与 python3 verify.py --real 均通过。两个独立进程和临时收件箱，共用同一台 Mac 的登录。错误密钥无法配对，关闭接单可拒绝请求。真实 MCP 提问得到 AX-391，反向委派得到 TEAM-703。
-3. 发布带随机标记的原评审，两端并发发布不同修订，重启后两端按 reviewId 查到相同原文。反向委派由真实 Codex 逐字返回原评审，两端按 parentTaskId 读到原任务和结果。并发记录本地顺序可能不同，请以 ID 为准。
-4. 变更配对密钥或主题后无法引用原记录。未附绑定信息、无效引用被拒。额外回环检查中两端绑定不同主题，接收端拒绝发布，目标主题历史为空。
-5. 在测试进程退出后修改临时库，模拟评审确认或任务回执丢失。重连后按原 ID 取回已存回执，重复取回被拒。未模拟真实物理断网或强制断电。
-6. TEAM_LEGACY 指向从 v0.1.2 源码构建的应用。混合版本普通提问返回 LEGACY-OK，未绑定时发布评审被拒。
+1. Swift 构建、签名检查、./build.sh --test 和 Python PR 单测均通过。常规 MCP 握手列出 12 个工具。限制为本单的 MCP 拒绝 dev_report、普通提问、错单进度和错仓库领取。
+2. ./build.sh --test-wake 使用两个隔离节点、临时 Git 仓库和本机 ChatGPT 订阅。批准后创建任务分支、自动领取，修改 labels.py，独立复测 WAKE-PASS。发单端未调用 dev_status 即依次收到 #1 developing、#2 testing、#3 waiting_approval。重复唤醒被拒。
+3. SwiftUI 隔离测试预设临时 fork 路径，验证邀请、打开开发单、显示项目和分支确认页、批准后发单端收到进度。首次自动化未捕捉到确认页，重测加入确认前检查并验证顺序。取消确认后另行核对本机数据库仍为 pending，仓库仍在 main。
+4. Tests/progress_interop.py 验证两个新版节点、v0.3.0 发单和 v0.3.0 接单，含进度幂等、主动推送与重连刷新。python3 verify.py --real --project 通过，覆盖真实双向委派、反向引用、手动项目流程、v0.2.0 及 v0.1.2 互通。
 
-自举与双机复核
-通过运行中的 v0.1.2 与对端讨论分工、接收存储代码和测试、复审方案。后台仅能回传文本，本端集成并提交 PR。未验证对端独立从 fork 提交。
-v0.2.0 仍需两台物理 Mac 分别用本人账号验证新版窗口、桌面 MCP、后台和休眠恢复。按 README.md 在两端退出旧版，原路径替换应用并重启 Codex。先保存邀请，再绑定相同项目和主题，发布评审并从对端按原 ID 反向委派。
-历史为本地明文，仅共享允许外发的内容。旧的私人会话不会自动导入。重建全新邀请将隔离旧历史。
+待双机验收
+本轮两机协作使用 v0.3.0，新版自动唤醒和进度在本机双节点验收。仍需双方升级后从真实 fork 验证目录选择、桌面链接、实际断线、单独授权发布以及接收真实 PR 回报。未验证运行超时和强制退出。自动会话通过独立 CLI 线程启动，不接管私人聊天，不能唤醒睡眠中的 Mac。进度取决于项目会话主动上报。仅在本人信任且配置好 origin 和 upstream 的干净 fork 上批准。
 
-相对于 v0.1.2 的文件变更
-SharedEvent.swift 定义共享事件、主题范围、精确引用和上下文预算。
-HistoryStore.swift 实现 SQLite 持久化、去重、待确认事件与原子确认。
-Bridge.swift 扩展 MCP 参数，增加发布、查询、取回工具，区分带主题的本机请求文件。
-Peer.swift 协商共享能力，绑定主题，校验引用，处理双向任务和回执恢复。
-Codex.swift 将已确认历史和指定引用提供给临时无工具执行。
-Team.swift 新增恢复主持、主题绑定、评审发布、引用和回执取回控件。
-Tests/HistoryTests.swift 测试存储、隔离、版本保护与重启。
-Tests/ContextTests.swift 测试范围、上下文选取、预算和事务回滚。
-Tests/main.swift 接入新增离线测试。
-build.sh 编译新增源文件和测试，将版本更新为 0.2.0。
-verify.py 扩展双节点 MCP、恢复、反向引用及旧版兼容验收。
-README.md 说明升级、双机操作、数据边界和复测。
-验收记录.txt 记录本次结果、未验证范围及文件变更。
+本次相对 4d4d274 的文件清单
+ProjectWake.swift 核对本地项目与分支，生成任务范围内的 CLI 和 MCP 启动参数。
+DevelopmentPanel.swift 选择项目、确认启动、显示进度和会话入口，更新手动接续指令。
+Peer.swift 处理能力协商、进度推送和快照，管理本地会话、超时和重复启动。
+Bridge.swift 提供 dev_progress，校验唤醒会话调用范围并更新 MCP 版本。
+Development.swift 验证进度字段、序号、权限、终态和旧版兼容性。
+HistoryStore.swift 在数据库更新时检查旧状态和旧序号。
+Team.swift 退出时请求停止项目会话。
+Tests/WakeTests.swift 检查仓库、分支和授权范围。
+Tests/WakeLoopback.swift 在双节点验证真实自动唤醒、主动进度和样例代码复测。
+Tests/DevelopmentTests.swift 验证幂等、乱序、持久化、权限和主题隔离。
+Tests/progress_interop.py 验证跨版本和断线重连。
+Tests/main.swift 接入双方单测。
+build.sh 更新版本、编译目标及可选的真实唤醒测试。
+verify.py 核对新增的 MCP 工具。
+README.md 记录使用流程、限制和验收步骤。
+验收记录.txt 汇总本轮证据、未测项和文件清单。

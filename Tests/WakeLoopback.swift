@@ -60,7 +60,32 @@ import CryptoKit
         for _ in 0..<150 where b.jobs.isEmpty { try await Task.sleep(for:.milliseconds(50)) }
         guard let job = b.jobs.first, job.text == goal, job.id == id else { throw Problem("Fixture not delivered") }
         let plan = try ProjectWake(directory:repo,job:job,topic:topic)
+        guard b.supportsProgress else { throw Problem("Progress capability missing") }
+        let mirror = try HistoryStore(url:senderBox.appendingPathComponent("History/events.sqlite"))
+        let scope = topic.scope(key:key)
+        let observe = Task {
+            var phases = [String]()
+            var seq = 0
+            while !Task.isCancelled {
+                if let event = try mirror.jobs(in:scope).first?.progress, event.seq > seq {
+                    seq = event.seq
+                    phases.append(event.phase)
+                    print("Pushed",seq,event.phase)
+                    if event.phase == "waiting_approval" { break }
+                }
+                try await Task.sleep(for:.milliseconds(100))
+            }
+            return phases
+        }
+        defer { observe.cancel() }
         try await b.approveAndWake(plan,executable:app.path)
+        for _ in 0..<30 where try mirror.jobs(in:scope).first?.progress?.phase != "waiting_approval" {
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        guard let progress = b.jobs.first?.progress, progress.phase == "waiting_approval",
+              try mirror.jobs(in:scope).first?.progress == progress else { throw Problem("Missing live progress") }
+        let phases = try await observe.value
+        guard phases.contains("developing"), phases.contains("testing") else { throw Problem("Missing phase") }
         guard b.sessionURL(job) != nil, b.jobs.first?.state == .claimed,
               try ProjectWake.git(repo,["branch","--show-current"]) == plan.branch,
               try ProjectWake.git(repo,["diff","--name-only"]) == "labels.py" else { throw Problem("Unexpected project state") }

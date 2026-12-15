@@ -32,7 +32,7 @@ func testWake() throws {
     try Data([1]).write(to:extra)
     try check((try? plan.prepareBranch()) == nil)
     try FileManager.default.removeItem(at:extra)
-    let argsCLI = try plan.process(cli:"/usr/bin/false",executable:"/tmp/Team App",network:Codex.network([:],[:]),progress:true).arguments ?? []
+    let argsCLI = try plan.process(cli:"/usr/bin/false",executable:"/tmp/Team App",network:Codex.network([:],[:])).arguments ?? []
     try check(argsCLI.contains("workspace-write") && argsCLI.contains("--ignore-user-config"))
     try check(!argsCLI.joined().contains(job.text) && !argsCLI.joined().contains("dev_report"))
     try plan.prepareBranch()

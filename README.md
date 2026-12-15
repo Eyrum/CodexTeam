@@ -1,4 +1,4 @@
-# Codex Team 0.4.0 · 项目会话唤醒与开发单
+# Codex Team 0.4.0 · 项目会话唤醒与实时进度
 
 两台 Mac 可以通过局域网互相提问、委派文本任务和引用原评审。需要 macOS 14 及以上、Swift 6 与已登录 ChatGPT 的 Codex CLI。从源码开始，先在项目根目录执行 `./build.sh --test`，再运行 `./build.sh`。生成的 `Codex Team.app` 不提交到 Git。
 
@@ -36,6 +36,7 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 | dev_list | 无 | 列出本机绑定主题的开发单摘要 |
 | dev_status | taskId | 查看详情，发单端主动向对端刷新 |
 | dev_claim | taskId、repository | 接单端从已批准状态领取，同一单仅成功一次 |
+| dev_progress | taskId、phase、message | 领取后推送真实阶段和可共享的单行摘要 |
 | dev_report | taskId、prURL、headSHA、tests | 接单端回报 PR 和测试结果 |
 | dev_block | taskId、text | 接单端报告无法继续的原因，终止本单 |
 
@@ -47,11 +48,26 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 - 「打开项目会话」通过本机 `codex://threads/` 链接查看，取决于桌面端能否打开本地 CLI 线程。也可在原目录用「复制继续指令」手动接续。完成后保留当前分支和改动。发布须在正常项目会话中另行批准。
 - 可点「停止会话」。断开、退出、启动后 120 秒未领取或运行满 30 分钟会请求停止。中断不回滚文件或重新唤醒，查看本机 Git 状态后，按单据显示手动领取或继续处理。
 
+### 双方查看进度
+
+已领取的开发单可通过 `dev_progress` 上报阶段。接单端自动生成序号和时间，最新一条会推送到发单方的「开发单」中。无需轮询。摘要限 240 UTF-8 字节且不得换行，只写明确可共享的内容，不要填日志、凭据、路径、会话 ID 或源代码。自动会话按提示在阶段变化时调用工具，实际更新频率取决于会话，不代表连续心跳或百分比。
+
+| phase | 意义 |
+|---|---|
+| developing | 正在开发 |
+| testing | 正在测试 |
+| waiting_approval | 等接单者本人审查 |
+| publishing | 已另行获得授权，正在发布 |
+| network_issue | 会话报告网络异常 |
+
+相同进度重试不递增序号。只保存最后一条，旧序号不能覆盖新记录。状态以开发单为准，只有 `dev_report` 或 `dev_block` 能结束已领取的开发单。断线后用原配对密钥重连、重新绑定原主题，在发单端点「刷新状态」获取最新快照。与 v0.3.0 互通时只同步开发单状态和最终结果，新接单端的进度只留在本机。
+
 ### 开发单验收
 
 - 在源码目录运行 `./build.sh --test`、`python3 -B -m unittest discover -s Tests`、`./build.sh`、`python3 verify.py`。测试中在停止的临时节点模拟人工批准和拒绝，PR 链接及 SHA 是测试数据。
 - 构建后运行 `./build.sh --test-wake`，会消耗本机订阅额度，使用两个本地节点与临时仓库验证批准后自动领取、修改、复测和重复拦截，保留本机 Codex 测试线程。另可运行 `python3 verify.py --project`。它会消耗本机订阅额度，在临时 Git 样例项目中以 workspace-write 启动 Codex，仅为该进程预授权测试 MCP 的 dev_claim、dev_block。检查领取、修改代码、运行测试、阻塞回报。样例不推送 Git 或发布 PR。`--real` 还会用真实 Codex 验证普通任务与反向评审。设置 TEAM_V020 为可信旧版 v0.2.0 可执行路径，可验证开发单拒绝降级和评审兼容。
-- 双机验收时须从接单方真实 fork 创建 PR。核对双方 taskId 一致、作者为约定的接单者、PR 指向预期上游和基线、测试摘要与实际结果一致，且接单端重启后仍能查询。不要将本机模拟结果算作双机发布通过。
+- 运行 `python3 Tests/progress_interop.py "/旧版目录/Codex Team.app/Contents/MacOS/CodexTeam"`，使用可信 v0.3.0 版本检查新旧双向、主动推送与重连恢复。
+- 双机验收时，发单端保持「开发单」窗口打开，接单方点「批准并唤醒…」，确认无须粘贴即可领取。发单端不点刷新应依次看到开发、测试和待审查，检查双方进度序号与摘要一致。确认审查前没有发布。获授权后从接单方真实 fork 创建 PR。核对双方 taskId 一致、作者为约定的接单者、PR 指向预期上游和基线、测试摘要与实际结果一致，且接单端重启后仍能查询。不要将本机模拟结果算作双机发布通过。
 
 ## 先验证原评审能否找回
 
@@ -114,7 +130,7 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 
 ## 3  从 Codex 桌面端发起
 
-以下基础用例请先解除主题绑定。两边先在应用窗口点「复制 MCP 配置」，将复制的完整段落各自添加到本机 `~/.codex/config.toml`，同名配置只保留一份。移动应用后需更新路径。完全重启 Codex，打开新会话，确认能看到 `codex_team` 下的 11 个工具。应用不自动修改现有配置。默认每次对外发送都由发起人确认，接收方按本机开关自动处理。
+以下基础用例请先解除主题绑定。两边先在应用窗口点「复制 MCP 配置」，将复制的完整段落各自添加到本机 `~/.codex/config.toml`，同名配置只保留一份。移动应用后需更新路径。完全重启 Codex，打开新会话，确认能看到 `codex_team` 下的 12 个工具。应用不自动修改现有配置。默认每次对外发送都由发起人确认，接收方按本机开关自动处理。
 
 | 发起方 | 发送给本机 Codex 的内容 | 通过条件 |
 |---|---|---|
