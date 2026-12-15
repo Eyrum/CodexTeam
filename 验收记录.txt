@@ -1,3 +1,24 @@
+Codex Team 0.3.0 集成验收 / 2026-12-15
+
+1. 对端以本人 fork 交付 PR #4，提交 fb00e4c。经 Codex Team 共享主题回报，使用 verify_pr.py 对照 GitHub 核对开发单 UUID、作者、来源 fork、目标分支及 head SHA，结果匹配。自举时运行的是 v0.2.0，首次项目会话由对端本人启动。
+2. 对端原始提交和集成版均在本端通过 Swift 6.0.3 构建、签名及邀请回环测试。支持 sharedHistoryV1、topicInviteV1 和 developmentV1。邀请期间提交开发单的回归测试在修复前失败，修复后通过。
+3. 两个隔离的 SwiftUI 测试进程在临时收件箱和本机回环网络配对。测试启动器发出主题邀请，接收窗口接受并绑定，收到开发单，点击批准后发单端收到 approved。
+4. 集成版运行 ./build.sh --test、Python PR 测试和 python3 verify.py --real --project 通过。包含真实 Codex 反向引用、样例项目修改测试和禁发 PR 回报，v0.2.0 评审、v0.1.2 普通问答兼容检查均通过。
+5. 待两台物理 Mac 同时升级后验证新版主题邀请、桌面项目会话领取、独立发布、dev_report 回传以及真实断线重连。未使用开发单工具代替对端创建 PR。
+
+相对本端预览新增或调整的文件
+TopicInvite.swift 处理邀请、回应、超时、重复邀请与冲突。
+SharedEvent.swift 去除主题和项目标识首尾空白。
+Peer.swift 合并握手能力、邀请处理和开发单收发，隔离未决邀请。
+Team.swift 显示主题邀请、手动绑定和确认状态。
+DevelopmentPanel.swift 在开发单窗口处理同主题邀请，保留未发草稿。
+Tests/TopicInviteTests.swift 验证邀请状态和输入规则。
+Tests/InviteLoopback.swift 验证加密邀请、断线恢复和未决邀请期间的开发单限制。
+Tests/main.swift 接入主题邀请与开发单测试。
+build.sh 合并编译目标和回环验收，保留对端的 Swift 5 工具链分支。
+README.md 说明双端升级、邀请、手动绑定和降级路径。
+验收记录.txt 区分实际跨 fork 协作与本机双节点验收。
+
 Codex Team 0.3.0 开发单预览 / 2026-12-15
 macOS 15.2 arm64 / Swift 6.0.3 / Codex CLI 0.177.4
 

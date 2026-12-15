@@ -163,15 +163,32 @@ struct Dashboard: View {
 
     var bindingControls: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let request = peer.invites.incoming, let offer = request.topic {
+                HStack {
+                    Text("主题邀请 · " + offer.projectId + " / " + offer.conversationId)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("拒绝") { peer.respond(to: request.id, accept: false) }
+                    Button("接受并绑定") { peer.respond(to: request.id, accept: true) }
+                }
+                Text("接受后，主题内的任务、结果和评审将保存在双方本机。").font(.caption)
+            }
+            if !peer.invites.status.isEmpty { Text(peer.invites.status).font(.caption) }
             if let topic = peer.topic {
                 HStack {
                     Label(topic.projectId + " / " + topic.conversationId, systemImage: "link")
                         .font(.headline).textSelection(.enabled)
                     Spacer()
+                    if peer.invites.supported {
+                        Button("邀请对方") {
+                            do { try peer.invite(topic); tip = "" }
+                            catch { tip = error.localizedDescription }
+                        }.disabled(peer.invites.pending)
+                    }
                     Button("解除绑定") {
                         do { try peer.bind(nil); tip = ""; mode = "ask"; parent = ""; review = ""; message = "" }
                         catch { tip = error.localizedDescription }
-                    }
+                    }.disabled(peer.invites.pending)
                 }
                 HStack {
                     TextField("关联任务 ID（可选）", text: $parent)
@@ -182,7 +199,7 @@ struct Dashboard: View {
                             waiting = false
                             tip = ok ? "已取回原回执" : text
                         }
-                    }.disabled(parent.isEmpty || waiting)
+                    }.disabled(peer.invites.pending || parent.isEmpty || waiting)
                     TextField("引用评审 ID（可选）", text: $review)
                 }
                 Text("此主题的任务、结果和发布的评审会保存在双方本机。").font(.caption).foregroundStyle(.secondary)
@@ -190,16 +207,25 @@ struct Dashboard: View {
                 HStack {
                     TextField("项目 ID", text: $project)
                     TextField("主题 ID", text: $conversation)
-                    Button("绑定共享主题") {
+                    if peer.invites.supported {
+                        Button("邀请对方") {
+                            do { try peer.invite(Topic(project, conversation)); tip = "" }
+                            catch { tip = error.localizedDescription }
+                        }
+                    }
+                    Button("手动绑定") {
                         do { try peer.bind(Topic(project, conversation)); tip = ""; message = "" }
                         catch { tip = error.localizedDescription }
                     }.disabled(project.isEmpty || conversation.isEmpty)
-                }
-                Text("未绑定时只传单条文本。双方须分别绑定相同项目和主题。").font(.caption).foregroundStyle(.secondary)
+                }.disabled(peer.invites.pending)
+                Text(peer.invites.supported ? "邀请须对方确认。也可双方手动绑定相同项目和主题。" : "对端不支持邀请，请双方手动绑定相同项目和主题。").font(.caption).foregroundStyle(.secondary)
             } else {
                 Text("旧版对端，仅支持无历史文本。").foregroundStyle(.secondary)
             }
         }.textFieldStyle(.roundedBorder)
+        .onChange(of: peer.topic) { _, _ in
+            mode = "ask"; parent = ""; review = ""; message = ""; tip = ""
+        }
     }
 
     var body: some View {
@@ -211,6 +237,7 @@ struct Dashboard: View {
                 if peer.topic != nil {
                     let count = peer.jobs.filter { $0.incoming && $0.state == .pending }.count
                     Button(count == 0 ? "开发单" : "开发单 (\(count))") { showJobs = true }
+                        .disabled(peer.invites.pending)
                 }
                 Button("复制 MCP 配置") { copyConfig() }
                 Circle().fill(peer.online ? Color.green : Color.secondary).frame(width: 8, height: 8)
@@ -282,7 +309,7 @@ struct Dashboard: View {
                         tip = ok ? "收到对端回执" : text
                     }
                     message = ""
-                }.disabled(!peer.online || waiting || message.isEmpty || message.utf8.count > 6000).buttonStyle(.borderedProminent)
+                }.disabled(peer.invites.pending || !peer.online || waiting || message.isEmpty || message.utf8.count > 6000).buttonStyle(.borderedProminent)
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
         }.padding(24).frame(minWidth: 630, minHeight: 650)

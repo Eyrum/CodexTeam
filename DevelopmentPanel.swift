@@ -51,11 +51,19 @@ struct DevelopmentPanel: View {
             }
             Text("批准仅允许本机领取。请在项目会话检查需求与代码，另行授权推送和发布 PR。")
                 .font(.callout).foregroundStyle(.secondary)
+            if let invite = peer.invites.incoming, invite.topic == topic {
+                HStack {
+                    Text("对方请求确认当前主题")
+                    Spacer()
+                    Button("拒绝邀请") { peer.respond(to: invite.id, accept: false) }
+                    Button("确认主题") { peer.respond(to: invite.id, accept: true) }
+                }
+            }
             if peer.supportsDevelopment {
                 HStack {
                     TextField("GitHub 上游，如 owner/repo",text:$repository)
                     Button("发送开发单") { send("dev_submit",["repository":repository,"text":request]) }
-                        .disabled(waiting || repository.isEmpty || request.isEmpty || request.utf8.count > 6000)
+                        .disabled(peer.invites.pending || waiting || repository.isEmpty || request.isEmpty || request.utf8.count > 6000)
                 }
                 TextField("开发目标、限制与验收要求，最多 6000 字节",text:$request,axis:.vertical)
                     .lineLimit(2...4)
@@ -91,11 +99,11 @@ struct DevelopmentPanel: View {
                                         Button(job.state == .approved ? "复制领取指令" : "复制继续指令") { copyInstruction(job) }
                                     }
                                 } else if peer.supportsDevelopment {
-                                    Button("刷新状态") { send("dev_status",["taskId":job.id.uuidString]) }.disabled(waiting)
+                                    Button("刷新状态") { send("dev_status",["taskId":job.id.uuidString]) }.disabled(peer.invites.pending || waiting)
                                     if job.state == .sending {
                                         Button("按原 ID 重试") {
                                             send("dev_submit",["taskId":job.id.uuidString,"repository":job.repository,"text":job.text])
-                                        }.disabled(waiting)
+                                        }.disabled(peer.invites.pending || waiting)
                                     }
                                 }
                             }
