@@ -67,3 +67,4 @@ for (input,expected) in cases {
 print("8 proxy cases and 11 error cases passed")
 
 try testHistoryStore()
+try testContext()

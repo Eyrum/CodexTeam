@@ -81,6 +81,10 @@ struct Dashboard: View {
     @State private var mode = "ask"
     @State private var tip = ""
     @State private var waiting = false
+    @State private var project = ""
+    @State private var conversation = ""
+    @State private var parent = ""
+    @State private var review = ""
     @State private var address = Dashboard.localIP()
 
     static func localIP() -> String {
@@ -133,6 +137,10 @@ struct Dashboard: View {
                 }
                 HStack {
                     SecureField("或粘贴对方的邀请", text: $code)
+                    Button("用原邀请恢复主持") {
+                        do { try peer.join(code, restoreAt: address); code = ""; tip = "" }
+                        catch { tip = error.localizedDescription }
+                    }.disabled(code.isEmpty)
                     Button("加入连接") {
                         do { try peer.join(code); code = ""; tip = "" } catch { tip = error.localizedDescription }
                     }.disabled(code.isEmpty)
@@ -152,8 +160,49 @@ struct Dashboard: View {
         }.textFieldStyle(.roundedBorder)
     }
 
+    var bindingControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let topic = peer.topic {
+                HStack {
+                    Label(topic.projectId + " / " + topic.conversationId, systemImage: "link")
+                        .font(.headline).textSelection(.enabled)
+                    Spacer()
+                    Button("解除绑定") {
+                        do { try peer.bind(nil); tip = ""; mode = "ask"; parent = ""; review = ""; message = "" }
+                        catch { tip = error.localizedDescription }
+                    }
+                }
+                HStack {
+                    TextField("关联任务 ID（可选）", text: $parent)
+                    Button("取回回执") {
+                        waiting = true
+                        peer.submit(Packet(id: UUID(), kind: "recover", text: "", topic: topic,
+                                           parentTaskId: parent.uppercased())) { ok, text in
+                            waiting = false
+                            tip = ok ? "已取回原回执" : text
+                        }
+                    }.disabled(parent.isEmpty || waiting)
+                    TextField("引用评审 ID（可选）", text: $review)
+                }
+                Text("此主题的任务、结果和发布的评审会保存在双方本机。").font(.caption).foregroundStyle(.secondary)
+            } else if peer.supportsHistory {
+                HStack {
+                    TextField("项目 ID", text: $project)
+                    TextField("主题 ID", text: $conversation)
+                    Button("绑定共享主题") {
+                        do { try peer.bind(Topic(project, conversation)); tip = ""; message = "" }
+                        catch { tip = error.localizedDescription }
+                    }.disabled(project.isEmpty || conversation.isEmpty)
+                }
+                Text("未绑定时只传单条文本。双方须分别绑定相同项目和主题。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("旧版对端，仅支持无历史文本。").foregroundStyle(.secondary)
+            }
+        }.textFieldStyle(.roundedBorder)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Image(systemName: "bubble.left.and.bubble.right.fill").font(.title).foregroundStyle(.teal)
                 Text("Codex Team").font(.title.bold())
@@ -187,6 +236,7 @@ struct Dashboard: View {
             Divider()
             if !peer.online { pairing }
             else {
+                bindingControls
                 Toggle("允许对方自动唤起本机 Codex", isOn: $peer.allow).toggleStyle(.switch)
                 Text(peer.checking ? "自检时暂不接单，结束后恢复原设置。" : "接单会使用本机 ChatGPT 额度。仅发送可共享的文本，关闭窗口后仍可接单。")
                     .font(.callout).foregroundStyle(.secondary)
@@ -209,25 +259,31 @@ struct Dashboard: View {
                 Picker("", selection: $mode) {
                     Text("提问").tag("ask")
                     Text("委派任务").tag("delegate")
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 160)
+                    if peer.topic != nil { Text("发布评审").tag("review") }
+                }.labelsHidden().pickerStyle(.segmented).frame(width: peer.topic == nil ? 160 : 242)
                 Spacer()
                 Button("填入验收题") {
                     mode = "delegate"
                     message = "请计算 37 × 19，只返回 TEAM- 加上计算结果。"
                 }
                 Button(waiting ? "等待回执…" : "发送") {
-                    let msg = Packet(id: UUID(), kind: mode, text: message)
+                    let msg = Packet(id: UUID(), kind: mode, text: message, topic: peer.topic,
+                                     parentTaskId: parent.isEmpty ? nil : parent.uppercased(),
+                                     reviewId: review.isEmpty ? nil : review.uppercased())
                     waiting = true
                     tip = ""
                     peer.submit(msg) { ok, text in
                         waiting = false
-                        tip = ok ? "收到对端 Codex 回执" : text
+                        tip = ok ? "收到对端回执" : text
                     }
                     message = ""
                 }.disabled(!peer.online || waiting || message.isEmpty || message.utf8.count > 6000).buttonStyle(.borderedProminent)
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
-        }.padding(24).frame(minWidth: 570, minHeight: 590)
-        .onChange(of: peer.online) { _, _ in tip = "" }
+        }.padding(24).frame(minWidth: 630, minHeight: 650)
+        .onChange(of: peer.online) { _, online in
+            tip = ""
+            if !online { parent = ""; review = ""; mode = "ask"; message = "" }
+        }
     }
 }
