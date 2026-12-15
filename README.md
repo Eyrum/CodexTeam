@@ -1,5 +1,7 @@
 # Codex Team 0.4.1 · 项目会话唤醒与实时进度
 
+[项目路线图](ROADMAP.md)
+
 两台 Mac 可以通过局域网互相提问、委派文本任务和引用原评审。需要 macOS 14 及以上、Swift 6 与已登录 ChatGPT 的 Codex CLI。从源码开始，先在项目根目录执行 `./build.sh --test`，再运行 `./build.sh`。生成的 `Codex Team.app` 不提交到 Git。
 
 ## 邀请同事加入主题
