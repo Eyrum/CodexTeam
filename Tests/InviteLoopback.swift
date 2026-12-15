@@ -12,6 +12,25 @@ import CryptoKit
 
     static func main() async throws {
         guard ProcessInfo.processInfo.environment["TEAM_BOX"] != nil else { throw Problem("Missing test inbox") }
+        let legacy = try JSONDecoder().decode(Packet.self, from: Data("""
+            {"id":"\(UUID())","kind":"hello","text":"1","capabilities":["sharedHistoryV1","future"]}
+            """.utf8))
+        let old = RuntimeInfo(hello: legacy)
+        precondition(old.label == "未知" && old.capabilities == ["sharedHistoryV1"])
+        var message = Packet.hello
+        precondition(message.text == "1" && message.kind == "hello")
+        message.capabilities = ["progress_v1", "topicInviteV1", "developmentV1"]
+        precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
+        message.appVersion = "0.4.1\n"
+        message.appBuild = "8\t"
+        message.capabilities = ["sharedHistoryV1", "developmentV1", "progress_v1", "progress_v1"]
+        let malformed = RuntimeInfo(hello: message)
+        precondition(malformed.label == "未知")
+        precondition(malformed.capabilities == ["sharedHistoryV1","developmentV1","progress_v1"])
+        message.appVersion = "0.4.1"
+        precondition(RuntimeInfo(hello: message).label == "0.4.1 (构建未知)")
+        message.appBuild = "7"
+        precondition(RuntimeInfo(hello: message).label == "0.4.1 (7)")
         let a = Peer(), b = Peer()
         a.testing = true
         b.testing = true
@@ -23,6 +42,10 @@ import CryptoKit
         try b.join(a.invitation)
         try await wait("hello") { a.invites.supported && b.invites.supported }
         precondition(a.supportsDevelopment && b.supportsDevelopment)
+        for node in [a,b] {
+            precondition(node.remoteInfo == RuntimeInfo.local)
+            precondition(node.remoteInfo?.label != "未知" && node.supportsProgress)
+        }
         try a.invite(topic)
         try await wait("incoming") { b.invites.incoming != nil }
         precondition(a.topic == nil && b.topic == nil)
@@ -50,6 +73,7 @@ import CryptoKit
         b.stop()
         try await wait("disconnect") { !a.online }
         for node in [a,b] {
+            precondition(node.remoteInfo == nil && !node.supportsHistory && !node.supportsProgress)
             precondition(node.topic == nil && !node.invites.pending && !node.invites.supported)
         }
         try b.join(a.invitation)

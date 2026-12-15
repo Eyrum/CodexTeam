@@ -245,6 +245,17 @@ struct Dashboard: View {
                 if peer.online { Button("断开") { peer.stop(); tip = "" } }
             }
             HStack {
+                Text("本机 \(RuntimeInfo.local.label)　对端 \(peer.remoteInfo?.label ?? "未连接")")
+                    .textSelection(.enabled)
+                Spacer()
+                if peer.online {
+                    let features = [peer.supportsHistory ? "历史" : nil, peer.invites.supported ? "主题邀请" : nil,
+                                    peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+            HStack {
                 Text(peer.login)
                 Button("重新检查") { peer.refreshLogin() }.buttonStyle(.link)
                 Spacer()

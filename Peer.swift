@@ -11,9 +11,45 @@ struct Packet: Codable, Sendable {
     var parentTaskId: String?
     var reviewId: String?
     var capabilities: [String]?
+    var appVersion: String?
+    var appBuild: String?
+
+    static var hello: Packet {
+        Packet(id: UUID(), kind: "hello", text: "1",
+               capabilities: RuntimeInfo.supported,
+               appVersion: AppVersion.version, appBuild: AppVersion.build)
+    }
 
     var event: SharedEvent {
         SharedEvent(id: id.uuidString, kind: kind, text: text, parent: parentTaskId, review: reviewId)
+    }
+}
+
+struct RuntimeInfo: Encodable, Equatable {
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1"]
+    static let local = RuntimeInfo(hello: .hello)
+    let version: String?
+    let build: String?
+    let capabilities: [String]
+
+    init(hello: Packet) {
+        func validated(_ value: String?, _ pattern: String) -> String? {
+            guard let value, value.utf8.count <= 32,
+                  value.range(of: pattern, options: .regularExpression) != nil else { return nil }
+            return value
+        }
+        version = validated(hello.appVersion, #"\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:alpha|beta|rc)\.[0-9]{1,4})?\z"#)
+        build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
+        let offered = Set(hello.capabilities ?? [])
+        capabilities = Self.supported.filter { name in
+            guard offered.contains("sharedHistoryV1"), offered.contains(name) else { return false }
+            return name != "progress_v1" || offered.contains("developmentV1")
+        }
+    }
+
+    var label: String {
+        guard let version else { return "未知" }
+        return "\(version) (\(build ?? "构建未知"))"
     }
 }
 
@@ -30,10 +66,11 @@ struct Packet: Codable, Sendable {
     @Published var health = "尚未验证模型连接"
     @Published var healthy: Bool?
     @Published private(set) var topic: Topic?
-    @Published private(set) var supportsHistory = false
+    @Published private(set) var remoteInfo: RuntimeInfo?
+    var supportsHistory: Bool { remoteInfo?.capabilities.contains("sharedHistoryV1") == true }
     @Published private(set) var jobs = [DevJob]()
-    @Published private(set) var supportsDevelopment = false
-    @Published private(set) var supportsProgress = false
+    var supportsDevelopment: Bool { remoteInfo?.capabilities.contains("developmentV1") == true }
+    var supportsProgress: Bool { remoteInfo?.capabilities.contains("progress_v1") == true }
     @Published private(set) var invites = TopicInvites()
     @Published private(set) var waking: UUID?
     @Published private(set) var wakeNotes: [UUID:String] = [:]
@@ -175,9 +212,7 @@ struct Packet: Codable, Sendable {
         receiver = nil
         online = false
         wakeNotes = [:]
-        supportsHistory = false
-        supportsDevelopment = false
-        supportsProgress = false
+        remoteInfo = nil
         jobs = []
         invites = TopicInvites()
         topic = nil
@@ -280,7 +315,7 @@ struct Packet: Codable, Sendable {
             }
             self.sender = key(host)
             self.receiver = key(!host)
-            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: TopicInvites.capabilities + ["developmentV1", "progress_v1"]))
+            self.send(.hello)
             self.readFrame(c)
         }
     }
@@ -309,10 +344,9 @@ struct Packet: Codable, Sendable {
                 self.lastReceived = Date()
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
-                    self.supportsHistory = msg.capabilities?.contains("sharedHistoryV1") == true
-                    self.supportsDevelopment = msg.capabilities?.contains("developmentV1") == true
-                    self.supportsProgress = self.supportsDevelopment && msg.capabilities?.contains("progress_v1") == true
-                    self.invites = TopicInvites(remote: msg.capabilities ?? [])
+                    let info = RuntimeInfo(hello: msg)
+                    self.remoteInfo = info
+                    self.invites = TopicInvites(remote: info.capabilities)
                     self.online = true
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
                         try self.bind(Topic("fixture", name))
