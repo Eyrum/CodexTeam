@@ -2,69 +2,112 @@ import Foundation
 
 struct ProjectWake: Sendable {
     let directory: URL
+    private let directoryID: (UInt64,UInt64)
     let origin: String
     let job: DevJob
     let topic: Topic
     let head: String
     var branch: String { "codex-team/" + job.id.uuidString.lowercased() }
 
-    static func git(_ directory: URL, _ args: [String]) throws -> String {
+    struct MissingUpstream: LocalizedError {
+        let command: String
+        var errorDescription: String? {
+            "缺少 upstream。上游名称来自对方的开发单。请先核实，再在所选仓库的终端执行下方命令，再点「重新检查」。"
+        }
+    }
+
+    static func git(_ directory: URL, _ args: [String], failure: String = "Git 命令执行失败") throws -> String {
         let process = Process()
         let out = Pipe()
         process.executableURL = URL(fileURLWithPath:"/usr/bin/git")
         process.arguments = ["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-C",directory.path] + args
-        process.environment = ["PATH":"/usr/bin:/bin","GIT_TERMINAL_PROMPT":"0","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null"]
+        process.environment = ["PATH":"/usr/bin:/bin","GIT_TERMINAL_PROMPT":"0","GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null","GIT_OPTIONAL_LOCKS":"0"]
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.standardOutput = out
-        try process.run()
+        do { try process.run() }
+        catch { throw Problem("无法启动 Git，请检查命令行工具及目录访问权限。") }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw Problem("Git 检查失败，请核对项目、origin、upstream 及分支") }
+        guard process.terminationStatus == 0 else { throw Problem(failure) }
         return String(decoding:data,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
     }
 
-    private static func repository(_ remote: String) throws -> String {
+    private static func repository(_ root: URL, _ name: String, push: Bool = false) throws -> String {
+        let label = push ? "origin 推送" : name
+        let args = ["remote","get-url","--all"] + (push ? ["--push"] : []) + [name]
+        let remote = try git(root,args,failure:"无法读取 \(label) 地址，请检查本机 Git 配置。")
+        if remote.contains("\n") {
+            throw Problem(push ? "origin 有多个推送地址，请仅保留本人 fork 的地址。" : "\(name) 有多个地址，请核对本机 Git 配置。")
+        }
         for prefix in ["git@github.com:", "https://github.com/", "ssh://git@github.com/"] where remote.hasPrefix(prefix) {
             var value = String(remote.dropFirst(prefix.count))
             if value.hasSuffix(".git") { value.removeLast(4) }
             guard value.range(of:#"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\z"#,options:.regularExpression) != nil else { break }
             return value
         }
-        throw Problem("仅支持标准 GitHub SSH 或 HTTPS 仓库地址")
+        throw Problem("\(label) 地址格式不支持。请使用标准 GitHub SSH 或 HTTPS 地址，不要在地址中包含凭据。")
+    }
+
+    private static func identity(_ root: URL) throws -> (UInt64,UInt64) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath:root.path),
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber else {
+            throw Problem("无法读取 Git 工作区目录，请重新选择并确认访问权限。")
+        }
+        return (device.uint64Value,inode.uint64Value)
     }
 
     init(directory: URL, job: DevJob, topic: Topic) throws {
         guard job.incoming, job.state == .pending else { throw Problem("只能唤醒待批准的本机开发单") }
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
-        let top = try Self.git(root, ["rev-parse","--show-toplevel"])
+        guard root.lastPathComponent != ".git" else { throw Problem("选中了 .git，请选上一级仓库根目录。") }
+        directoryID = try Self.identity(root)
+        let top = try Self.git(root, ["rev-parse","--show-toplevel"],
+                               failure:"无法读取 Git 工作区。请选择 git clone 的仓库根目录，并检查目录访问权限。")
         guard root.path == URL(fileURLWithPath:top).resolvingSymlinksInPath().path else {
-            throw Problem("请选中 fork 仓库根目录")
+            throw Problem("选中了子目录，请改选包含 .git 的仓库根目录。")
         }
-        let origin = try Self.repository(Self.git(root,["remote","get-url","origin"]))
-        let push = try Self.repository(Self.git(root,["remote","get-url","--push","--all","origin"]))
-        let upstream = try Self.repository(Self.git(root,["remote","get-url","upstream"]))
-        guard origin == push, origin.lowercased() != upstream.lowercased(),
-              upstream.lowercased() == job.repository.lowercased() else {
-            throw Problem("请核对 origin 为本人的 fork，且 upstream 与开发单一致")
+        let remotes = try Self.git(root,["remote"],failure:"无法读取远端列表，请检查本机 Git 配置。").split(separator:"\n")
+        guard remotes.contains("origin") else { throw Problem("缺少 origin。请选择本人克隆的 fork，或先配置 origin。") }
+        let origin = try Self.repository(root,"origin")
+        guard try Self.repository(root,"origin",push:true) == origin else {
+            throw Problem("origin 的拉取和推送地址指向不同仓库，请核对本人的 fork。")
         }
-        guard try Self.git(root,["branch","--show-current"]) == "main",
-              try Self.git(root,["status","--porcelain","--untracked-files=normal"]).isEmpty else {
-            throw Problem("为避免混入本地工作，请先在选定的 fork 中准备干净的 main 分支")
+        guard origin.lowercased() != job.repository.lowercased() else {
+            throw Problem("origin 指向了上游，请改选本人 fork 的仓库。")
+        }
+        guard remotes.contains("upstream") else {
+            let validated = try DevJob(request:["repository":job.repository,"text":job.text])
+            throw MissingUpstream(command:"git remote add upstream https://github.com/\(validated.repository).git")
+        }
+        guard try Self.repository(root,"upstream").lowercased() == job.repository.lowercased() else {
+            throw Problem("上游不匹配。请核对 upstream 是否指向 \(job.repository)，不要覆盖已有配置。")
+        }
+        guard try Self.git(root,["branch","--show-current"],failure:"无法读取当前分支。") == "main" else {
+            throw Problem("请先保存本地工作，再选择位于 main 分支的仓库。")
+        }
+        guard try Self.git(root,["status","--porcelain","--untracked-files=normal"],failure:"无法读取工作区状态。").isEmpty else {
+            throw Problem("存在未提交的改动或未跟踪文件。请先用 git status --short 检查并保留现有工作。")
         }
         self.directory = root
         self.origin = origin
         self.topic = topic
         self.job = job
-        head = try Self.git(root,["rev-parse","HEAD"])
+        head = try Self.git(root,["rev-parse","HEAD"],failure:"无法确认 main 的提交，请检查本地仓库。")
+    }
+
+    func recheck() throws {
+        guard try Self.identity(directory) == directoryID else { throw Problem("项目目录已被替换，请重新选择仓库。") }
+        let checked = try Self(directory:directory, job:job, topic:topic)
+        guard checked.directory == directory, checked.directoryID == directoryID, checked.origin == origin, checked.head == head else {
+            throw Problem("本机仓库已变化，请重新核对")
+        }
     }
 
     func prepareBranch() throws {
-        let checked = try Self(directory:directory, job:job, topic:topic)
-        guard checked.directory == directory, checked.origin == origin, checked.head == head else {
-            throw Problem("本机仓库已变化，请重新核对")
-        }
-        _ = try Self.git(directory,["switch","-c",branch,head])
+        try recheck()
+        _ = try Self.git(directory,["switch","-c",branch,head],failure:"无法创建任务分支，请核对分支是否已存在及本地写入权限。")
     }
 
     var binding: [String:String] {

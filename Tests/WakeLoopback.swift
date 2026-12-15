@@ -63,6 +63,19 @@ import CryptoKit
         guard b.supportsProgress else { throw Problem("Progress capability missing") }
         let mirror = try HistoryStore(url:senderBox.appendingPathComponent("History/events.sqlite"))
         let scope = topic.scope(key:key)
+        try git("remote","remove","upstream")
+        do {
+            try await b.approveAndWake(plan,executable:app.path)
+            throw Problem("Approved a stale repository")
+        } catch is ProjectWake.MissingUpstream {
+            guard b.jobs.first == job, try mirror.jobs(in:scope).first?.state == .pending,
+                  b.sessionURL(job) == nil, try ProjectWake.git(repo,["branch","--show-current"]) == "main" else {
+                throw Problem("Failed inspection changed order or branch")
+            }
+            print("Missing upstream left both nodes pending")
+        }
+        try git("remote","add","upstream","https://github.com/fixture-org/demo.git")
+        let retry = try ProjectWake(directory:repo,job:job,topic:topic)
         let observe = Task {
             var phases = [String]()
             var seq = 0
@@ -78,7 +91,14 @@ import CryptoKit
             return phases
         }
         defer { observe.cancel() }
-        try await b.approveAndWake(plan,executable:app.path)
+        let launch = Task { try await b.approveAndWake(retry,executable:app.path) }
+        for _ in 0..<100 where b.waking == nil { try await Task.sleep(for:.milliseconds(10)) }
+        guard b.waking == id else { throw Problem("Missing in-flight wake") }
+        do {
+            try await b.approveAndWake(retry,executable:app.path)
+            fatalError("Concurrent wake")
+        } catch { print("Concurrent wake refused") }
+        try await launch.value
         for _ in 0..<30 where try mirror.jobs(in:scope).first?.progress?.phase != "waiting_approval" {
             try await Task.sleep(for:.milliseconds(100))
         }

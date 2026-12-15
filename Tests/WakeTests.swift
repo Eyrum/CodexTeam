@@ -11,32 +11,70 @@ func testWake() throws {
     func git(_ args: String...) throws {
         _ = try ProjectWake.git(dir,args)
     }
+    func expectIssue(_ label:String, at root:URL? = nil) throws {
+        do {
+            _ = try ProjectWake(directory:root ?? dir, job:job, topic:topic)
+            throw Problem("未拦截错误")
+        } catch {
+            let missing = error as? ProjectWake.MissingUpstream
+            try check((missing != nil) == (label == "缺少 upstream"))
+            if let missing { try check(missing.command == "git remote add upstream https://github.com/org/demo.git") }
+            let detail = error.localizedDescription
+            guard detail.contains(label), !detail.contains("PRIVATE_TOKEN"), !detail.contains(dir.path) else {
+                throw Problem("预期 \(label)，实际 \(detail)")
+            }
+        }
+    }
+    try expectIssue("Git 工作区")
     try git("init","-q","-b","main")
     try git("-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgSign=false","commit","--allow-empty","-qm","fixture")
+    try expectIssue("上一级", at:dir.appendingPathComponent(".git"))
+    try expectIssue("缺少 origin")
     try git("remote","add","origin","git@github.com:alice/demo.git")
+    try expectIssue("缺少 upstream")
+    try check(try ProjectWake.git(dir,["remote"]) == "origin")
+    try check(try ProjectWake.git(dir,["branch","--show-current"]) == "main")
     try git("remote","add","upstream","https://github.com/org/demo.git")
     let plan = try ProjectWake(directory:dir, job:job, topic:topic)
     try check(plan.origin == "alice/demo")
+    let moved = dir.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try FileManager.default.moveItem(at:dir,to:moved)
+    defer { try? FileManager.default.removeItem(at:moved) }
+    try expectIssue("Git",at:dir)
+    try FileManager.default.copyItem(at:moved,to:dir)
+    try check((try? plan.recheck()) == nil)
+    let planAfterCopy = try ProjectWake(directory:dir,job:job,topic:topic)
+    try planAfterCopy.recheck()
+    try git("remote","set-url","upstream","https://github.com/other/demo.git")
+    try expectIssue("上游不匹配")
+    try git("remote","set-url","upstream","https://PRIVATE_TOKEN@github.com/org/demo.git")
+    try expectIssue("upstream 地址")
+    try git("remote","set-url","upstream","https://github.com/org/demo.git")
+    try git("switch","-q","-c","feature")
+    try expectIssue("main 分支")
+    try git("switch","-q","main")
     try check(!plan.prompt.contains(job.text) && plan.prompt.contains(job.id.uuidString))
     try check(plan.branch == "codex-team/" + job.id.uuidString.lowercased())
     try check((try? ProjectWake(directory:dir, job:job.changing("approve"),topic:topic)) == nil)
     try git("remote","set-url","upstream","https://evil.invalid/org/demo.git")
-    try check((try? plan.prepareBranch()) == nil)
+    try check((try? planAfterCopy.prepareBranch()) == nil)
     try git("remote","set-url","upstream","https://github.com/org/demo.git")
     try git("remote","set-url","--add","--push","origin","git@github.com:alice/demo.git")
     try git("remote","set-url","--add","--push","origin","git@github.com:other/demo.git")
-    try check((try? plan.prepareBranch()) == nil)
+    try check((try? planAfterCopy.prepareBranch()) == nil)
+    try expectIssue("多个推送")
     try git("config","--unset-all","remote.origin.pushurl")
     try git("config","status.showUntrackedFiles","no")
     let extra = dir.appendingPathComponent("local.txt")
     try Data([1]).write(to:extra)
-    try check((try? plan.prepareBranch()) == nil)
+    try check((try? planAfterCopy.prepareBranch()) == nil)
+    try expectIssue("未提交")
     try FileManager.default.removeItem(at:extra)
     let argsCLI = try plan.process(cli:"/usr/bin/false",executable:"/tmp/Team App",network:Codex.network([:],[:])).arguments ?? []
     try check(argsCLI.contains("workspace-write") && argsCLI.contains("--ignore-user-config"))
     try check(!argsCLI.joined().contains(job.text) && !argsCLI.joined().contains("dev_report"))
-    try plan.prepareBranch()
-    try check((try? plan.prepareBranch()) == nil)
+    try planAfterCopy.prepareBranch()
+    try check((try? planAfterCopy.prepareBranch()) == nil)
     try check(try ProjectWake.git(dir,["branch","--show-current"]) == plan.branch)
     var args = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session","repository":repo]
     try check(ProjectWake.allowed("dev_claim",args,plan.binding))

@@ -1,4 +1,4 @@
-# Codex Team 0.4.0 · 项目会话唤醒与实时进度
+# Codex Team 0.4.1 · 项目会话唤醒与实时进度
 
 两台 Mac 可以通过局域网互相提问、委派文本任务和引用原评审。需要 macOS 14 及以上、Swift 6 与已登录 ChatGPT 的 Codex CLI。从源码开始，先在项目根目录执行 `./build.sh --test`，再运行 `./build.sh`。生成的 `Codex Team.app` 不提交到 Git。
 
@@ -41,6 +41,10 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 | dev_block | taskId、text | 接单端报告无法继续的原因，终止本单 |
 
 ### 批准后启动项目会话
+
+点「批准并唤醒…」，选中本人克隆的仓库根目录并点「检查仓库」。例如本项目应选择直接包含 `build.sh` 和 `Tests` 的目录。不要选择隐藏的 `.git` 文件夹或解压的安装包。
+
+检查失败时，原因和所选目录显示在对应开发单上。若只有 origin，确认单据上的上游确实是预期项目，再点「复制命令」，进入该仓库的终端核对后执行。例如本项目的上游命令为 `git remote add upstream https://github.com/Eyrum/CodexTeam.git`。应用不会执行此命令。若 upstream 已存在，先核对现有配置，无需重复添加。修复后点「重新检查」，选错目录可点「更换目录」。检查通过只会显示确认页，仍需本人点「批准并启动」。
 
 - 只选择本人信任的本地 GitHub fork 根目录。先自行同步并切换到干净的 main，配置 origin 为本人的 fork、upstream 为开发单的上游。支持标准 GitHub HTTPS 和 SSH 地址。应用核对地址和本地提交，不能证明 GitHub 账号、fork 关系或 main 是否最新，需本人核实。
 - 每单单独批准。确认页列出规范路径、仓库和基线，应用复查后在当前目录创建并切换到 `codex-team/<小写任务 UUID>`。运行期间勿在此目录切分支或并发编辑。每次只启动一单。下次同配对、主题、仓库会记住目录，可更换。目录和会话 ID 只保存在本机。

@@ -630,6 +630,7 @@ extension Peer {
         let network = try await Task.detached {
             let network = try Codex.network()
             _ = try Codex.check(network)
+            try plan.recheck()
             return network
         }.value
         guard !wakeCancelled, link === connection, self.scope == scope, topic == plan.topic, !invites.pending else {
