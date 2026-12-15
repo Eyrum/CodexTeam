@@ -9,6 +9,61 @@ struct DevelopmentPanel: View {
     @State private var message = ""
     @State private var waiting = false
 
+    @State private var inspecting = false
+    @State private var wakePlan: ProjectWake?
+
+    private func inspect(_ job: DevJob, choose: Bool = false) {
+        var directory = peer.savedDirectory(job)
+        if choose || directory == nil {
+            let picker = NSOpenPanel()
+            picker.canChooseDirectories = true
+            picker.canChooseFiles = false
+            picker.allowsMultipleSelection = false
+            picker.prompt = "检查本人 fork"
+            picker.directoryURL = directory
+            guard picker.runModal() == .OK else { return }
+            directory = picker.url
+        }
+        guard let root = directory else { return }
+        let selected = topic
+        inspecting = true
+        message = "正在核对本地 Git 仓库…"
+        Task {
+            defer { inspecting = false }
+            do {
+                let plan = try await Task.detached {
+                    try ProjectWake(directory:root,job:job,topic:selected)
+                }.value
+                message = ""
+                wakePlan = plan
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    private func confirm(_ plan: ProjectWake) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("批准并启动独立项目会话").font(.title2.bold())
+            Text(verbatim:"\(topic.projectId) / \(topic.conversationId) · \(plan.job.id)")
+            Text(verbatim:plan.directory.path).font(.body.monospaced())
+            Text(verbatim:"origin  \(plan.origin)\nupstream  \(plan.job.repository)\nmain  \(plan.head.prefix(12)) → \(plan.branch)")
+            Divider()
+            Text("请确认这是本人可信的 fork。将切换至新分支，使用本机 ChatGPT 额度自动领取、修改文件、运行测试，并向对方同步简短进度。推送和发布 PR 须另行授权。")
+            HStack {
+                Button("更换目录") { wakePlan = nil; inspect(plan.job,choose:true) }
+                Spacer()
+                Button("取消") { wakePlan = nil }.keyboardShortcut(.cancelAction)
+                Button("批准并启动") {
+                    wakePlan = nil
+                    guard let path = Bundle.main.executableURL?.path else { message = "未找到本机应用"; return }
+                    Task {
+                        do { try await peer.approveAndWake(plan,executable:path) }
+                        catch { message = error.localizedDescription }
+                    }
+                }.buttonStyle(.borderedProminent)
+            }
+        }.textSelection(.enabled).padding(20).frame(width:520)
+    }
+
     private func copyInstruction(_ job: DevJob) {
         let action = job.state == .approved ? "dev_claim" : "dev_status"
         let repositoryField = job.state == .approved ? "，repository=\(job.repository)" : ""
@@ -49,7 +104,7 @@ struct DevelopmentPanel: View {
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("批准仅允许本机领取。请在项目会话检查需求与代码，另行授权推送和发布 PR。")
+            Text("可手动领取，或批准后自动启动独立项目会话。推送与发布 PR 均需另行授权。")
                 .font(.callout).foregroundStyle(.secondary)
             if let invite = peer.invites.incoming, invite.topic == topic {
                 HStack {
@@ -87,13 +142,25 @@ struct DevelopmentPanel: View {
                                 Text(verbatim:"已回报，尚需核对 GitHub 记录\n\(url)\n\(job.headSHA ?? "")\n\(job.tests ?? "")")
                             }
                             if let reason = job.reason { Text(verbatim:reason) }
+                            if let note = peer.wakeNotes[job.id] {
+                                Text(verbatim:note).font(.callout).foregroundStyle(.secondary)
+                            }
                             HStack {
-                                if job.incoming {
+                                if peer.waking == job.id {
+                                    ProgressView().controlSize(.small)
+                                    Button("停止会话") { peer.stopWake() }
+                                } else if job.incoming {
                                     if job.state == .pending || job.state == .approved {
                                         Button("拒绝") { decide(job,approve:false) }
                                     }
                                     if job.state == .pending {
-                                        Button("批准领取") { decide(job,approve:true) }.buttonStyle(.borderedProminent)
+                                        Button("批准领取") { decide(job,approve:true) }
+                                        Button("批准并唤醒…") { inspect(job) }.buttonStyle(.borderedProminent)
+                                            .disabled(inspecting || peer.waking != nil || peer.invites.pending)
+                                        if peer.savedDirectory(job) != nil {
+                                            Button("更换目录") { inspect(job,choose:true) }
+                                                .disabled(inspecting || peer.waking != nil || peer.invites.pending)
+                                        }
                                     }
                                     if job.state == .approved || job.state == .claimed {
                                         Button(job.state == .approved ? "复制领取指令" : "复制继续指令") { copyInstruction(job) }
@@ -106,6 +173,7 @@ struct DevelopmentPanel: View {
                                         }.disabled(peer.invites.pending || waiting)
                                     }
                                 }
+                                if let url = peer.sessionURL(job) { Link("打开项目会话",destination:url) }
                             }
                         }.textSelection(.enabled).padding(12).frame(maxWidth:.infinity,alignment:.leading)
                             .background(.quaternary,in:RoundedRectangle(cornerRadius:10))
@@ -113,6 +181,9 @@ struct DevelopmentPanel: View {
                 }
             }
             Text(message).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)
-        }.textFieldStyle(.roundedBorder).padding(20).frame(width:610,height:540)
+        }.textFieldStyle(.roundedBorder).padding(20).frame(width:640,height:580)
+        .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
+            if let plan = wakePlan { confirm(plan) }
+        }
     }
 }

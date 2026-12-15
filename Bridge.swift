@@ -44,8 +44,15 @@ enum Bridge {
         "dev_block": ("本机领取后无法交付，用 text 回报可共享原因并结束本单。", ["taskId","text"])
     ]
 
+    static var canReportProgress: Bool { development["dev_progress"] != nil }
+
     static func call(_ name: String, _ args: [String:Any]) throws -> Packet {
         guard let fields = args as? [String:String] else { throw Problem("参数须为字符串") }
+        if let token = ProcessInfo.processInfo.environment["CODEX_TEAM_WAKE"] {
+            guard let data = Data(base64Encoded:token),
+                  let binding = try? JSONDecoder().decode([String:String].self,from:data),
+                  ProjectWake.allowed(name,fields,binding) else { throw Problem("唤醒会话仅可领取本单和上报进度") }
+        }
         let id = UUID()
         let msg: Packet
         if let (_,required) = development[name] {
@@ -94,7 +101,7 @@ enum Bridge {
                 let version = params["protocolVersion"] as? String ?? ""
                 let supported = ["2024-11-05","2025-03-26","2025-06-18","2025-11-25"]
                 response["result"] = ["protocolVersion":supported.contains(version) ? version : "2025-11-25",
-                    "capabilities":["tools":[String:Bool]()],"serverInfo":["name":"codex-team","version":"0.3.0"]] as [String:Any]
+                    "capabilities":["tools":[String:Bool]()],"serverInfo":["name":"codex-team","version":"0.4.0"]] as [String:Any]
             case "ping": response["result"] = [String:Any]()
             case "tools/list":
                 let descriptions = [

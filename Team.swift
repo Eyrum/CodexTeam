@@ -70,7 +70,7 @@ struct TeamMenu: View {
         Toggle("允许自动接单", isOn: $peer.allow).disabled(!peer.online)
         Button("断开连接") { peer.stop() }
         Divider()
-        Button("退出 Codex Team") { NSApp.terminate(nil) }
+        Button("退出 Codex Team") { peer.stopWake(); NSApp.terminate(nil) }
     }
 }
 
@@ -316,6 +316,7 @@ struct Dashboard: View {
         .sheet(isPresented:$showJobs) {
             if let topic = peer.topic { DevelopmentPanel(peer:peer, topic:topic) }
         }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in peer.stopWake() }
         .onChange(of: peer.topic) { _,_ in showJobs = false }
         .onChange(of: peer.online) { _, online in
             tip = ""

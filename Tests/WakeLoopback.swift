@@ -1,0 +1,78 @@
+import Foundation
+import CryptoKit
+
+@main @MainActor enum WakeLoopback {
+    static func main() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["TEAM_BOX"] else { throw Problem("Missing TEAM_BOX") }
+        let base = URL(fileURLWithPath:folder).deletingLastPathComponent()
+        let repo = base.appendingPathComponent("demo")
+        try FileManager.default.createDirectory(at:repo,withIntermediateDirectories:false)
+        let app = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Codex Team.app/Contents/MacOS/CodexTeam")
+        func git(_ args: String...) throws { _ = try ProjectWake.git(repo,args) }
+        try git("init","-q","-b","main")
+        try git("remote","add","origin","git@github.com:fixture-bob/demo.git")
+        try git("remote","add","upstream","https://github.com/fixture-org/demo.git")
+        let test = "from labels import normalize\nassert normalize('  a b ') == 'a b'\nprint('WAKE-PASS')\n"
+        try test.write(to:repo.appendingPathComponent("test_labels.py"),atomically:true,encoding:.utf8)
+        try "def normalize(name):\n    return name\n".write(to:repo.appendingPathComponent("labels.py"),atomically:true,encoding:.utf8)
+        try git("add","labels.py","test_labels.py")
+        try git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgSign=false","commit","-qm","initial")
+        let b = Peer()
+        b.testing = true
+        let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+        try b.host(address:"127.0.0.1",key:key,port:0)
+        b.allow = true
+        let poll = Task {
+            while !Task.isCancelled {
+                Bridge.drain(b)
+                b.tick()
+                try await Task.sleep(for:.milliseconds(150))
+            }
+        }
+        defer { poll.cancel(); b.stop() }
+        for _ in 0..<100 where b.invitation.isEmpty { try await Task.sleep(for:.milliseconds(50)) }
+        guard !b.invitation.isEmpty else { throw Problem("No test listener") }
+        let senderBox = base.appendingPathComponent("sender")
+        var env = ProcessInfo.processInfo.environment
+        env["TEAM_TEST_KEY"] = key.base64EncodedString()
+        env["TEAM_TEST_ALLOW"] = "1"
+        env["TEAM_TEST_TOPIC"] = "wake"
+        env["TEAM_BOX"] = senderBox.path
+        env["TEAM_PORT"] = String(b.invitation.split(separator:"#")[0].split(separator:":")[1])
+        let a = Process()
+        a.executableURL = app
+        a.environment = env
+        a.arguments = ["--loopback"]
+        try a.run()
+        defer { if a.isRunning { a.terminate() } }
+        for _ in 0..<150 where !b.online { try await Task.sleep(for:.milliseconds(50)) }
+        let topic = try Topic("fixture","wake")
+        try b.bind(topic)
+        let id = UUID()
+        let goal = "仅修复 labels.py 中 normalize 函数的首尾空白处理，保持内部空格。只改 labels.py。运行 python3 -B test_labels.py。不要提交或发布。"
+        let fields = ["taskId":id.uuidString,"text":goal,"repository":"fixture-org/demo","projectId":"fixture","conversationId":"wake"]
+        let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+        let packet = Packet(id:UUID(),kind:"dev_submit",text:text,topic:topic)
+        let file = senderBox.appendingPathComponent(packet.id.uuidString + ".scoped")
+        try FileManager.default.createDirectory(at:senderBox,withIntermediateDirectories:true)
+        try JSONEncoder().encode(packet).write(to:file,options:.atomic)
+        for _ in 0..<150 where b.jobs.isEmpty { try await Task.sleep(for:.milliseconds(50)) }
+        guard let job = b.jobs.first, job.text == goal, job.id == id else { throw Problem("Fixture not delivered") }
+        let plan = try ProjectWake(directory:repo,job:job,topic:topic)
+        try await b.approveAndWake(plan,executable:app.path)
+        guard b.sessionURL(job) != nil, b.jobs.first?.state == .claimed,
+              try ProjectWake.git(repo,["branch","--show-current"]) == plan.branch,
+              try ProjectWake.git(repo,["diff","--name-only"]) == "labels.py" else { throw Problem("Unexpected project state") }
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
+        check.arguments = ["-B","test_labels.py"]
+        check.currentDirectoryURL = repo
+        try check.run()
+        check.waitUntilExit()
+        precondition(check.terminationStatus == 0)
+        do { try await b.approveAndWake(plan,executable:app.path); fatalError("Duplicate wake") }
+        catch { print("Duplicate wake refused") }
+        print("Project wake loopback passed")
+    }
+}
