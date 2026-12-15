@@ -127,10 +127,10 @@ struct Dashboard: View {
             Text("连接另一台 Mac").font(.headline)
             if peer.trustedMode {
                 HStack {
-                    Text(peer.trustedAddress.isEmpty ? "正在连接可信设备…" : "可信主持地址 " + peer.trustedAddress)
+                    Text(peer.trustedAddress.isEmpty ? "仅连接已保存的可信设备" : "可信主持地址 " + peer.trustedAddress)
                         .textSelection(.enabled)
                     Spacer()
-                    Button("取消连接") { peer.stop() }
+                    Button("停止连接") { peer.stop() }
                 }
             } else if peer.invitation.isEmpty {
                 HStack {
@@ -258,7 +258,8 @@ struct Dashboard: View {
                 Spacer()
                 if peer.online {
                     let features = [peer.supportsHistory ? "历史" : nil, peer.invites.supported ? "主题邀请" : nil,
-                                    peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil]
+                                    peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil,
+                                    peer.canRetry ? "重连" : nil]
                         .compactMap { $0 }.joined(separator: " · ")
                     Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")
                 }
@@ -375,6 +376,9 @@ private struct DeviceTrustPanel: View {
             }
             if peer.online, peer.trustedMode {
                 Label("已使用保存的设备密钥验证对方", systemImage: "checkmark.shield")
+                if peer.canRetry {
+                    Text("意外断线后由加入端重试原地址。点「断开」可停止。地址变化时请重新主持。")
+                }
             } else if let code = peer.trustCode {
                 if peer.savedLocally && peer.savedRemotely {
                     Text("双方均已保存。下次连接可在「设备信任」中主持或加入。")
@@ -402,7 +406,7 @@ private struct DeviceTrustPanel: View {
                     Text("请将下方地址告知已互信的对方，仅包含 IP 和端口。")
                     Text(peer.trustedAddress).font(.body.monospaced()).textSelection(.enabled)
                 }
-                Button("取消连接") { peer.stop() }
+                Button("停止连接") { peer.stop() }
             } else if !peer.invitation.isEmpty {
                 Text("请在邀请配对成功后核对确认码。要使用已保存的密钥，请先取消邀请。")
             } else {
