@@ -34,6 +34,8 @@ private actor TestKeyStore: DeviceKeyStore {
         precondition(message.text == "1" && message.kind == "hello")
         message.capabilities = ["progress_v1", "topicInviteV1", "developmentV1"]
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
+        message.capabilities = ["trustedRetryV1"]
+        precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
         message.appVersion = "0.4.1\n"
         message.appBuild = "8\t"
         message.capabilities = ["sharedHistoryV1", "developmentV1", "progress_v1", "progress_v1"]
@@ -57,7 +59,7 @@ private actor TestKeyStore: DeviceKeyStore {
         try await wait("hello") { a.invites.supported && b.invites.supported }
         precondition(a.supportsDevelopment && b.supportsDevelopment)
         for node in [a,b] {
-            precondition(node.remoteInfo == RuntimeInfo.local)
+            precondition(node.remoteInfo == RuntimeInfo.local && !node.canRetry)
             precondition(node.remoteInfo?.label != "未知" && node.supportsProgress)
         }
         let firstCode = a.trustCode!
@@ -142,7 +144,7 @@ private actor TestKeyStore: DeviceKeyStore {
         try await d.joinTrusted(c.trustedAddress)
         try await wait("trusted reconnect") { c.online && d.online }
         for node in [c,d] {
-            precondition(node.trustedMode && node.trustCode == nil && node.topic == nil && !node.allow)
+            precondition(node.canRetry && node.trustedMode && node.trustCode == nil && node.topic == nil && !node.allow)
         }
         let request = Packet(id: UUID(), kind: "connection_status", text: "")
         let inbox = Bridge.folder.appendingPathComponent(request.id.uuidString)
@@ -152,9 +154,44 @@ private actor TestKeyStore: DeviceKeyStore {
         let status = try JSONSerialization.jsonObject(with: Data(reply.text.utf8)) as? [String:Any]
         precondition(status?["trusted"] as? Bool == true && status?["online"] as? Bool == true)
         precondition(!reply.text.contains(code) && !reply.text.contains(l.base64EncodedString()))
+        // A dropped transport leaves the trusted listener alive. Only the guest retries.
+        try c.bind(topic)
+        try d.bind(topic)
+        c.allow = true; d.allow = true
+        c.connectionLost("test drop")
+        try await wait("guest backoff") { !d.online && d.trustedMode }
+        precondition(!c.allow && !d.allow && c.topic == nil && d.topic == nil)
+        try await wait("automatic trusted reconnect") {
+            d.tick(); d.tick()
+            return c.online && d.online
+        }
+        precondition(!c.allow && !d.allow && c.topic == nil && d.topic == nil)
+        precondition(c.jobs.isEmpty && d.jobs.isEmpty)
+        c.connectionLost("second test drop")
+        try await wait("cancel in backoff") { !d.online && d.trustedMode }
+        d.stop()
+        try await Task.sleep(for: .seconds(2.6))
+        d.tick()
+        precondition(!d.trustedMode && !d.online && !c.online)
+        try await d.joinTrusted(c.trustedAddress)
+        try await wait("manual restart") { c.online && d.online }
+        c.stop()
+        try await wait("host requested disconnect") { !d.online && !d.trustedMode }
+        try await c.hostTrusted("127.0.0.1")
+        try await wait("host restarted") { !c.trustedAddress.isEmpty }
+        try await d.joinTrusted(c.trustedAddress)
+        try await wait("trusted again") { c.online && d.online }
+        d.connectionLost("invalid packet", authenticationFailed: true)
+        try await wait("authentication failure") { !c.online && !d.online }
+        precondition(!d.trustedMode && !d.canRetry)
+        try await d.joinTrusted(c.trustedAddress)
+        try await wait("rejoin after manual approval") { c.online && d.online }
+        c.connectionLost("drop before revoke")
+        try await wait("revoke in backoff") { !d.online && d.trustedMode }
         try await d.revokeTrust()
         try await wait("revoked") { !c.online && !d.online }
         do { try await d.joinTrusted(c.trustedAddress); fatalError("revoked credential reused") } catch {}
-        print("Encrypted invitation and device trust loopback passed")
+        precondition(!d.trustedMode)
+        print("Encrypted invitation, device trust and reconnect loopback passed")
     }
 }

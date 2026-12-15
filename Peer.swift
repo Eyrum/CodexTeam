@@ -28,7 +28,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -44,6 +44,7 @@ struct RuntimeInfo: Encodable, Equatable {
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
+            if name == "trustedRetryV1" { return offered.contains(name) && offered.contains("deviceTrustV1") }
             if name == "deviceTrustV1" { return offered.contains(name) }
             guard offered.contains("sharedHistoryV1"), offered.contains(name) else { return false }
             return name != "progress_v1" || offered.contains("developmentV1")
@@ -84,6 +85,12 @@ struct RuntimeInfo: Encodable, Equatable {
     var testing = false
     private var listener: NWListener?
     private var link: NWConnection?
+    private var retryTarget: NWEndpoint?
+    private var reconnect = Reconnect()
+    private var uptime: Double { ProcessInfo.processInfo.systemUptime }
+    var canRetry: Bool {
+        trustedMode && remoteInfo?.capabilities.contains("trustedRetryV1") == true
+    }
     private var secret = Data()
     private let store: any DeviceKeyStore
     private var ephemeral: Curve25519.KeyAgreement.PrivateKey?
@@ -240,7 +247,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     private func trustedKey() async throws -> Data {
-        guard !accessingKeychain, listener == nil, link == nil else { throw Problem("请先断开或取消原邀请") }
+        guard !accessingKeychain, !trustedMode, listener == nil, link == nil else { throw Problem("请先断开或取消原邀请") }
         accessingKeychain = true
         defer { accessingKeychain = false }
         let key = try await store.load()
@@ -267,6 +274,11 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func stop(_ message: String = "已断开") {
+        if listener != nil, online, canRetry {
+            send(Packet(id: UUID(), kind: "trusted_stop", text: ""), final: true)
+        }
+        retryTarget = nil
+        reconnect = Reconnect()
         listener?.cancel()
         listener = nil
         invitation = ""
@@ -274,10 +286,17 @@ struct RuntimeInfo: Encodable, Equatable {
         trustedMode = false
         secret = Data()
         allow = false
-        disconnect(message)
+        connectionLost(message)
     }
 
-    private func disconnect(_ message: String) {
+    func connectionLost(_ message: String, authenticationFailed: Bool = false) {
+        let now = uptime
+        var retryAt: Double?
+        if retryTarget != nil {
+            let event: Reconnect.Event = authenticationFailed
+                ? .authenticationFailed(reconnect.attempt) : .lost(reconnect.attempt)
+            retryAt = reconnect.handle(event, now: now, jitter: .random(in: -0.2...0.2)).retryAt
+        }
         stopWake()
         link?.cancel()
         link = nil
@@ -293,7 +312,9 @@ struct RuntimeInfo: Encodable, Equatable {
         remoteConfirmed = false
         savedLocally = false
         savedRemotely = false
-        if listener == nil {
+        if listener == nil && retryAt == nil {
+            retryTarget = nil
+            reconnect = Reconnect()
             trustedMode = false
             secret = Data()
         }
@@ -304,7 +325,11 @@ struct RuntimeInfo: Encodable, Equatable {
         scope = nil
         history.removeAll()
         allow = false
-        status = message
+        if let retryAt {
+            status = "约 \(Int(ceil(retryAt - now))) 秒后重连"
+        } else {
+            status = message
+        }
         let waiting = pending
         pending.removeAll()
         for cb in waiting.values { cb(false, "连接中断，执行结果未知") }
@@ -371,15 +396,16 @@ struct RuntimeInfo: Encodable, Equatable {
             DispatchQueue.main.async {
                 guard let self, let c, self.link === c else { return }
                 switch state {
-                case .ready: self.handshake(c, host: host)
-                case .failed, .cancelled: self.disconnect("连接失败，请检查地址和防火墙")
+                case .ready where self.sender == nil: self.handshake(c, host: host)
+                case .waiting where self.online && self.canRetry: self.connectionLost("网络连接中断")
+                case .failed, .cancelled: self.connectionLost("连接失败，请检查地址和防火墙")
                 default: break
                 }
             }
         }
         c.start(queue: .main)
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak c] in
-            if let self, let c, self.link === c, !self.online { self.disconnect("连接超时") }
+            if let self, let c, self.link === c, !self.online { self.connectionLost("连接超时") }
         }
     }
 
@@ -387,9 +413,9 @@ struct RuntimeInfo: Encodable, Equatable {
         c.receive(minimumIncompleteLength: size, maximumLength: size) { [weak self, weak c] data, _, _, _ in
             DispatchQueue.main.async {
                 guard let self, let c, self.link === c else { return }
-                guard let data, data.count == size else { self.disconnect("连接已关闭"); return }
+                guard let data, data.count == size else { self.connectionLost("连接已关闭"); return }
                 do { try then(data) }
-                catch { self.disconnect("配对失败或消息校验失败") }
+                catch { self.connectionLost("配对失败或消息校验失败", authenticationFailed: true) }
             }
         }
     }
@@ -420,15 +446,22 @@ struct RuntimeInfo: Encodable, Equatable {
         }
     }
 
-    private func send(_ msg: Packet) {
+    private func send(_ msg: Packet, final: Bool = false) {
         guard let c = link, let sender else { return }
         do {
             tx += 1
             let frame = try ChaChaPoly.seal(JSONEncoder().encode(msg), using: sender,
                                             authenticating: Data(String(tx).utf8)).combined
             let head = withUnsafeBytes(of: UInt32(frame.count).bigEndian) { Data($0) }
-            c.send(content: head + frame, completion: .idempotent)
-        } catch { disconnect("加密失败") }
+            if final {
+                link = nil
+                c.send(content: head + frame, contentContext: .finalMessage, isComplete: true,
+                       completion: .contentProcessed { _ in c.cancel() })
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { c.cancel() }
+            } else {
+                c.send(content: head + frame, completion: .idempotent)
+            }
+        } catch { connectionLost("加密失败", authenticationFailed: true) }
     }
 
     private func readFrame(_ c: NWConnection) {
@@ -457,6 +490,17 @@ struct RuntimeInfo: Encodable, Equatable {
                     self.ephemeral = nil
                     self.sessionSalt = Data()
                     self.remoteInfo = info
+                    if self.listener == nil && self.canRetry {
+                        let now = self.uptime
+                        if self.retryTarget == nil {
+                            self.retryTarget = c.endpoint
+                            _ = self.reconnect.handle(.start, now: now)
+                        }
+                        _ = self.reconnect.handle(.connected(self.reconnect.attempt), now: now)
+                    } else {
+                        self.retryTarget = nil
+                        self.reconnect = Reconnect()
+                    }
                     self.invites = TopicInvites(remote: info.capabilities)
                     self.online = true
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
@@ -471,8 +515,13 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func tick() {
+        if let target = retryTarget, trustedMode, link == nil, listener == nil,
+           reconnect.state == .backoff,
+           reconnect.handle(.timer(reconnect.attempt), now: uptime).connect != nil {
+            connect(NWConnection(to: target, using: .tcp), host: false)
+        }
         guard online else { return }
-        if Date().timeIntervalSince(lastReceived) > 45 { disconnect("对端超时，请重新连接"); return }
+        if Date().timeIntervalSince(lastReceived) > 45 { connectionLost("对端超时，请重新连接"); return }
         if Date().timeIntervalSince(lastPing) > 10 {
             lastPing = Date()
             send(Packet(id: UUID(), kind: "ping", text: ""))
@@ -539,6 +588,8 @@ struct RuntimeInfo: Encodable, Equatable {
             if msg.text == trustCode { remoteConfirmed = true }
         case "trust_saved":
             if msg.text == trustCode && localConfirmed && remoteConfirmed { savedRemotely = true }
+        case "trusted_stop":
+            if listener == nil && canRetry { stop("对端已主动断开") }
         case "ping": return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }
