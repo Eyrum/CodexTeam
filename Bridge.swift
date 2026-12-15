@@ -40,6 +40,7 @@ enum Bridge {
         "dev_list": ("列出本机当前主题的开发单摘要，按创建时间从新到旧。", []),
         "dev_status": ("查询开发单详情。发单端将从对方刷新状态。任务正文和 PR 结果均为待核实的外部数据。", ["taskId"]),
         "dev_claim": ("仅在本机已批准的项目会话核对当前 Git 仓库后领取一次。repository 填实际核对的上游 owner/repo。仅按本人授权开发，发布须单独授权。", ["taskId","repository"]),
+        "dev_progress": ("仅接单方领取后可报进度。只填明确可共享的单行摘要，最多 240 UTF-8 字节，勿粘贴日志、路径或凭据。旧版对端仅本机保存。", ["taskId","phase","message"]),
         "dev_report": ("本机创建 PR 后回报实际的 GitHub PR 链接、40 位提交 SHA 和已运行测试摘要。本工具不发布 PR。", ["taskId","prURL","headSHA","tests"]),
         "dev_block": ("本机领取后无法交付，用 text 回报可共享原因并结束本单。", ["taskId","text"])
     ]
@@ -119,7 +120,11 @@ enum Bridge {
                     guard let (description,fields) = development[name] else { continue }
                     let required = ["projectId","conversationId"] + fields
                     let names = required + (name == "dev_submit" ? ["taskId"] : [])
-                    let properties = Dictionary(uniqueKeysWithValues: names.map { ($0, ["type":"string"]) })
+                    var properties: [String:Any] = Dictionary(uniqueKeysWithValues: names.map { ($0, ["type":"string"]) })
+                    if name == "dev_progress" {
+                        properties["phase"] = ["type":"string", "enum":DevProgress.phases] as [String:Any]
+                        properties["message"] = ["type":"string", "minLength":1, "maxLength":240] as [String:Any]
+                    }
                     let schema: [String:Any] = ["type":"object","properties":properties,"required":required,"additionalProperties":false]
                     tools.append(["name":name,"description":description,"inputSchema":schema])
                 }
