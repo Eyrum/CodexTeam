@@ -35,6 +35,10 @@ struct Packet: Codable, Sendable {
     @Published private(set) var supportsDevelopment = false
     @Published private(set) var supportsProgress = false
     @Published private(set) var invites = TopicInvites()
+    @Published private(set) var waking: UUID?
+    @Published private(set) var wakeNotes: [UUID:String] = [:]
+    private var wakeProcess: Process?
+    private var wakeCancelled = false
     private var db: HistoryStore?
     private var scope: String?
     var testing = false
@@ -50,7 +54,7 @@ struct Packet: Codable, Sendable {
     private var lastReceived = Date()
     private var lastPing = Date()
 
-    private var canNegotiate: Bool { online && !busy && pending.isEmpty }
+    private var canNegotiate: Bool { online && !busy && waking == nil && pending.isEmpty }
 
     func invite(_ selection: Topic) throws {
         guard canNegotiate, topic == nil || topic == selection else { throw Problem("请先完成任务或解除现有绑定") }
@@ -81,7 +85,7 @@ struct Packet: Codable, Sendable {
     }
 
     private func applyBinding(_ selection: Topic?) throws {
-        guard online, !busy, pending.isEmpty else { throw Problem("请先连接并等待当前任务完成") }
+        guard canNegotiate else { throw Problem("请先连接并等待当前任务完成") }
         if let selection {
             guard supportsHistory else { throw Problem("对端不支持共享主题，请升级") }
             let folder = Bridge.folder.appendingPathComponent("History", isDirectory: true)
@@ -101,6 +105,7 @@ struct Packet: Codable, Sendable {
             jobs = []
             history.removeAll()
         }
+        if selection != topic { wakeNotes = [:] }
         topic = selection
     }
 
@@ -163,11 +168,13 @@ struct Packet: Codable, Sendable {
     }
 
     private func disconnect(_ message: String) {
+        stopWake()
         link?.cancel()
         link = nil
         sender = nil
         receiver = nil
         online = false
+        wakeNotes = [:]
         supportsHistory = false
         supportsDevelopment = false
         supportsProgress = false
@@ -584,6 +591,98 @@ extension Peer {
             send(Packet(id:msg.id,kind:"ok",text:try item.wireJSON(supportsProgress:supportsProgress),topic:topic))
         } catch {
             if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }
+        }
+    }
+}
+
+extension Peer {
+    private func wakeKey(_ field: String) -> String {
+        "CodexTeam.wake.\(scope ?? "").\(field)"
+    }
+
+    func savedDirectory(_ job: DevJob) -> URL? {
+        guard scope != nil, let path = UserDefaults.standard.string(forKey:wakeKey(job.repository)) else { return nil }
+        return URL(fileURLWithPath:path, isDirectory:true)
+    }
+
+    func sessionURL(_ job: DevJob) -> URL? {
+        guard scope != nil, job.incoming,
+              let value = UserDefaults.standard.string(forKey:wakeKey(job.id.uuidString)),
+              let id = UUID(uuidString:value) else { return nil }
+        return URL(string:"codex://threads/" + id.uuidString.lowercased())
+    }
+
+    func stopWake() {
+        wakeCancelled = true
+        if let process = wakeProcess, process.isRunning { process.terminate() }
+    }
+
+    func approveAndWake(_ plan: ProjectWake, executable: String) async throws {
+        let item = plan.job
+        guard waking == nil, online, !invites.pending, topic == plan.topic,
+              let scope, let connection = link, try job(item.id) == item else {
+            throw Problem("请核对当前连接、开发单和正在运行的会话")
+        }
+        guard let cli = Codex.path else { throw Problem("找不到 Codex CLI") }
+        wakeCancelled = false
+        waking = item.id
+        defer { waking = nil; wakeProcess = nil }
+        let network = try await Task.detached {
+            let network = try Codex.network()
+            _ = try Codex.check(network)
+            return network
+        }.value
+        guard !wakeCancelled, link === connection, self.scope == scope, topic == plan.topic, !invites.pending else {
+            throw Problem("连接或主题已变化，请重新确认")
+        }
+        let process = try plan.process(cli:cli, executable:executable, network:network)
+        let output = Pipe()
+        process.standardOutput = output
+        let threadKey = wakeKey(item.id.uuidString)
+        try decide(item,approve:true)
+        do {
+            try await Task.detached { try plan.prepareBranch() }.value
+            guard !wakeCancelled, link === connection, self.scope == scope, try job(item.id).state == .approved else {
+                throw Problem("连接或开发单已变化，请检查本机任务分支")
+            }
+            UserDefaults.standard.set(plan.directory.path, forKey:wakeKey(item.repository))
+            try process.run()
+            wakeProcess = process
+            wakeNotes[item.id] = "已启动，等待项目会话领取"
+            let watchdog = Task {
+                try await Task.sleep(for:.seconds(120))
+                if self.scope == scope && self.jobs.first(where:{ $0.id == item.id })?.state == .approved {
+                    self.stopWake()
+                }
+                try await Task.sleep(for:.seconds(1680))
+                self.stopWake()
+            }
+            defer { watchdog.cancel() }
+            var completed = false
+            var thread: UUID?
+            for try await line in output.fileHandleForReading.bytes.lines {
+                guard let event = try? JSONSerialization.jsonObject(with:Data(line.utf8)) as? [String:Any],
+                      let type = event["type"] as? String else { continue }
+                if type == "thread.started", thread == nil, let raw = event["thread_id"] as? String,
+                   let id = UUID(uuidString:raw) {
+                    thread = id
+                    UserDefaults.standard.set(id.uuidString, forKey:threadKey)
+                    if self.scope == scope { wakeNotes[item.id] = "项目会话已启动" }
+                }
+                if type == "turn.completed" { completed = true }
+                if type == "turn.failed" { completed = false }
+            }
+            await Task.detached { process.waitUntilExit() }.value
+            guard self.scope == scope else { return }
+            guard try job(item.id).state != .approved else { throw Problem("会话未领取，请核对分支并手动领取") }
+            guard !wakeCancelled, completed, process.terminationStatus == 0 else { throw Problem("会话已停止，请核对改动并继续处理") }
+            wakeNotes[item.id] = "本轮已结束，请核对改动和测试。发布需本人另行授权。"
+        } catch {
+            stopWake()
+            if self.scope == scope {
+                wakeNotes[item.id] = (error as? Problem)?.localizedDescription ?? "唤醒中断，请检查任务分支和本机会话"
+            }
+            throw error
         }
     }
 }
