@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Network
 
 private actor TestKeyStore: DeviceKeyStore {
     var key: Data?
@@ -15,16 +16,71 @@ private actor TestKeyStore: DeviceKeyStore {
 }
 
 @main @MainActor enum InviteLoopback {
-    static func wait(_ label: String, until ready: () -> Bool) async throws {
-        for _ in 0..<250 {
+    static func wait(_ label: String, seconds: Int = 5, until ready: () -> Bool) async throws {
+        for _ in 0..<(seconds * 50) {
             if ready() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
         throw Problem("Timeout: " + label)
     }
 
+    static func checkBonjour() async throws {
+        let left = TestKeyStore(), right = TestKeyStore()
+        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try await left.save(key)
+        try await right.save(key)
+        let topic = try Topic("local", "recovery")
+        let path = Bridge.folder
+        let host = Peer(store:left, historyURL:path.appendingPathComponent("first.db"))
+        let guest = Peer(store:right, historyURL:path.appendingPathComponent("second.db"))
+        defer { guest.stop(); host.stop() }
+        try await guest.findTrusted()
+        try await host.hostTrusted("127.0.0.1")
+        try await wait("Bonjour first handshake", seconds: 25) {
+            guest.tick(); host.tick(); return guest.online && host.online
+        }
+        guard guest.canRetry && host.canRetry else { throw Problem("no retry") }
+        let first = host.trustedAddress
+        try host.bind(topic)
+        try guest.bind(topic)
+        guest.allow = true
+        let review = Packet(id: UUID(), kind: "review", text: "bonjour fixture", topic: topic)
+        let order = Packet(id: UUID(), kind: "dev_submit",
+                           text: #"{"repository":"fixture/demo","text":"read only"}"#, topic: topic)
+        for request in [review, order] {
+            var accepted: Bool?
+            host.submit(request) { ok, _ in accepted = ok }
+            try await wait("fixture receipt") { accepted != nil }
+            guard accepted == true else { throw Problem("fixture not accepted") }
+        }
+        let ids = host.jobs.map { $0.id }
+        guard ids.count == 1 else { throw Problem("missing development order") }
+        host.connectionLost("test")
+        host.stop()
+        try await wait("disconnected") { !guest.online && guest.trustedMode }
+        try await host.hostTrusted("127.0.0.1")
+        try await wait("Bonjour on another port", seconds: 40) {
+            guest.tick(); host.tick(); return guest.online && host.online
+        }
+        guard first != host.trustedAddress, guest.topic == topic && host.topic == topic,
+              !guest.allow, !host.allow else { throw Problem("restoration mismatch") }
+        for node in [host, guest] {
+            guard node.jobs.map({ $0.id }) == ids, node.jobs.first?.state == .pending,
+                  node.waking == nil, node.history.contains(where: { $0.contains(review.id.uuidString) })
+            else { throw Problem("review or order not restored") }
+        }
+        print("Bonjour discovery, port change, topic and records passed")
+        host.stop()
+        try await wait("explicit stop") { !guest.online && !guest.trustedMode }
+        print("Stop PASS")
+    }
+
     static func main() async throws {
         guard ProcessInfo.processInfo.environment["TEAM_BOX"] != nil else { throw Problem("Missing test inbox") }
+        if CommandLine.arguments.dropFirst().first == "--test-discovery" {
+            try await checkBonjour()
+            return
+        }
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""
             {"id":"\(UUID())","kind":"hello","text":"1","capabilities":["sharedHistoryV1","future"]}
             """.utf8))
@@ -34,7 +90,9 @@ private actor TestKeyStore: DeviceKeyStore {
         precondition(message.text == "1" && message.kind == "hello")
         message.capabilities = ["progress_v1", "topicInviteV1", "developmentV1"]
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
-        message.capabilities = ["trustedRetryV1", "topicResumeV1", "legacyImportV1"]
+        message.capabilities = ["deviceTrustV1", "discoveryV1"]
+        precondition(RuntimeInfo(hello: message).capabilities == ["deviceTrustV1"])
+        message.capabilities = ["trustedRetryV1", "topicResumeV1", "legacyImportV1", "discoveryV1"]
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
         message.appVersion = "0.4.1\n"
         message.appBuild = "8\t"
@@ -222,6 +280,46 @@ private actor TestKeyStore: DeviceKeyStore {
         try await wait("revoked") { !c.online && !d.online }
         do { try await d.joinTrusted(c.trustedAddress); fatalError("revoked credential reused") } catch {}
         precondition(!d.trustedMode)
-        print("Encrypted invitation, device trust and reconnect loopback passed")
+        try await right.save(l)
+        try await d.findTrusted()
+        func target(_ address: String, _ host: NWEndpoint.Host) -> NWEndpoint {
+            let port = UInt16(address.split(separator: ":").last!)!
+            return .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!)
+        }
+        let firstTarget = target(c.trustedAddress, .ipv4(.loopback))
+        d.updateCandidate(firstTarget)
+        d.updateCandidate(firstTarget)
+        try await wait("find trusted host") { d.online && c.online }
+        try c.bind(topic)
+        try d.bind(topic)
+        let replacementHost = Peer(store: left,historyURL:firstDB)
+        replacementHost.testing = true
+        defer { replacementHost.stop() }
+        try await replacementHost.hostTrusted("127.0.0.1")
+        try await wait("new listener") { !replacementHost.trustedAddress.isEmpty }
+        let changed = target(replacementHost.trustedAddress, .ipv6(.loopback))
+        precondition(changed != firstTarget)
+        d.updateCandidate(changed)
+        precondition(c.online && d.online && !replacementHost.online)
+        c.connectionLost("network switch")
+        try await wait("new endpoint backoff") { !d.online && d.trustedMode }
+        d.updateCandidate(nil)
+        try await Task.sleep(for: .seconds(1.3))
+        d.tick()
+        precondition(!c.online && !d.online && !replacementHost.online)
+        precondition(d.status.contains("正在寻找"))
+        d.updateCandidate(changed)
+        try await wait("new address and topic recovered") {
+            d.tick()
+            return d.online && replacementHost.online
+        }
+        precondition(!c.online && d.topic == topic && replacementHost.topic == topic)
+        precondition(!d.allow && !replacementHost.allow && d.jobs == [job])
+        d.stop()
+        try await wait("intentional disconnect") { !replacementHost.online }
+        d.updateCandidate(changed)
+        d.tick()
+        precondition(!d.online && !d.trustedMode)
+        print("Encrypted recovery, migration and endpoint switch passed")
     }
 }
