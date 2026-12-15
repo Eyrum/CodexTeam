@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.5.0
-suffix=-alpha.1
-build=8
+suffix=-alpha.2
+build=9
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -22,7 +22,7 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
 flags+=(-target "$(uname -m)-apple-macos14.0" -module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
-flags+=("$temp/AppVersion.swift")
+flags+=("$temp/AppVersion.swift" DeviceTrust.swift)
 if [[ "${1:-}" == "--test-wake" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeLoopback.swift -o "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check"

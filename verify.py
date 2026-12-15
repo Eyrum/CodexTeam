@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as temp:
             assert not info["isError"]
             return json.loads(info["content"][0]["text"])
         offline = status("a")
-        assert set(offline) == {"local", "online"} and not offline["online"]
+        assert set(offline) == {"local", "online", "trusted"} and not offline["online"] and not offline["trusted"]
         bundle = plistlib.loads((Path(app).parents[1]/"Info.plist").read_bytes())
         assert offline["local"]["version"].split("-")[0] == bundle["CFBundleShortVersionString"]
         assert offline["local"]["build"] == bundle["CFBundleVersion"]
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as temp:
         expect(a,"已配对"); expect(b,"已配对")
         for side in ("a", "b"):
             info = status(side)
-            assert info["online"] and info["remote"] == info["local"] == offline["local"]
+            assert info["online"] and not info["trusted"] and info["remote"] == info["local"] == offline["local"]
         assert call('a','team_ask','TEST')['isError']
         b.terminate(); b.wait(); time.sleep(.7)
         assert status("a") == offline
@@ -251,7 +251,7 @@ with tempfile.TemporaryDirectory() as temp:
                 b=node("b",port, executable=app if current=="b" else previous)
                 expect(a,"已配对"); expect(b,"已配对")
                 info = status(current)
-                assert info["online"] and info["local"] == offline["local"]
+                assert info["online"] and not info["trusted"] and info["local"] == offline["local"]
                 assert info["remote"] == {"capabilities":["sharedHistoryV1","topicInviteV1","developmentV1","progress_v1"]}
         print("PASS",flush=True)
     finally:

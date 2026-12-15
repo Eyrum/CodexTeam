@@ -32,10 +32,12 @@ enum Bridge {
             if msg.kind == "connection_status" {
                 struct Status: Encodable {
                     let online: Bool
+                    let trusted: Bool
                     let local: RuntimeInfo
                     let remote: RuntimeInfo?
                 }
-                let status = Status(online: peer.online, local: .local, remote: peer.remoteInfo)
+                let status = Status(online: peer.online, trusted: peer.online && peer.trustedMode,
+                                    local: .local, remote: peer.remoteInfo)
                 do { respond(true, String(decoding: try JSONEncoder().encode(status), as: UTF8.self)) }
                 catch { respond(false, "无法读取连接状态") }
             } else {
