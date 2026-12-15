@@ -25,9 +25,21 @@ enum Bridge {
             guard file.pathExtension != "reply", let data = try? Data(contentsOf: file),
                   let msg = try? JSONDecoder().decode(Packet.self, from: data), msg.id == id,
                   (try? fm.removeItem(at: file)) != nil else { continue }
-            peer.submit(msg) { ok, text in
+            func respond(_ ok: Bool, _ text: String) {
                 let result = Packet(id: id, kind: ok ? "ok" : "error", text: text)
                 try? JSONEncoder().encode(result).write(to: url(id, "reply"), options: .atomic)
+            }
+            if msg.kind == "connection_status" {
+                struct Status: Encodable {
+                    let online: Bool
+                    let local: RuntimeInfo
+                    let remote: RuntimeInfo?
+                }
+                let status = Status(online: peer.online, local: .local, remote: peer.remoteInfo)
+                do { respond(true, String(decoding: try JSONEncoder().encode(status), as: UTF8.self)) }
+                catch { respond(false, "无法读取连接状态") }
+            } else {
+                peer.submit(msg, reply: respond)
             }
         }
     }
@@ -54,7 +66,10 @@ enum Bridge {
         }
         let id = UUID()
         let msg: Packet
-        if let (_,required) = development[name] {
+        if name == "connection_status" {
+            guard fields.isEmpty else { throw Problem("查询连接状态无需参数") }
+            msg = Packet(id:id, kind:name, text:"")
+        } else if let (_,required) = development[name] {
             let allowed = required + ["projectId","conversationId"] + (name == "dev_submit" ? ["taskId"] : [])
             guard Set(fields.keys).isSubset(of:allowed), required.allSatisfy({ fields[$0] != nil }) else {
                 throw Problem("开发单参数无效")
@@ -100,7 +115,7 @@ enum Bridge {
                 let version = params["protocolVersion"] as? String ?? ""
                 let supported = ["2024-11-05","2025-03-26","2025-06-18","2025-11-25"]
                 response["result"] = ["protocolVersion":supported.contains(version) ? version : "2025-11-25",
-                    "capabilities":["tools":[String:Bool]()],"serverInfo":["name":"codex-team","version":"0.4.1"]] as [String:Any]
+                    "capabilities":["tools":[String:Bool]()],"serverInfo":["name":"codex-team","version":AppVersion.version]] as [String:Any]
             case "ping": response["result"] = [String:Any]()
             case "tools/list":
                 let descriptions = [
@@ -121,6 +136,9 @@ enum Bridge {
                     return ["name":name, "inputSchema":schema,
                             "description":(descriptions[name] ?? "") + "。绑定后须同时传 projectId、conversationId。引用原评审传 reviewId，续接任务传 parentTaskId。仅处理获准共享的文本。"]
                 }
+                tools.append(["name":"connection_status",
+                              "description":"只读本机运行中的 Codex Team 连接状态、双方版本和共同能力。无需配对或绑定主题。",
+                              "inputSchema":["type":"object", "properties":[String:String](), "additionalProperties":false] as [String:Any]])
                 for name in development.keys.sorted() {
                     guard let (description,fields) = development[name] else { continue }
                     let required = ["projectId","conversationId"] + fields

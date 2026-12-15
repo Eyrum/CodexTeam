@@ -1,5 +1,6 @@
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import plistlib
 import sqlite3
 import subprocess as sp, tempfile, os, base64, json, time, sys, select, shutil
 app = str((Path(__file__).resolve().parent / "Codex Team.app/Contents/MacOS/CodexTeam").resolve())
@@ -30,7 +31,7 @@ def call(name,tool,text=None,**fields):
     req=''.join(json.dumps(dict(jsonrpc='2.0',id=i+1,method=m,params=v))+'\n' for i,(m,v) in enumerate(seq))
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
-    assert {x["name"] for x in tools["tools"]} == {"team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block"}
+    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block"}
     print(name,tool,result,flush=True)
     return result
 def sender(name,tool,problem,expected):
@@ -75,6 +76,16 @@ with tempfile.TemporaryDirectory() as temp:
         print(sp.check_output([app,"--probe"],text=True),flush=True)
         a=node("a")
         port=expect(a,"LISTEN ").split()[-1]
+        def status(side):
+            info = call(side, "connection_status")
+            assert not info["isError"]
+            return json.loads(info["content"][0]["text"])
+        offline = status("a")
+        assert set(offline) == {"local", "online"} and not offline["online"]
+        bundle = plistlib.loads((Path(app).parents[1]/"Info.plist").read_bytes())
+        assert offline["local"]["version"].split("-")[0] == bundle["CFBundleShortVersionString"]
+        assert offline["local"]["build"] == bundle["CFBundleVersion"]
+        assert call("a", "connection_status", text="invalid")["isError"]
         bad=node("bad",port,False,base64.b64encode(os.urandom(32)).decode())
         time.sleep(1.5)
         assert not select.select([a.stdout],[],[],0)[0]
@@ -82,8 +93,12 @@ with tempfile.TemporaryDirectory() as temp:
         print('wrong key not paired',flush=True)
         b=node("b",port,False)
         expect(a,"已配对"); expect(b,"已配对")
+        for side in ("a", "b"):
+            info = status(side)
+            assert info["online"] and info["remote"] == info["local"] == offline["local"]
         assert call('a','team_ask','TEST')['isError']
         b.terminate(); b.wait(); time.sleep(.7)
+        assert status("a") == offline
         a.terminate(); a.wait()
         a=node("a")
         port=expect(a,"LISTEN ").split()[-1]
@@ -227,6 +242,17 @@ with tempfile.TemporaryDirectory() as temp:
             assert scoped("a","context_publish","不能降级")["isError"]
             if "--real" in sys.argv:
                 assert result(call("a","team_ask","仅返回 LEGACY-OK。"))=="LEGACY-OK"
+        if os.environ.get("TEAM_V041"):
+            previous = str(Path(os.environ["TEAM_V041"]).resolve())
+            for current in ("a","b"):
+                close_pair()
+                a=node("a", executable=app if current=="a" else previous)
+                port=expect(a,"LISTEN ").split()[-1]
+                b=node("b",port, executable=app if current=="b" else previous)
+                expect(a,"已配对"); expect(b,"已配对")
+                info = status(current)
+                assert info["online"] and info["local"] == offline["local"]
+                assert info["remote"] == {"capabilities":["sharedHistoryV1","topicInviteV1","developmentV1","progress_v1"]}
         print("PASS",flush=True)
     finally:
         for p in procs:
