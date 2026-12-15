@@ -30,7 +30,7 @@ def call(name,tool,text=None,**fields):
     req=''.join(json.dumps(dict(jsonrpc='2.0',id=i+1,method=m,params=v))+'\n' for i,(m,v) in enumerate(seq))
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
-    assert {x["name"] for x in tools["tools"]} == {"team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_report","dev_block"}
+    assert {x["name"] for x in tools["tools"]} == {"team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block"}
     print(name,tool,result,flush=True)
     return result
 def sender(name,tool,problem,expected):

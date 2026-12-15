@@ -1,0 +1,107 @@
+"""Run with python3 Tests/progress_interop.py /path/to/v0.3.0/CodexTeam."""
+import base64
+import json
+import os
+from pathlib import Path
+import select
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
+
+
+def expect(proc, token):
+    deadline = time.monotonic() + 12
+    while select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+        line = proc.stdout.readline().decode()
+        if not line:
+            break
+        if token in line:
+            return line
+    raise RuntimeError("Loopback failed: " + token)
+
+
+def scenario(sender, receiver):
+    key = base64.b64encode(os.urandom(32)).decode()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        db_path = lambda side: root / side / "History/events.sqlite"
+
+        @contextmanager
+        def connected():
+            processes = []
+            try:
+                for side, exe in [("a", sender), ("b", receiver)]:
+                    env = dict(os.environ, TEAM_BOX=str(root / side), TEAM_TEST_KEY=key,
+                               TEAM_TEST_ALLOW="1", TEAM_TEST_TOPIC="fixture")
+                    env.pop("TEAM_PORT", None)
+                    if processes:
+                        env["TEAM_PORT"] = expect(processes[0], "LISTEN ").split()[-1]
+                    processes.append(subprocess.Popen([exe, "--loopback"], cwd=root, env=env,
+                                                      stdout=subprocess.PIPE, bufsize=0))
+                for proc in processes:
+                    expect(proc, "已配对")
+                yield
+            finally:
+                for proc in processes:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+
+        def call(side, name, fail=False, **args):
+            args.update(projectId="fixture", conversationId="fixture")
+            req = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=args))
+            raw = subprocess.check_output([APP, "--mcp"], input=json.dumps(req)+"\n", text=True,
+                                          env=dict(os.environ, TEAM_BOX=str(root / side)), timeout=20)
+            result = json.loads(raw)["result"]
+            assert result["isError"] == fail, result
+            if not fail:
+                return json.loads(result["content"][0]["text"])
+
+        repo = "fixture/demo"
+        with connected():
+            tid = call("a", "dev_submit", repository=repo, text="fixture")["taskId"]
+        # Simulate local approval only in the stopped test receiver's disposable database.
+        with sqlite3.connect(db_path("b")) as db:
+            assert db.execute("""UPDATE development SET j=json_set(j,'$.state','approved')
+                                 WHERE i=? AND json_extract(j,'$.state')='pending'""", (tid,)).rowcount == 1
+        with connected():
+            call("b", "dev_claim", taskId=tid, repository=repo)
+            if receiver == APP:
+                args = dict(taskId=tid, phase="testing", message="unit tests")
+                call("a", "dev_progress", fail=True, **args)
+                progress = call("b", "dev_progress", **args)["progress"]
+                assert progress["seq"] == 1
+                assert call("b", "dev_progress", **args)["progress"] == progress
+                if sender == APP:
+                    # Verify unsolicited push before issuing any query.
+                    for _ in range(50):
+                        with sqlite3.connect(db_path("a")) as db:
+                            row = db.execute("SELECT j FROM development WHERE i=?", (tid,)).fetchone()
+                        if json.loads(row[0]).get("progress") == progress:
+                            break
+                        time.sleep(.1)
+                    else:
+                        raise AssertionError("missing dev_update")
+        with connected():
+            refreshed = call("a", "dev_status", taskId=tid)
+            if receiver == sender == APP:
+                assert refreshed["progress"] == progress
+                assert call("b", "dev_progress", taskId=tid, phase="publishing",
+                            message="preparing PR")["progress"]["seq"] == 2
+            else:
+                assert "progress" not in refreshed
+            call("b", "dev_report", taskId=tid, prURL="https://github.com/fixture/demo/pull/1",
+                 headSHA="a"*40, tests="fixture")
+            assert call("a", "dev_status", taskId=tid)["state"] == "submitted"
+        print("PASS", "new" if sender == APP else "legacy", "->", "new" if receiver == APP else "legacy")
+
+
+if __name__ == "__main__":
+    legacy = Path(sys.argv[1]).resolve()
+    scenario(APP, APP)
+    scenario(legacy, APP)
+    scenario(APP, legacy)

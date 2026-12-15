@@ -33,6 +33,7 @@ struct Packet: Codable, Sendable {
     @Published private(set) var supportsHistory = false
     @Published private(set) var jobs = [DevJob]()
     @Published private(set) var supportsDevelopment = false
+    @Published private(set) var supportsProgress = false
     @Published private(set) var invites = TopicInvites()
     private var db: HistoryStore?
     private var scope: String?
@@ -169,6 +170,7 @@ struct Packet: Codable, Sendable {
         online = false
         supportsHistory = false
         supportsDevelopment = false
+        supportsProgress = false
         jobs = []
         invites = TopicInvites()
         topic = nil
@@ -271,7 +273,7 @@ struct Packet: Codable, Sendable {
             }
             self.sender = key(host)
             self.receiver = key(!host)
-            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: TopicInvites.capabilities + ["developmentV1"]))
+            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: TopicInvites.capabilities + ["developmentV1", "progress_v1"]))
             self.readFrame(c)
         }
     }
@@ -302,6 +304,7 @@ struct Packet: Codable, Sendable {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
                     self.supportsHistory = msg.capabilities?.contains("sharedHistoryV1") == true
                     self.supportsDevelopment = msg.capabilities?.contains("developmentV1") == true
+                    self.supportsProgress = self.supportsDevelopment && msg.capabilities?.contains("progress_v1") == true
                     self.invites = TopicInvites(remote: msg.capabilities ?? [])
                     self.online = true
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
@@ -479,7 +482,7 @@ extension Peer {
     private func updateLocal(_ item: DevJob) throws {
         try save(item)
         if online, supportsDevelopment {
-            send(Packet(id:UUID(), kind:"dev_update", text:try item.json(), topic:topic))
+            send(Packet(id:UUID(), kind:"dev_update", text:try item.wireJSON(supportsProgress:supportsProgress), topic:topic))
         }
     }
 
@@ -509,9 +512,12 @@ extension Peer {
         } else {
             guard let id = UUID(uuidString:fields["taskId"] ?? "") else { throw Problem("缺少有效 taskId") }
             item = try job(id)
-            if ["dev_claim","dev_report","dev_block"].contains(msg.kind) {
+            if ["dev_claim","dev_progress","dev_report","dev_block"].contains(msg.kind) {
                 let changed = try item.changing(msg.kind,fields)
-                try updateLocal(changed)
+                if changed != item {
+                    if msg.kind == "dev_progress" && !supportsProgress { try save(changed) }
+                    else { try updateLocal(changed) }
+                }
                 reply(true,try changed.json())
                 return
             }
@@ -532,7 +538,7 @@ extension Peer {
             }
             do {
                 let remote = try JSONDecoder().decode(DevJob.self,from:Data(text.utf8))
-                let updated = try self.job(item.id).mirroring(remote)
+                let updated = try self.job(item.id).mirroring(remote, supportsProgress:self.supportsProgress)
                 try self.save(updated)
                 reply(true,try updated.json())
             } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
@@ -551,7 +557,7 @@ extension Peer {
             switch msg.kind {
             case "dev_update":
                 let update = try JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8))
-                try save(job(update.id).mirroring(update))
+                try save(job(update.id).mirroring(update, supportsProgress:supportsProgress))
                 return
             case "dev_query":
                 guard let id = UUID(uuidString:msg.text), try job(id).incoming else { throw Problem("没有该接单记录") }
@@ -575,7 +581,7 @@ extension Peer {
                 }
             default: return
             }
-            send(Packet(id:msg.id,kind:"ok",text:try item.json(),topic:topic))
+            send(Packet(id:msg.id,kind:"ok",text:try item.wireJSON(supportsProgress:supportsProgress),topic:topic))
         } catch {
             if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }
         }
