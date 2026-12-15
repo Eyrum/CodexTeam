@@ -6,7 +6,7 @@ temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.5.0
 suffix=-alpha.4
-build=11
+build=12
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -22,17 +22,19 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
 flags+=(-target "$(uname -m)-apple-macos14.0" -module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
-flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift)
+flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift)
 if [[ "${1:-}" == "--test-wake" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeLoopback.swift -o "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check"
     exit 0
 fi
 if [[ "${1:-}" == "--test" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/main.swift -o "$temp/check"
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/main.swift -o "$temp/check"
     "$temp/check"
+fi
+if [[ "${1:-}" == "--test" || "${1:-}" == "--test-discovery" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/InviteLoopback.swift -o "$temp/check"
-    TEAM_BOX="$temp/inbox" "$temp/check"
+    TEAM_BOX="$temp/inbox" "$temp/check" "$1"
     exit 0
 fi
 mkdir -p "$app/Contents/MacOS"
@@ -47,7 +49,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$build</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSLocalNetworkUsageDescription</key><string>在局域网中连接配对的另一台 Mac，交换协作任务和回执。</string>
+<key>NSBonjourServices</key><array><string>_codexteam._tcp</string></array>
+<key>NSLocalNetworkUsageDescription</key><string>在局域网发现和连接已配对的 Mac，交换协作任务和回执。</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$app"

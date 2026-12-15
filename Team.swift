@@ -128,7 +128,7 @@ struct Dashboard: View {
             Text("连接另一台 Mac").font(.headline)
             if peer.trustedMode {
                 HStack {
-                    Text(peer.trustedAddress.isEmpty ? "仅连接已保存的可信设备" : "可信主持地址 " + peer.trustedAddress)
+                    Text(peer.trustedAddress.isEmpty ? "仅连接已保存的可信设备" : "主持时的地址 " + peer.trustedAddress)
                         .textSelection(.enabled)
                     Spacer()
                     Button("停止连接") { peer.stop() }
@@ -265,7 +265,8 @@ struct Dashboard: View {
                 if peer.online {
                     let features = [peer.supportsHistory ? "历史" : nil, peer.invites.supported ? "主题邀请" : nil,
                                     peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil,
-                                    peer.canRetry ? "重连" : nil]
+                                    peer.canRetry ? "重连" : nil,
+                                    peer.trustedMode && peer.remoteInfo?.capabilities.contains("discoveryV1") == true ? "发现" : nil]
                         .compactMap { $0 }.joined(separator: " · ")
                     Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")
                 }
@@ -416,8 +417,11 @@ private struct DeviceTrustPanel: View {
             }
             if peer.online, peer.trustedMode {
                 Label("已使用保存的设备密钥验证对方", systemImage: "checkmark.shield")
+                if peer.remoteInfo?.capabilities.contains("discoveryV1") == true {
+                    Text("已启用局域网发现，重连时优先验证新发现的地址。")
+                }
                 if peer.canRetry {
-                    Text("意外断线后由加入端重试原地址。点「断开」可停止。地址变化时请重新主持。")
+                    Text("意外断线时由加入端重试。点「断开」可停止。")
                 }
             } else if let code = peer.trustCode {
                 if peer.savedLocally && peer.savedRemotely {
@@ -443,20 +447,24 @@ private struct DeviceTrustPanel: View {
             } else if peer.trustedMode {
                 Text(peer.status)
                 if !peer.trustedAddress.isEmpty {
-                    Text("请将下方地址告知已互信的对方，仅包含 IP 和端口。")
+                    Text("对端可点「查找可信设备」。下方为主持时的地址。换网后若需手动加入，请先核对当前 IP。")
                     Text(peer.trustedAddress).font(.body.monospaced()).textSelection(.enabled)
+                }
+                if peer.trustedAddress.isEmpty {
+                    Text("未找到设备时，请检查双方局域网权限，或停止后手动输入地址。").foregroundStyle(.secondary)
                 }
                 Button("停止连接") { peer.stop() }
             } else if !peer.invitation.isEmpty {
                 Text("请在邀请配对成功后核对确认码。要使用已保存的密钥，请先取消邀请。")
             } else {
-                Text("首次使用请先在主窗口通过邀请配对。双方已保存设备密钥时，一端主持，另一端填入主持端显示的地址。")
+                Text("首次使用请先通过邀请配对并保存设备密钥。之后一端主持，另一端自动查找。找不到时可手动输入主持地址。")
                 HStack {
                     TextField("本机局域网 IPv4", text: $address)
                     Button("主持可信连接") { perform { try await peer.hostTrusted(address) } }
                 }
                 HStack {
-                    TextField("对端 IPv4:端口", text: $endpoint)
+                    Button("查找可信设备") { perform { try await peer.findTrusted() } }
+                    TextField("或输入对端 IPv4:端口", text: $endpoint)
                     Button("加入可信连接") { perform { try await peer.joinTrusted(endpoint) } }
                 }
                 Text(peer.status).foregroundStyle(.secondary)

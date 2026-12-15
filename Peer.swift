@@ -29,7 +29,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "topicResumeV1", "legacyImportV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -45,6 +45,9 @@ struct RuntimeInfo: Encodable, Equatable {
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
+            if name == "discoveryV1" {
+                return offered.contains(name) && offered.contains("trustedRetryV1") && offered.contains("deviceTrustV1")
+            }
             if name == "trustedRetryV1" { return offered.contains(name) && offered.contains("deviceTrustV1") }
             if name == "topicResumeV1" || name == "legacyImportV1" {
                 return offered.contains(name) && offered.contains("sharedHistoryV1") && offered.contains("deviceTrustV1")
@@ -90,6 +93,8 @@ struct RuntimeInfo: Encodable, Equatable {
     private var listener: NWListener?
     private var link: NWConnection?
     private var retryTarget: NWEndpoint?
+    private var discovery: TrustedDiscovery?
+    private var candidateEndpoint: NWEndpoint?
     private var reconnect = Reconnect()
     private var uptime: Double { ProcessInfo.processInfo.systemUptime }
     var canRetry: Bool {
@@ -354,6 +359,40 @@ struct RuntimeInfo: Encodable, Equatable {
         try host(address: address, key: key, port: 0, trusted: true)
     }
 
+    func findTrusted() async throws {
+        let key = try await trustedKey()
+        stop()
+        trustedMode = true
+        secret = key
+        status = "正在寻找可信设备…"
+        browseTrusted()
+    }
+
+    private func browseTrusted() {
+        guard discovery == nil, !testing else { return }
+        let browser = TrustedDiscovery()
+        discovery = browser
+        browser.startBrowsing(key: secret) { [weak self, weak browser] endpoint in
+            guard let self, let browser, self.discovery === browser else { return }
+            self.updateCandidate(endpoint)
+        }
+    }
+
+    func updateCandidate(_ endpoint: NWEndpoint?) {
+        guard trustedMode, listener == nil else { return }
+        candidateEndpoint = endpoint
+        guard link == nil, reconnect.state == .idle, let endpoint,
+              reconnect.handle(.start, now: uptime).connect != nil else { return }
+        connect(NWConnection(to: endpoint, using: .tcp), host: false)
+    }
+
+    private func stopDiscovery() {
+        let previous = discovery
+        discovery = nil
+        candidateEndpoint = nil
+        previous?.stop()
+    }
+
     func joinTrusted(_ endpoint: String) async throws {
         let parts = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 2, let ip = IPv4Address(String(parts[0])),
@@ -370,6 +409,7 @@ struct RuntimeInfo: Encodable, Equatable {
         if listener != nil, online, canRetry {
             send(Packet(id: UUID(), kind: "trusted_stop", text: ""), final: true)
         }
+        stopDiscovery()
         retryTarget = nil
         reconnect = Reconnect()
         listener?.cancel()
@@ -385,7 +425,7 @@ struct RuntimeInfo: Encodable, Equatable {
     func connectionLost(_ message: String, authenticationFailed: Bool = false) {
         let now = uptime
         var retryAt: Double?
-        if retryTarget != nil {
+        if reconnect.state == .online || reconnect.state == .connecting {
             let event: Reconnect.Event = authenticationFailed
                 ? .authenticationFailed(reconnect.attempt) : .lost(reconnect.attempt)
             retryAt = reconnect.handle(event, now: now, jitter: .random(in: -0.2...0.2)).retryAt
@@ -409,6 +449,7 @@ struct RuntimeInfo: Encodable, Equatable {
         savedLocally = false
         savedRemotely = false
         if listener == nil && retryAt == nil {
+            stopDiscovery()
             retryTarget = nil
             reconnect = Reconnect()
             trustedMode = false
@@ -464,6 +505,11 @@ struct RuntimeInfo: Encodable, Equatable {
                 guard let self, let server, self.listener === server, self.link == nil else { conn.cancel(); return }
                 self.connect(conn, host: true)
             }
+        }
+        if trusted && !testing {
+            let publisher = TrustedDiscovery()
+            discovery = publisher
+            publisher.startHosting(on: server, key: key)
         }
         server.start(queue: .main)
     }
@@ -600,12 +646,18 @@ struct RuntimeInfo: Encodable, Equatable {
                     self.remoteInfo = info
                     if self.listener == nil && self.canRetry {
                         let now = self.uptime
-                        if self.retryTarget == nil {
+                        if self.reconnect.state == .idle {
                             self.retryTarget = c.endpoint
                             _ = self.reconnect.handle(.start, now: now)
                         }
+                        if info.capabilities.contains("discoveryV1") {
+                            self.browseTrusted()
+                        } else {
+                            self.stopDiscovery()
+                        }
                         _ = self.reconnect.handle(.connected(self.reconnect.attempt), now: now)
                     } else {
+                        if self.listener == nil { self.stopDiscovery() }
                         self.retryTarget = nil
                         self.reconnect = Reconnect()
                     }
@@ -625,10 +677,16 @@ struct RuntimeInfo: Encodable, Equatable {
 
     func tick() {
         if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
-        if let target = retryTarget, trustedMode, link == nil, listener == nil,
-           reconnect.state == .backoff,
-           reconnect.handle(.timer(reconnect.attempt), now: uptime).connect != nil {
-            connect(NWConnection(to: target, using: .tcp), host: false)
+        if trustedMode, link == nil, listener == nil, reconnect.state == .backoff {
+            guard let target = candidateEndpoint ?? retryTarget else {
+                if status != "正在寻找可信设备…" { status = "正在寻找可信设备…" }
+                return
+            }
+            if reconnect.handle(.timer(reconnect.attempt), now: uptime).connect != nil {
+                connect(NWConnection(to: target, using: .tcp), host: false)
+            } else if status == "正在寻找可信设备…" {
+                status = "已发现候选设备，等待重试"
+            }
         }
         guard online else { return }
         if Date().timeIntervalSince(lastReceived) > 45 { connectionLost("对端超时，请重新连接"); return }
