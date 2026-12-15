@@ -7,6 +7,14 @@ struct Packet: Codable, Sendable {
     var id: UUID
     var kind: String
     var text: String
+    var topic: Topic?
+    var parentTaskId: String?
+    var reviewId: String?
+    var capabilities: [String]?
+
+    var event: SharedEvent {
+        SharedEvent(id: id.uuidString, kind: kind, text: text, parent: parentTaskId, review: reviewId)
+    }
 }
 
 @MainActor final class Peer: ObservableObject {
@@ -21,6 +29,10 @@ struct Packet: Codable, Sendable {
     @Published var checking = false
     @Published var health = "尚未验证模型连接"
     @Published var healthy: Bool?
+    @Published private(set) var topic: Topic?
+    @Published private(set) var supportsHistory = false
+    private var db: HistoryStore?
+    private var scope: String?
     var testing = false
     private var listener: NWListener?
     private var link: NWConnection?
@@ -33,6 +45,47 @@ struct Packet: Codable, Sendable {
     private var seen = Set<UUID>()
     private var lastReceived = Date()
     private var lastPing = Date()
+
+    func bind(_ selection: Topic?) throws {
+        guard online, !busy, pending.isEmpty else { throw Problem("请先连接并等待当前任务完成") }
+        if let selection {
+            guard supportsHistory else { throw Problem("对端不支持共享主题，请升级") }
+            let folder = Bridge.folder.appendingPathComponent("History", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let store = try HistoryStore(url: folder.appendingPathComponent("events.sqlite"))
+            let key = selection.scope(key: secret)
+            let rows = try store.recent(in: key, limit: 30, pending: false)
+            let uncertain = try store.recent(in: key, limit: 30, pending: true)
+            db = store
+            scope = key
+            history = rows.map { "\($0.kind) · \($0.id)\n\($0.text)" }
+            for entry in uncertain { record("未确认 · \(entry.id) · 不自动重发") }
+        } else {
+            db = nil
+            scope = nil
+            history.removeAll()
+        }
+        topic = selection
+    }
+
+    private func validate(_ msg: Packet) throws {
+        guard msg.topic == topic else { throw Problem("项目或主题未绑定或不匹配，已拒绝请求") }
+        if msg.topic == nil {
+            guard msg.parentTaskId == nil, msg.reviewId == nil, ["ask","delegate"].contains(msg.kind) else {
+                throw Problem("请显式指定并绑定项目和主题")
+            }
+        } else {
+            guard supportsHistory, db != nil, scope != nil else { throw Problem("未启用共享历史") }
+            for ref in [msg.parentTaskId,msg.reviewId].compactMap({ $0 }) {
+                guard UUID(uuidString: ref)?.uuidString == ref else { throw Problem("引用 ID 格式不正确") }
+            }
+        }
+    }
+
+    private func localHistory(_ msg: Packet) throws -> String {
+        guard let db, let scope else { throw Problem("未绑定主题") }
+        return try db.context(in: scope, parent: msg.parentTaskId, review: msg.reviewId)
+    }
 
     func record(_ value: String) {
         if testing { print(value); fflush(nil) }
@@ -79,6 +132,11 @@ struct Packet: Codable, Sendable {
         sender = nil
         receiver = nil
         online = false
+        supportsHistory = false
+        topic = nil
+        db = nil
+        scope = nil
+        history.removeAll()
         allow = false
         status = message
         let waiting = pending
@@ -116,11 +174,16 @@ struct Packet: Codable, Sendable {
         server.start(queue: .main)
     }
 
-    func join(_ code: String) throws {
+    func join(_ code: String, restoreAt address: String? = nil) throws {
         let parts = code.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { $0 == ":" || $0 == "#" })
         guard parts.count == 3, let ip = IPv4Address(String(parts[0])),
               let port = NWEndpoint.Port(String(parts[1])), port.rawValue != 0,
               let key = Data(base64Encoded: String(parts[2])), key.count == 32 else { throw Problem("邀请格式无效") }
+        if let address {
+            guard IPv4Address(address) != nil else { throw Problem("请输入本机局域网 IPv4") }
+            try host(address: address, key: key, port: 0)
+            return
+        }
         stop()
         secret = key
         connect(NWConnection(host: .ipv4(ip), port: port, using: .tcp), host: false)
@@ -170,7 +233,7 @@ struct Packet: Codable, Sendable {
             }
             self.sender = key(host)
             self.receiver = key(!host)
-            self.send(Packet(id: UUID(), kind: "hello", text: "1"))
+            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: ["sharedHistoryV1"]))
             self.readFrame(c)
         }
     }
@@ -199,7 +262,11 @@ struct Packet: Codable, Sendable {
                 self.lastReceived = Date()
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
+                    self.supportsHistory = msg.capabilities?.contains("sharedHistoryV1") == true
                     self.online = true
+                    if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
+                        try self.bind(Topic("fixture", name))
+                    }
                     self.status = "已加密连接"
                     self.record("已配对")
                 } else { self.handle(msg) }
@@ -219,9 +286,37 @@ struct Packet: Codable, Sendable {
 
     func submit(_ msg: Packet, reply: @escaping (Bool, String) -> Void) {
         guard online else { reply(false, "请先配对"); return }
-        guard pending.isEmpty, ["ask","delegate"].contains(msg.kind),
-              !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { reply(false, "请等待上次结果，内容限 6000 字节"); return }
-        pending[msg.id] = reply
+        let original: SharedEvent
+        do {
+            try validate(msg)
+            if msg.kind == "history" { reply(true, try localHistory(msg)); return }
+            guard pending.isEmpty else { throw Problem("请等待上次结果") }
+            if msg.kind == "recover" {
+                guard let db, let scope, let ref = msg.parentTaskId,
+                      let saved = try db.unconfirmed(ref, in: scope) else { throw Problem("本主题没有该待确认事件") }
+                original = saved
+            } else {
+                guard ["ask","delegate","review"].contains(msg.kind),
+                      !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { throw Problem("内容限 6000 字节") }
+                original = msg.event
+                if let db, let scope {
+                    _ = try localHistory(msg)
+                    guard try db.put(original, in: scope, pending: true) else { throw Problem("重复请求") }
+                }
+            }
+        } catch { reply(false, error.localizedDescription); return }
+        pending[msg.id] = { [weak self] ok, text in
+            guard let self else { return }
+            do {
+                if ok, msg.topic != nil {
+                    guard let db = self.db, let scope = self.scope else { throw Problem("绑定已失效") }
+                    try db.finish(original, result: text, in: scope)
+                }
+                let prefix = msg.topic != nil ? "\(original.kind == "review" ? "reviewId" : "taskId")=\(original.id)\n" : ""
+                self.record("回执 · \(prefix)\(text)")
+                reply(ok, prefix + text)
+            } catch { reply(false, original.id + " · " + error.localizedDescription) }
+        }
         record("发出 · \(msg.kind) · \(msg.text)")
         send(msg)
         DispatchQueue.main.asyncAfter(deadline: .now() + 125) { [weak self] in
@@ -234,34 +329,72 @@ struct Packet: Codable, Sendable {
         switch msg.kind {
         case "ping": return
         case "ok","error":
-            if let cb = pending.removeValue(forKey: id) {
-                record("回执 · \(msg.text)")
-                cb(msg.kind == "ok", msg.text)
-            }
+            guard let cb = pending.removeValue(forKey: id) else { return }
+            if msg.kind == "ok" && msg.topic != topic { cb(false, "对端未确认主题"); return }
+            cb(msg.kind == "ok", msg.text)
         case "accepted":
             if pending[id] != nil { record("对端已接单") }
-        case "ask","delegate":
-            if checking {
-                send(Packet(id: id, kind: "error", text: "对端正在自检，请稍后重试"))
-                return
-            }
-            guard allow, !busy, remaining > 0, !msg.text.isEmpty, msg.text.utf8.count <= 6000,
-                  seen.insert(id).inserted else {
-                send(Packet(id: id, kind: "error", text: "对端未开启接单、正忙、达到上限或请求重复"))
-                return
-            }
-            busy = true
-            remaining -= 1
-            record("接单 · \(msg.kind) · \(msg.text)")
-            send(Packet(id: id, kind: "accepted", text: ""))
-            Task { [weak original = link] in
-                let run = await Task.detached { Codex.execute(kind: msg.kind, text: msg.text) }.value
-                busy = false
-                updateHealth(run.ok, run.health)
-                let result = Packet(id: id, kind: run.ok ? "ok" : "error", text: run.reply)
-                record("本机结果 · \(result.text)")
-                if let original, original === link { send(result) }
-            }
+        case "recover":
+            do {
+                try validate(msg)
+                guard allow, let db, let scope, let ref = msg.parentTaskId,
+                      let saved = try db.get(ref, in: scope) else { throw Problem("对端没有对应记录或未开启接单") }
+                let text: String
+                if saved.kind == "review" { text = "评审已发布" }
+                else if let result = try db.get(ref + ":result", in: scope) { text = result.text }
+                else { throw Problem("未找到已完成的结果，不会重新执行") }
+                send(Packet(id: id, kind: "ok", text: text, topic: topic))
+            } catch { send(Packet(id: id, kind: "error", text: error.localizedDescription)) }
+        case "ask","delegate","review":
+            do {
+                try validate(msg)
+                guard allow else { throw Problem("对端未开启接单") }
+                guard !checking, !busy else { throw Problem("对端正忙，请稍后重试") }
+                guard !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { throw Problem("消息长度无效") }
+                let context = msg.topic == nil ? "" : try localHistory(msg)
+                if let db, let scope {
+                    if let existing = try db.get(id.uuidString, in: scope) {
+                        guard existing == msg.event else { throw Problem("事件 ID 冲突") }
+                        if msg.kind == "review" { send(Packet(id: id, kind: "ok", text: "评审已发布", topic: topic)); return }
+                        guard let cached = try db.get(id.uuidString + ":result", in: scope) else {
+                            throw Problem("已有接单记录，未取得结果，不重复执行")
+                        }
+                        send(Packet(id: id, kind: "ok", text: cached.text, topic: topic))
+                        return
+                    }
+                }
+                guard remaining > 0 || msg.kind == "review" else { throw Problem("对端接单次数已用完") }
+                guard seen.insert(id).inserted else { throw Problem("重复请求") }
+                if let db, let scope {
+                    guard try db.put(msg.event, in: scope, pending: false) else { throw Problem("事件已存在") }
+                }
+                if msg.kind == "review" {
+                    record("评审 · \(id.uuidString)\n\(msg.text)")
+                    send(Packet(id: id, kind: "ok", text: "评审已发布", topic: topic))
+                    return
+                }
+                busy = true
+                remaining -= 1
+                record("接单 · \(msg.kind) · \(msg.text)")
+                send(Packet(id: id, kind: "accepted", text: "", topic: topic))
+                Task { [weak original = link, db, scope] in
+                    let run = await Task.detached {
+                        Codex.execute(kind: msg.kind, text: msg.text, context: context, parent: msg.parentTaskId, review: msg.reviewId)
+                    }.value
+                    busy = false
+                    updateHealth(run.ok, run.health)
+                    var result = Packet(id: id, kind: run.ok ? "ok" : "error", text: run.reply, topic: msg.topic)
+                    if run.ok, let db, let scope {
+                        do {
+                            try db.put(SharedEvent(id: id.uuidString + ":result", kind: "result", text: run.reply,
+                                                   parent: id.uuidString), in: scope, pending: false)
+                        } catch { result = Packet(id: id, kind: "error", text: "接单端结果未能写入历史") }
+                    }
+                    guard let original, original === link else { return }
+                    record("本机结果 · \(result.text)")
+                    send(result)
+                }
+            } catch { send(Packet(id: id, kind: "error", text: error.localizedDescription)) }
         default: break
         }
     }

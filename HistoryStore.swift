@@ -77,6 +77,26 @@ final class HistoryStore {
         _ = try run("UPDATE e SET p=0 WHERE s=? AND i=?", [scope,id])
     }
 
+    func unconfirmed(_ id: String, in scope: String) throws -> SharedEvent? {
+        try run("SELECT j FROM e WHERE s=? AND i=? AND p=1", [scope,id]).first
+    }
+
+    func finish(_ event: SharedEvent, result: String, in scope: String) throws {
+        _ = try run("BEGIN IMMEDIATE", [])
+        do {
+            guard try unconfirmed(event.id, in: scope) == event else { throw Problem("未找到待确认事件") }
+            try confirm(event.id, in: scope)
+            if event.kind != "review" {
+                try put(SharedEvent(id: event.id + ":result", kind: "result", text: result, parent: event.id),
+                        in: scope, pending: false)
+            }
+            _ = try run("COMMIT", [])
+        } catch {
+            _ = try? run("ROLLBACK", [])
+            throw error
+        }
+    }
+
     func get(_ id: String, in scope: String) throws -> SharedEvent? {
         try run("SELECT j FROM e WHERE s=? AND i=? AND p=0", [scope,id]).first
     }
