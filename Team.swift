@@ -85,6 +85,7 @@ struct Dashboard: View {
     @State private var conversation = ""
     @State private var parent = ""
     @State private var review = ""
+    @State private var showJobs = false
     @State private var address = Dashboard.localIP()
 
     static func localIP() -> String {
@@ -233,6 +234,11 @@ struct Dashboard: View {
                 Image(systemName: "bubble.left.and.bubble.right.fill").font(.title).foregroundStyle(.teal)
                 Text("Codex Team").font(.title.bold())
                 Spacer()
+                if peer.topic != nil {
+                    let count = peer.jobs.filter { $0.incoming && $0.state == .pending }.count
+                    Button(count == 0 ? "开发单" : "开发单 (\(count))") { showJobs = true }
+                        .disabled(peer.invites.pending)
+                }
                 Button("复制 MCP 配置") { copyConfig() }
                 Circle().fill(peer.online ? Color.green : Color.secondary).frame(width: 8, height: 8)
                 Text(peer.status)
@@ -307,6 +313,10 @@ struct Dashboard: View {
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
         }.padding(24).frame(minWidth: 630, minHeight: 650)
+        .sheet(isPresented:$showJobs) {
+            if let topic = peer.topic { DevelopmentPanel(peer:peer, topic:topic) }
+        }
+        .onChange(of: peer.topic) { _,_ in showJobs = false }
         .onChange(of: peer.online) { _, online in
             tip = ""
             if !online { parent = ""; review = ""; mode = "ask"; message = "" }

@@ -71,4 +71,5 @@ print("8 proxy cases and 11 error cases passed")
 
 try testHistoryStore()
 try testContext()
+try testDevelopment()
 try testTopicInvites()

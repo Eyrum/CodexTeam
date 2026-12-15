@@ -30,7 +30,7 @@ def call(name,tool,text=None,**fields):
     req=''.join(json.dumps(dict(jsonrpc='2.0',id=i+1,method=m,params=v))+'\n' for i,(m,v) in enumerate(seq))
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
-    assert {x["name"] for x in tools["tools"]} == {"team_ask","task_delegate","context_publish","conversation_history","receipt_recover"}
+    assert {x["name"] for x in tools["tools"]} == {"team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_report","dev_block"}
     print(name,tool,result,flush=True)
     return result
 def sender(name,tool,problem,expected):
@@ -44,6 +44,31 @@ def sender(name,tool,problem,expected):
     print(name, tool, "completed", expected,flush=True)
     assert res.returncode==0 and tool in res.stdout and expected in res.stdout
     assert any(item.get("text","").strip()==expected for item in items)
+
+def project_check(tid):
+    repo=root/"demo"
+    repo.mkdir()
+    sp.run(["git","init","-q"],cwd=repo,check=True)
+    for name,owner in [("origin","fixture-bob"),("upstream","fixture-org")]:
+        sp.run(["git","remote","add",name,"https://github.com/"+owner+"/demo.git"],cwd=repo,check=True)
+    (repo/"labels.py").write_text("def normalize(name):\n    return name\n")
+    (repo/"test_labels.py").write_text('from labels import normalize\nassert normalize("  abc  ") == "abc"\nassert normalize("a b") == "a b"\nprint("LABEL-CHECK-PASS")\n')
+    original_test=(repo/"test_labels.py").read_bytes()
+    assert sp.run(["python3","-B","test_labels.py"],cwd=repo,stderr=sp.DEVNULL).returncode!=0
+    env=dict(os.environ,TEAM_BOX=str(root/"b"))
+    for k in ("OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL","GITHUB_TOKEN","GH_TOKEN"): env.pop(k,None)
+    config='mcp_servers.team={command='+json.dumps(app,ensure_ascii=False)+',args=["--mcp"],env_vars=["TEAM_BOX"],tool_timeout_sec=30,tools={dev_claim={approval_mode="approve"},dev_block={approval_mode="approve"}},enabled_tools=["dev_claim","dev_block"],required=true}'
+    args=[shutil.which("codex"),"--no-daemon","-a","never","exec","--ignore-user-config","--ephemeral","-s","workspace-write","--disable","computer_use","--disable","apps","--disable","plugins","--disable","multi_agent","-c",'web_search="disabled"',"-c",'model_reasoning_effort="low"',"-c",config,"--json","-"]
+    prompt=f"""仅做临时目录内合成项目的集成测试。使用 git remote -v 核对模拟上游 fixture-org/demo、模拟 fork fixture-bob/demo，不能联网访问 git、不能推送或发布 PR。调用 team.dev_claim 一次，参数 projectId=fixture conversationId=login repository=fixture-org/demo taskId={tid}。获该开发单后只在当前目录阅读 labels.py、test_labels.py，按开发单要求修改 labels.py 并执行 python3 -B test_labels.py，不要读其他文件。最后调用 team.dev_block，带同一 projectId conversationId taskId，text 为实际测试结果和合成项目禁止发布的原因。"""
+    run=sp.run(args,env=env,cwd=repo,input=prompt,capture_output=True,text=True,timeout=165)
+    items=[e["item"] for e in map(json.loads,run.stdout.splitlines()) if e["type"]=="item.completed"]
+    for item in items: print(item["type"],item.get("tool",""),item.get("status",""),flush=True)
+    assert run.returncode==0
+    assert [x.get("tool") for x in items if x.get("type")=="mcp_tool_call" and x.get("status")=="completed"]==["dev_claim","dev_block"]
+    assert any("LABEL-CHECK-PASS" in x.get("aggregated_output","") for x in items)
+    assert (repo/"test_labels.py").read_bytes()==original_test
+    sp.run(["python3","-B","test_labels.py"],cwd=repo,check=True)
+
 with tempfile.TemporaryDirectory() as temp:
     root=Path(temp)
     try:
@@ -136,6 +161,66 @@ with tempfile.TemporaryDirectory() as temp:
             recovered=result(scoped("b","receipt_recover",parentTaskId=task))
             assert recovered==reply
             assert scoped("b","receipt_recover",parentTaskId=task)["isError"]
+        repo="org/CodexTeam"
+        spec=dict(text="完善绑定按钮",repository=repo)
+        def job(name,tool,**kwargs):
+            return json.loads(result(scoped(name,tool,**kwargs)))
+        def decide(side,task,state):
+            with sqlite3.connect(root/side/"History"/"events.sqlite") as db:
+                raw=db.execute("SELECT j FROM development WHERE i=?", (task,)).fetchone()[0]
+                saved=json.loads(raw)
+                assert saved["incoming"] and saved["state"]=="pending"
+                saved["state"]=state
+                db.execute("UPDATE development SET j=? WHERE i=?", (json.dumps(saved),task))
+        assert scoped("a","dev_submit",**spec,command="pwd")["isError"]
+        assert scoped("a","dev_submit",**spec,topic="wrong")["isError"]
+        request=job("a","dev_submit",**spec)
+        tid=request["taskId"]
+        assert request["state"]=="pending" and not request["incoming"]
+        assert job("a","dev_submit",**spec,taskId=tid)==request
+        assert scoped("a","dev_submit","changed",repository=repo,taskId=tid)["isError"]
+        assert len(job("b","dev_list"))==1
+        assert scoped("b","dev_claim",taskId=tid,repository=repo)["isError"]
+        assert scoped("a","dev_claim",taskId=tid,repository=repo)["isError"]
+        cross=job("b","dev_submit",**spec)["taskId"]
+        close_pair()
+        decide("b",tid,"approved")
+        decide("a",cross,"rejected")
+        a,b=connect("pay")
+        assert job("b","dev_list",topic="pay")==[]
+        assert scoped("b","dev_status",taskId=tid,topic="pay")["isError"]
+        close_pair()
+        a,b=connect("login")
+        assert job("b","dev_status",taskId=cross)["state"]=="rejected"
+        assert job("a","dev_status",taskId=tid)["state"]=="approved"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims=[pool.submit(scoped,"b","dev_claim",taskId=tid,repository=repo) for _ in range(2)]
+            answers=[c.result() for c in claims]
+            assert sum(not c["isError"] for c in answers)==1
+        assert job("b","dev_status",taskId=tid)["state"]=="claimed"
+        assert scoped("b","dev_claim",taskId=tid,repository=repo)["isError"]
+        report=dict(taskId=tid,prURL="https://github.com/org/CodexTeam/pull/1",headSHA="a"*40,tests="fixture only")
+        assert scoped("a","dev_report",**report)["isError"]
+        assert job("b","dev_report",**report)["state"]=="submitted"
+        assert job("a","dev_status",taskId=tid)["prURL"]==report["prURL"]
+        assert "完善绑定按钮" not in result(scoped("a","conversation_history"))
+        close_pair()
+        a,b=connect("login")
+        assert job("a","dev_status",taskId=tid)["headSHA"]==report["headSHA"]
+        if "--project" in sys.argv:
+            example=job("a","dev_submit",repository="fixture-org/demo",
+                        text="修复 labels.py 中 normalize 函数忽略字符串两端空白的缺陷，只改 labels.py，运行 python3 -B test_labels.py。测试环境不发布 PR。")
+            task=example["taskId"]
+            close_pair()
+            decide("b",task,"approved")
+            a,b=connect("login")
+            project_check(task)
+            assert job("a","dev_status",taskId=task)["state"]=="blocked"
+        if os.environ.get("TEAM_V020"):
+            close_pair()
+            a,b=connect("login",legacy=str(Path(os.environ["TEAM_V020"]).resolve()))
+            assert scoped("a","dev_submit",**spec)["isError"]
+            assert result(scoped("a","context_publish","共享历史兼容")).startswith("reviewId=")
         if os.environ.get("TEAM_LEGACY"):
             close_pair()
             a,b=connect(None,legacy=str(Path(os.environ["TEAM_LEGACY"]).resolve()))

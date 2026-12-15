@@ -26,6 +26,8 @@ final class HistoryStore {
             BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS e(s TEXT NOT NULL,i TEXT NOT NULL,j TEXT NOT NULL,
                 p INTEGER NOT NULL,PRIMARY KEY(s,i));
+            CREATE TABLE IF NOT EXISTS development(s TEXT NOT NULL,i TEXT NOT NULL,j TEXT NOT NULL,
+                PRIMARY KEY(s,i));
             PRAGMA user_version=1;
             COMMIT;
             """
@@ -39,6 +41,25 @@ final class HistoryStore {
     deinit { sqlite3_close(db) }
 
     private func run(_ sql: String, _ args: [String]) throws -> [SharedEvent] {
+        try rows(sql,args,SharedEvent.self)
+    }
+
+    func jobs(in scope: String) throws -> [DevJob] {
+        try rows("SELECT j FROM development WHERE s=? ORDER BY rowid DESC", [scope], DevJob.self)
+    }
+
+    func saveJob(_ job: DevJob, replacing previous: DevJob? = nil, in scope: String) throws {
+        if let previous {
+            _ = try run("UPDATE development SET j=? WHERE s=? AND i=? AND json_extract(j,'$.state')=?",
+                        [try job.json(),scope,job.id.uuidString,previous.state.rawValue])
+        } else {
+            _ = try run("INSERT INTO development VALUES(?,?,?) ON CONFLICT(s,i) DO NOTHING",
+                        [scope,job.id.uuidString,try job.json()])
+        }
+        guard sqlite3_changes(db) == 1 else { throw Problem("开发单已更新，请刷新后重试") }
+    }
+
+    private func rows<T: Decodable>(_ sql: String, _ args: [String], _ type: T.Type) throws -> [T] {
         var q: OpaquePointer?
         defer { sqlite3_finalize(q) }
         guard sqlite3_prepare_v2(db, sql, -1, &q, nil) == SQLITE_OK else { throw err }
@@ -47,13 +68,13 @@ final class HistoryStore {
             guard !v.utf8.contains(0),
                   sqlite3_bind_text(q, Int32(n+1), v, -1, transient) == SQLITE_OK else { throw err }
         }
-        var events = [SharedEvent]()
+        var events = [T]()
         while true {
             switch sqlite3_step(q) {
             case SQLITE_DONE: return events
             case SQLITE_ROW:
                 guard let t = sqlite3_column_text(q, 0),
-                      let event = try? JSONDecoder().decode(SharedEvent.self,
+                      let event = try? JSONDecoder().decode(type,
                         from: Data(bytes: t, count: Int(sqlite3_column_bytes(q, 0)))) else { throw err }
                 events.append(event)
             default: throw err

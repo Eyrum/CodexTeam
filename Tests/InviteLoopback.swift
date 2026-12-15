@@ -22,6 +22,7 @@ import CryptoKit
         try await wait("listener") { !a.invitation.isEmpty }
         try b.join(a.invitation)
         try await wait("hello") { a.invites.supported && b.invites.supported }
+        precondition(a.supportsDevelopment && b.supportsDevelopment)
         try a.invite(topic)
         try await wait("incoming") { b.invites.incoming != nil }
         precondition(a.topic == nil && b.topic == nil)
@@ -39,6 +40,13 @@ import CryptoKit
         try a.bind(topic)
         try b.invite(topic)
         try await wait("same topic") { a.invites.incoming != nil }
+        for node in [a,b] {
+            let packet = Packet(id: UUID(), kind: "dev_submit",
+                                text: #"{"repository":"org/repo","text":"pending invitation"}"#, topic: topic)
+            var denied = false
+            node.submit(packet) { ok, message in denied = !ok && message.contains("邀请") }
+            guard denied && node.jobs.isEmpty else { throw Problem("开发单绕过了待确认邀请") }
+        }
         b.stop()
         try await wait("disconnect") { !a.online }
         for node in [a,b] {
