@@ -6,7 +6,10 @@ let progress = #"{"type":"item.updated","item":{"id":"p","type":"todo_list","ite
 let note = #"{"type":"item.completed","item":{"id":"n","type":"agent_message","phase":"commentary","text":"private"}}"#
 var failed = 0
 var total = 0
-@MainActor func test(_ name: String, _ lines: [String], _ expected: String? = nil) {
+#if compiler(>=6.0)
+@MainActor
+#endif
+func test(_ name: String, _ lines: [String], _ expected: String? = nil) {
     total += 1
     do {
         let out = try Codex.parse(Data(lines.joined(separator:"\n").utf8)).text
@@ -68,3 +71,4 @@ print("8 proxy cases and 11 error cases passed")
 
 try testHistoryStore()
 try testContext()
+try testTopicInvites()
