@@ -1,0 +1,75 @@
+import Foundation
+
+func testTopicInvites() throws {
+    let topic = try Topic(" 项目\n", "  reverse-review\t")
+    let other = try Topic("项目", "other")
+    require(topic.projectId == "项目" && topic.conversationId == "reverse-review", "trim")
+    for bad in ["  ", " a b ", "a/b", "-name", String(repeating: "a", count: 65)] {
+        require((try? Topic("p", bad)) == nil, "invalid id")
+    }
+    func fresh() -> TopicInvites { TopicInvites(remote: TopicInvites.capabilities) }
+    var a = fresh(), b = fresh()
+    let request = try a.propose(topic)
+    var invalid = request
+    invalid.topic = try JSONDecoder().decode(Topic.self, from: Data(#"{"projectId":"a/b","conversationId":"c"}"#.utf8))
+    func never(_ value: Topic) throws { fatalError("unexpected binding") }
+    for caps in [[], ["sharedHistoryV1"], ["topicInviteV1"]] {
+        var old = TopicInvites(remote: caps)
+        require((try? old.propose(topic)) == nil, "old peer")
+        _ = old.receive(request, bound: nil, available: true, bind: never)
+        require(!old.pending, "ignore unsupported offer")
+    }
+    func deliver(_ state: inout TopicInvites, _ packet: Packet, _ bound: Topic? = nil,
+                 available: Bool = true) -> Packet? {
+        state.receive(packet, bound: bound, available: available, bind: never)
+    }
+    require(deliver(&b, invalid) == nil && !b.pending, "invalid wire topic")
+    require(deliver(&b, request) == nil && b.incoming?.topic == topic, "explicit approval")
+    require(deliver(&b, request) == nil, "duplicate while pending")
+    var conflict = request
+    conflict.topic = other
+    require(deliver(&b, conflict)?.kind == "topic_reject", "same UUID different topic")
+    require(b.respond(to: UUID(), accept: true, bound: nil, bind: never) == nil, "stale button")
+    var left: Topic?, right: Topic?
+    let accepted = b.respond(to: request.id, accept: true, bound: nil) { right = $0 }!
+    var wrong = accepted
+    wrong.id = UUID()
+    _ = deliver(&a, wrong)
+    wrong.id = request.id
+    wrong.topic = other
+    _ = deliver(&a, wrong)
+    require(a.pending && right == topic, "mismatched receipts")
+    _ = a.receive(accepted, bound: nil, available: true) { left = $0 }
+    require(left == topic && !a.pending && !b.pending, "accept")
+    _ = deliver(&a, accepted)
+    require(deliver(&b, request, topic)?.kind == "topic_accept", "repeat receipt")
+    require(deliver(&b, request)?.kind == "topic_reject", "unbound replay")
+    for bound in [other, nil] {
+        let offer = try a.propose(topic)
+        let rejected = deliver(&b, offer, bound, available: bound != nil)!
+        require(rejected.kind == "topic_reject", "conflict or busy")
+        _ = deliver(&a, rejected)
+    }
+    let invite = try a.propose(topic)
+    _ = deliver(&b, invite)
+    let no = b.respond(to: invite.id, accept: false, bound: nil, bind: never)!
+    _ = deliver(&a, no)
+    require(!a.pending && deliver(&b, invite)?.kind == "topic_reject", "decline")
+    let first = try a.propose(topic), second = try b.propose(other)
+    let r1 = deliver(&b, first)!, r2 = deliver(&a, second)!
+    _ = deliver(&a, r1)
+    _ = deliver(&b, r2)
+    require(!a.pending && !b.pending, "crossed invitations")
+    let late = try a.propose(topic)
+    _ = deliver(&b, late)
+    _ = a.expire(late.id)
+    require(b.expire(late.id)?.kind == "topic_reject", "timeout")
+    var stale = late
+    stale.kind = "topic_accept"
+    _ = deliver(&a, stale)
+    let retry = try a.propose(topic)
+    _ = deliver(&b, retry)
+    let failed = b.respond(to: retry.id, accept: true, bound: nil) { _ in throw Problem("db") }
+    require(failed?.kind == "topic_reject", "failed bind")
+    print("Topic invitation checks passed")
+}

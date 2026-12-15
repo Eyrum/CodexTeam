@@ -31,6 +31,7 @@ struct Packet: Codable, Sendable {
     @Published var healthy: Bool?
     @Published private(set) var topic: Topic?
     @Published private(set) var supportsHistory = false
+    @Published private(set) var invites = TopicInvites()
     private var db: HistoryStore?
     private var scope: String?
     var testing = false
@@ -46,7 +47,37 @@ struct Packet: Codable, Sendable {
     private var lastReceived = Date()
     private var lastPing = Date()
 
+    private var canNegotiate: Bool { online && !busy && pending.isEmpty }
+
+    func invite(_ selection: Topic) throws {
+        guard canNegotiate, topic == nil || topic == selection else { throw Problem("请先完成任务或解除现有绑定") }
+        let request = try invites.propose(selection)
+        send(request)
+        expireInvite(request.id, after: 75)
+    }
+
+    private func expireInvite(_ id: UUID, after seconds: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak connection = link] in
+            guard let self, let connection, self.link === connection else { return }
+            if let reply = self.invites.expire(id) { self.send(reply) }
+        }
+    }
+
+    func respond(to id: UUID, accept: Bool) {
+        var state = invites
+        let reply = state.respond(to: id, accept: accept, bound: topic) { try applyBinding($0) }
+        invites = state
+        if let reply { send(reply) }
+    }
+
     func bind(_ selection: Topic?) throws {
+        guard !invites.pending else { throw Problem("请先处理主题邀请") }
+        guard topic == nil || selection == nil || selection == topic else { throw Problem("请先解除现有绑定") }
+        try applyBinding(selection)
+        invites.clearStatus()
+    }
+
+    private func applyBinding(_ selection: Topic?) throws {
         guard online, !busy, pending.isEmpty else { throw Problem("请先连接并等待当前任务完成") }
         if let selection {
             guard supportsHistory else { throw Problem("对端不支持共享主题，请升级") }
@@ -133,6 +164,7 @@ struct Packet: Codable, Sendable {
         receiver = nil
         online = false
         supportsHistory = false
+        invites = TopicInvites()
         topic = nil
         db = nil
         scope = nil
@@ -233,7 +265,7 @@ struct Packet: Codable, Sendable {
             }
             self.sender = key(host)
             self.receiver = key(!host)
-            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: ["sharedHistoryV1"]))
+            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: TopicInvites.capabilities))
             self.readFrame(c)
         }
     }
@@ -263,6 +295,7 @@ struct Packet: Codable, Sendable {
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
                     self.supportsHistory = msg.capabilities?.contains("sharedHistoryV1") == true
+                    self.invites = TopicInvites(remote: msg.capabilities ?? [])
                     self.online = true
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
                         try self.bind(Topic("fixture", name))
@@ -290,6 +323,7 @@ struct Packet: Codable, Sendable {
         do {
             try validate(msg)
             if msg.kind == "history" { reply(true, try localHistory(msg)); return }
+            guard !invites.pending else { throw Problem("请先处理主题邀请") }
             guard pending.isEmpty else { throw Problem("请等待上次结果") }
             if msg.kind == "recover" {
                 guard let db, let scope, let ref = msg.parentTaskId,
@@ -327,6 +361,12 @@ struct Packet: Codable, Sendable {
     private func handle(_ msg: Packet) {
         let id = msg.id
         switch msg.kind {
+        case "topic_invite", "topic_accept", "topic_reject":
+            var state = invites
+            let reply = state.receive(msg, bound: topic, available: canNegotiate) { try applyBinding($0) }
+            if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, after: 60) }
+            invites = state
+            if let reply { send(reply) }
         case "ping": return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }
@@ -348,6 +388,7 @@ struct Packet: Codable, Sendable {
         case "ask","delegate","review":
             do {
                 try validate(msg)
+                guard !invites.pending else { throw Problem("对端正在确认主题") }
                 guard allow else { throw Problem("对端未开启接单") }
                 guard !checking, !busy else { throw Problem("对端正忙，请稍后重试") }
                 guard !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { throw Problem("消息长度无效") }

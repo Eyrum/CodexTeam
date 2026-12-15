@@ -14,6 +14,8 @@ struct Topic: Codable, Equatable, Sendable {
     let conversationId: String
 
     init(_ project: String, _ conversation: String) throws {
+        let project = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let conversation = conversation.trimmingCharacters(in: .whitespacesAndNewlines)
         for name in [project, conversation] {
             guard name.range(of: #"\A[\p{L}\p{N}][\p{L}\p{N}_.-]{0,63}\z"#,
                              options: .regularExpression) != nil else {
