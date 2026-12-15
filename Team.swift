@@ -87,6 +87,7 @@ struct Dashboard: View {
     @State private var review = ""
     @State private var showJobs = false
     @State private var showTrust = false
+    @State private var showImport = false
     @State private var address = Dashboard.localIP()
 
     static func localIP() -> String {
@@ -171,6 +172,8 @@ struct Dashboard: View {
 
     var bindingControls: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !peer.resumeNote.isEmpty { Text(peer.resumeNote).font(.callout).foregroundStyle(.secondary) }
+            if !peer.importNote.isEmpty { Text(peer.importNote).font(.callout).foregroundStyle(.secondary) }
             if let request = peer.invites.incoming, let offer = request.topic {
                 HStack {
                     Text("主题邀请 · " + offer.projectId + " / " + offer.conversationId)
@@ -192,6 +195,9 @@ struct Dashboard: View {
                             do { try peer.invite(topic); tip = "" }
                             catch { tip = error.localizedDescription }
                         }.disabled(peer.invites.pending)
+                    }
+                    if peer.canImport {
+                        Button("迁移旧历史…") { showImport = true }.disabled(peer.invites.pending)
                     }
                     Button("解除绑定") {
                         do { try peer.bind(nil); tip = ""; mode = "ask"; parent = ""; review = ""; message = "" }
@@ -336,6 +342,9 @@ struct Dashboard: View {
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
         }.padding(24).frame(minWidth: 630, minHeight: 650)
+        .sheet(isPresented: $showImport) {
+            if let topic = peer.topic { HistoryImportPanel(peer: peer, topic: topic) }
+        }
         .sheet(isPresented: $showTrust) {
             DeviceTrustPanel(peer: peer, address: $address)
         }
@@ -343,11 +352,42 @@ struct Dashboard: View {
             if let topic = peer.topic { DevelopmentPanel(peer:peer, topic:topic) }
         }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in peer.stopWake() }
-        .onChange(of: peer.topic) { _,_ in showJobs = false }
+        .onChange(of: peer.topic) { _,_ in showJobs = false; showImport = false }
         .onChange(of: peer.online) { _, online in
             tip = ""
             if !online { parent = ""; review = ""; mode = "ask"; message = "" }
         }
+    }
+}
+
+private struct HistoryImportPanel: View {
+    @ObservedObject var peer: Peer
+    let topic: Topic
+    @Environment(\.dismiss) private var dismiss
+    @State private var invitation = ""
+    @State private var problem = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("迁移旧历史").font(.title2.bold())
+            Text(topic.projectId + " / " + topic.conversationId).font(.headline)
+            Text("仅使用与当前同事配对的原邀请。双方须在两分钟内分别确认。邀请和记录留在本机，双方只交换本次验证所需的证明。")
+            Text("复制本主题已确认的消息、评审和已结束的开发单，保留原记录。导入内容可用于后续模型请求。未结束的任务不会迁移。")
+            SecureField("本机粘贴原邀请", text: $invitation)
+            if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("确认迁移") {
+                    do {
+                        guard peer.topic == topic else { throw Problem("主题已变化，请重新核对") }
+                        try peer.confirmImport(invitation)
+                        invitation = ""
+                        dismiss()
+                    } catch { problem = error.localizedDescription }
+                }.disabled(invitation.isEmpty)
+            }
+        }.frame(width: 430).padding(24)
     }
 }
 
@@ -422,7 +462,7 @@ private struct DeviceTrustPanel: View {
                 Text(peer.status).foregroundStyle(.secondary)
             }
             Divider()
-            Text("本机仅保存一台可信 Mac。连接后需重新绑定主题，接单和项目执行仍需本人授权。")
+            Text("本机仅保存一台可信 Mac。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
                 .foregroundStyle(.secondary)
             Button("撤销本机信任…", role: .destructive) { confirmRemoval = true }
                 .confirmationDialog("将断开连接、请求停止唤醒的会话并删除本机保存的设备密钥。对端副本和历史保留。",

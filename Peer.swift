@@ -15,6 +15,7 @@ struct Packet: Codable, Sendable {
     var appBuild: String?
     var trustPublicKey: Data?
     var trustResume: Bool?
+    var resumeScope: String?
 
     static var hello: Packet {
         Packet(id: UUID(), kind: "hello", text: "1",
@@ -28,7 +29,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "topicResumeV1", "legacyImportV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -45,6 +46,9 @@ struct RuntimeInfo: Encodable, Equatable {
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
             if name == "trustedRetryV1" { return offered.contains(name) && offered.contains("deviceTrustV1") }
+            if name == "topicResumeV1" || name == "legacyImportV1" {
+                return offered.contains(name) && offered.contains("sharedHistoryV1") && offered.contains("deviceTrustV1")
+            }
             if name == "deviceTrustV1" { return offered.contains(name) }
             guard offered.contains("sharedHistoryV1"), offered.contains(name) else { return false }
             return name != "progress_v1" || offered.contains("developmentV1")
@@ -105,7 +109,22 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var accessingKeychain = false
     var trustCode: String? { candidate?.code }
 
-    init(store: any DeviceKeyStore = DeviceKeychain()) { self.store = store }
+    private let historyURL: URL
+    private var lastTopic: Topic?
+    @Published private(set) var resumeNote = ""
+    @Published private(set) var importNote = ""
+    private var localImport: (scope: String, expected: String)?
+    private var remoteImport: String?
+    private var importUntil = 0.0
+    var hasRemoteImport: Bool { remoteImport != nil }
+    var canImport: Bool {
+        online && trustedMode && topic != nil && remoteInfo?.capabilities.contains("legacyImportV1") == true
+    }
+
+    init(store: any DeviceKeyStore = DeviceKeychain(), historyURL: URL? = nil) {
+        self.store = store
+        self.historyURL = historyURL ?? Bridge.folder.appendingPathComponent("History/events.sqlite")
+    }
 
     private var sender: SymmetricKey?
     private var receiver: SymmetricKey?
@@ -146,28 +165,102 @@ struct RuntimeInfo: Encodable, Equatable {
         invites.clearStatus()
     }
 
+    private var deviceID: String {
+        Data(HMAC<SHA256>.authenticationCode(for: Data("CodexTeam/last-topic/1".utf8),
+                                              using: SymmetricKey(data: secret))).base64EncodedString()
+    }
+
+    private func historyStore() throws -> HistoryStore {
+        if let db { return db }
+        try FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(),
+                                               withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return try HistoryStore(url: historyURL)
+    }
+
+    private func restoreBinding(_ hello: Packet) {
+        defer { lastTopic = nil }
+        guard trustedMode, remoteInfo?.capabilities.contains("topicResumeV1") == true,
+              lastTopic != nil || hello.resumeScope != nil else { return }
+        guard let lastTopic, hello.resumeScope == lastTopic.scope(key: secret) else {
+            resumeNote = "双方上次主题不一致或有一端未绑定，请重新邀请确认。"
+            return
+        }
+        do {
+            try applyBinding(lastTopic)
+            resumeNote = "已恢复上次主题和本机记录。接单需重新开启。"
+        } catch {
+            resumeNote = "上次主题加载失败，请核对后手动绑定。"
+        }
+    }
+
+    private func clearImport(_ note: String = "") {
+        localImport = nil
+        remoteImport = nil
+        importUntil = 0
+        importNote = note
+    }
+
+    func confirmImport(_ invitation: String) throws {
+        guard canImport, canNegotiate, !invites.pending, let topic, let scope, sessionSalt.count == 64 else {
+            throw Problem("请在空闲的可信连接中绑定同一主题")
+        }
+        let (_, _, key) = try Self.parseInvitation(invitation)
+        let old = topic.scope(key: key)
+        guard old != scope else { throw Problem("旧邀请与当前密钥相同") }
+        func proof(host: Bool) -> String {
+            let context = Data("CodexTeam/import/1/\(scope)/\(host)".utf8) + sessionSalt
+            return Data(HMAC<SHA256>.authenticationCode(for: context, using: SymmetricKey(data: key))).base64EncodedString()
+        }
+        if uptime >= importUntil { clearImport() }
+        localImport = (old, proof(host: listener == nil))
+        importUntil = uptime + 120
+        importNote = "已确认本机迁移，等待对端确认原邀请。"
+        send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic))
+        finishImport()
+    }
+
+    private func finishImport() {
+        guard let localImport, let remoteImport, let db, let scope, let topic else { return }
+        guard localImport.expected == remoteImport else {
+            clearImport("双方的原邀请不匹配，未导入。")
+            return
+        }
+        guard canNegotiate, !invites.pending else { clearImport("主题忙，请稍后重新确认。"); return }
+        do {
+            try db.importConfirmed(from: localImport.scope, into: scope)
+            clearImport("本机迁移完成，未确认记录和未结束开发单保留在原分区。")
+            do { try applyBinding(topic) }
+            catch { importNote = "已迁移，请重新绑定主题以刷新记录。" }
+        } catch { clearImport(error.localizedDescription) }
+    }
+
     private func applyBinding(_ selection: Topic?) throws {
         guard canNegotiate else { throw Problem("请先连接并等待当前任务完成") }
         if let selection {
             guard supportsHistory else { throw Problem("对端不支持共享主题，请升级") }
-            let folder = Bridge.folder.appendingPathComponent("History", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let store = try HistoryStore(url: folder.appendingPathComponent("events.sqlite"))
+            let store = try historyStore()
             let key = selection.scope(key: secret)
             let rows = try store.recent(in: key, limit: 30, pending: false)
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
-            jobs = try store.jobs(in:key)
+            let loadedJobs = try store.jobs(in:key)
+            if trustedMode { try store.remember(selection, for: deviceID) }
+            jobs = loadedJobs
             db = store
             scope = key
             history = rows.map { "\($0.kind) · \($0.id)\n\($0.text)" }
             for entry in uncertain { record("未确认 · \(entry.id) · 不自动重发") }
         } else {
+            if trustedMode { try historyStore().remember(nil, for: deviceID) }
             db = nil
             scope = nil
             jobs = []
             history.removeAll()
         }
-        if selection != topic { wakeNotes = [:] }
+        if selection != topic {
+            wakeNotes = [:]
+            resumeNote = ""
+            clearImport()
+        }
         topic = selection
     }
 
@@ -304,6 +397,9 @@ struct RuntimeInfo: Encodable, Equatable {
         receiver = nil
         online = false
         wakeNotes = [:]
+        lastTopic = nil
+        resumeNote = ""
+        clearImport()
         remoteInfo = nil
         ephemeral = nil
         sessionSalt = Data()
@@ -372,11 +468,16 @@ struct RuntimeInfo: Encodable, Equatable {
         server.start(queue: .main)
     }
 
-    func join(_ code: String, restoreAt address: String? = nil) throws {
+    private static func parseInvitation(_ code: String) throws -> (IPv4Address, NWEndpoint.Port, Data) {
         let parts = code.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { $0 == ":" || $0 == "#" })
         guard parts.count == 3, let ip = IPv4Address(String(parts[0])),
               let port = NWEndpoint.Port(String(parts[1])), port.rawValue != 0,
               let key = Data(base64Encoded: String(parts[2])), key.count == 32 else { throw Problem("邀请格式无效") }
+        return (ip,port,key)
+    }
+
+    func join(_ code: String, restoreAt address: String? = nil) throws {
+        let (ip,port,key) = try Self.parseInvitation(code)
         if let address {
             guard IPv4Address(address) != nil else { throw Problem("请输入本机局域网 IPv4") }
             try host(address: address, key: key, port: 0)
@@ -435,6 +536,13 @@ struct RuntimeInfo: Encodable, Equatable {
             var hello = Packet.hello
             if self.trustedMode {
                 hello.trustResume = true
+                self.sessionSalt = salt
+                do {
+                    self.lastTopic = try self.historyStore().remembered(for: self.deviceID)
+                    hello.resumeScope = self.lastTopic?.scope(key: self.secret)
+                } catch {
+                    self.resumeNote = "无法读取上次主题，请手动绑定。"
+                }
             } else {
                 let local = Curve25519.KeyAgreement.PrivateKey()
                 self.ephemeral = local
@@ -488,7 +596,7 @@ struct RuntimeInfo: Encodable, Equatable {
                         self.candidate = try TrustCandidate(local: local, remote: remote, salt: self.sessionSalt)
                     }
                     self.ephemeral = nil
-                    self.sessionSalt = Data()
+                    if !self.trustedMode { self.sessionSalt = Data() }
                     self.remoteInfo = info
                     if self.listener == nil && self.canRetry {
                         let now = self.uptime
@@ -503,6 +611,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     }
                     self.invites = TopicInvites(remote: info.capabilities)
                     self.online = true
+                    self.restoreBinding(msg)
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
                         try self.bind(Topic("fixture", name))
                     }
@@ -515,6 +624,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func tick() {
+        if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
         if let target = retryTarget, trustedMode, link == nil, listener == nil,
            reconnect.state == .backoff,
            reconnect.handle(.timer(reconnect.attempt), now: uptime).connect != nil {
@@ -584,6 +694,15 @@ struct RuntimeInfo: Encodable, Equatable {
             if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, after: 60) }
             invites = state
             if let reply { send(reply) }
+        case "history_import":
+            guard canImport, msg.topic == topic, msg.text.utf8.count == 44 else { return }
+            if uptime >= importUntil { clearImport() }
+            remoteImport = msg.text
+            if localImport == nil {
+                importUntil = uptime + 120
+                importNote = "对端请求迁移旧历史，请核对原邀请后决定。"
+            }
+            finishImport()
         case "trust_confirm":
             if msg.text == trustCode { remoteConfirmed = true }
         case "trust_saved":

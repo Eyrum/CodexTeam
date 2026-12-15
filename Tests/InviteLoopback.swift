@@ -34,7 +34,7 @@ private actor TestKeyStore: DeviceKeyStore {
         precondition(message.text == "1" && message.kind == "hello")
         message.capabilities = ["progress_v1", "topicInviteV1", "developmentV1"]
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
-        message.capabilities = ["trustedRetryV1"]
+        message.capabilities = ["trustedRetryV1", "topicResumeV1", "legacyImportV1"]
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
         message.appVersion = "0.4.1\n"
         message.appBuild = "8\t"
@@ -129,7 +129,9 @@ private actor TestKeyStore: DeviceKeyStore {
         let original = try await left.load()
         precondition(l == original && !a.savedLocally)
         a.stop(); b.stop()
-        let c = Peer(store: left), d = Peer(store: right)
+        let firstDB = Bridge.folder.appendingPathComponent("first.sqlite")
+        let secondDB = Bridge.folder.appendingPathComponent("second.sqlite")
+        let c = Peer(store: left, historyURL: firstDB), d = Peer(store: right, historyURL: secondDB)
         c.testing = true; d.testing = true
         defer { c.stop(); d.stop() }
         try await c.hostTrusted("127.0.0.1")
@@ -157,6 +159,26 @@ private actor TestKeyStore: DeviceKeyStore {
         // A dropped transport leaves the trusted listener alive. Only the guest retries.
         try c.bind(topic)
         try d.bind(topic)
+        let oldKey = Data(repeating: 57, count: 32)
+        let oldInvite = "127.0.0.1:12345#" + oldKey.base64EncodedString()
+        let note = SharedEvent(id: UUID().uuidString, kind:"review", text:"old review", parent:nil)
+        let job = try DevJob(request:["repository":"org/repo", "text":"review"]).received()
+        for path in [firstDB,secondDB] {
+            let db = try HistoryStore(url:path)
+            try db.put(note, in:topic.scope(key:oldKey), pending:false)
+            try db.saveJob(job,in:topic.scope(key:l))
+        }
+        try c.confirmImport(oldInvite)
+        try await wait("first consent") { d.hasRemoteImport }
+        precondition(!d.history.contains { $0.contains(note.text) })
+        try d.confirmImport("127.0.0.1:12345#" + Data(repeating: 58, count:32).base64EncodedString())
+        try await wait("mismatch") { c.importNote.contains("不匹配") && d.importNote.contains("不匹配") }
+        precondition(!c.history.contains { $0.contains(note.text) })
+        try c.confirmImport(oldInvite)
+        try d.confirmImport(oldInvite)
+        try await wait("verified import") {
+            [c,d].allSatisfy { $0.history.contains { $0.contains(note.text) } }
+        }
         c.allow = true; d.allow = true
         c.connectionLost("test drop")
         try await wait("guest backoff") { !d.online && d.trustedMode }
@@ -165,8 +187,12 @@ private actor TestKeyStore: DeviceKeyStore {
             d.tick(); d.tick()
             return c.online && d.online
         }
-        precondition(!c.allow && !d.allow && c.topic == nil && d.topic == nil)
-        precondition(c.jobs.isEmpty && d.jobs.isEmpty)
+        for node in [c,d] {
+            precondition(!node.allow && node.topic == topic && node.jobs == [job])
+            precondition(node.history.contains { $0.contains(note.text) } && node.waking == nil)
+        }
+        try d.bind(nil)
+        try d.bind(other)
         c.connectionLost("second test drop")
         try await wait("cancel in backoff") { !d.online && d.trustedMode }
         d.stop()
@@ -175,12 +201,16 @@ private actor TestKeyStore: DeviceKeyStore {
         precondition(!d.trustedMode && !d.online && !c.online)
         try await d.joinTrusted(c.trustedAddress)
         try await wait("manual restart") { c.online && d.online }
+        precondition(c.topic == nil && d.topic == nil && c.resumeNote.contains("不一致"))
+        try d.bind(other)
+        try d.bind(nil)
         c.stop()
         try await wait("host requested disconnect") { !d.online && !d.trustedMode }
         try await c.hostTrusted("127.0.0.1")
         try await wait("host restarted") { !c.trustedAddress.isEmpty }
         try await d.joinTrusted(c.trustedAddress)
         try await wait("trusted again") { c.online && d.online }
+        precondition(c.topic == nil && d.topic == nil && d.resumeNote.contains("不一致"))
         d.connectionLost("invalid packet", authenticationFailed: true)
         try await wait("authentication failure") { !c.online && !d.online }
         precondition(!d.trustedMode && !d.canRetry)
