@@ -28,6 +28,7 @@ final class HistoryStore {
                 p INTEGER NOT NULL,PRIMARY KEY(s,i));
             CREATE TABLE IF NOT EXISTS development(s TEXT NOT NULL,i TEXT NOT NULL,j TEXT NOT NULL,
                 PRIMARY KEY(s,i));
+            CREATE TABLE IF NOT EXISTS remembered_topic(device TEXT PRIMARY KEY,j TEXT NOT NULL);
             PRAGMA user_version=1;
             COMMIT;
             """
@@ -42,6 +43,52 @@ final class HistoryStore {
 
     private func run(_ sql: String, _ args: [String]) throws -> [SharedEvent] {
         try rows(sql,args,SharedEvent.self)
+    }
+
+    func remembered(for device: String) throws -> Topic? {
+        guard let saved = try rows("SELECT j FROM remembered_topic WHERE device=?", [device], Topic.self).first else {
+            return nil
+        }
+        return try Topic(saved.projectId, saved.conversationId)
+    }
+
+    func remember(_ topic: Topic?, for device: String) throws {
+        if let topic {
+            let json = String(decoding: try JSONEncoder().encode(topic), as: UTF8.self)
+            _ = try run("INSERT OR REPLACE INTO remembered_topic VALUES(?,?)", [device,json])
+        } else {
+            _ = try run("DELETE FROM remembered_topic WHERE device=?", [device])
+        }
+    }
+
+    func importConfirmed(from old: String, into current: String) throws {
+        guard old != current else { throw Problem("请选择不同的旧邀请") }
+        _ = try run("BEGIN IMMEDIATE", [])
+        do {
+            let events = try run("""
+                SELECT a.j FROM e a JOIN e b ON b.i=a.i
+                WHERE a.s=? AND b.s=? AND a.p=0 AND (a.j<>b.j OR b.p<>0) LIMIT 1
+                """, [old,current])
+            let jobs = try rows("""
+                SELECT a.j FROM development a JOIN development b ON b.i=a.i
+                WHERE a.s=? AND b.s=? AND a.j<>b.j
+                AND json_extract(a.j,'$.state') IN ('submitted','blocked','rejected') LIMIT 1
+                """, [old,current], DevJob.self)
+            guard events.isEmpty && jobs.isEmpty else { throw Problem("记录 ID 冲突，未迁移本机历史") }
+            _ = try run("""
+                INSERT INTO e SELECT ?,i,j,0 FROM e WHERE s=? AND p=0 ORDER BY rowid
+                ON CONFLICT(s,i) DO NOTHING
+                """, [current,old])
+            _ = try run("""
+                INSERT INTO development SELECT ?,i,j FROM development WHERE s=?
+                AND json_extract(j,'$.state') IN ('submitted','blocked','rejected') ORDER BY rowid
+                ON CONFLICT(s,i) DO NOTHING
+                """, [current,old])
+            _ = try run("COMMIT", [])
+        } catch {
+            _ = try? run("ROLLBACK", [])
+            throw error
+        }
     }
 
     func jobs(in scope: String) throws -> [DevJob] {
