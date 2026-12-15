@@ -31,6 +31,8 @@ struct Packet: Codable, Sendable {
     @Published var healthy: Bool?
     @Published private(set) var topic: Topic?
     @Published private(set) var supportsHistory = false
+    @Published private(set) var jobs = [DevJob]()
+    @Published private(set) var supportsDevelopment = false
     private var db: HistoryStore?
     private var scope: String?
     var testing = false
@@ -56,6 +58,7 @@ struct Packet: Codable, Sendable {
             let key = selection.scope(key: secret)
             let rows = try store.recent(in: key, limit: 30, pending: false)
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
+            jobs = try store.jobs(in:key)
             db = store
             scope = key
             history = rows.map { "\($0.kind) · \($0.id)\n\($0.text)" }
@@ -63,6 +66,7 @@ struct Packet: Codable, Sendable {
         } else {
             db = nil
             scope = nil
+            jobs = []
             history.removeAll()
         }
         topic = selection
@@ -133,6 +137,8 @@ struct Packet: Codable, Sendable {
         receiver = nil
         online = false
         supportsHistory = false
+        supportsDevelopment = false
+        jobs = []
         topic = nil
         db = nil
         scope = nil
@@ -233,7 +239,7 @@ struct Packet: Codable, Sendable {
             }
             self.sender = key(host)
             self.receiver = key(!host)
-            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: ["sharedHistoryV1"]))
+            self.send(Packet(id: UUID(), kind: "hello", text: "1", capabilities: ["sharedHistoryV1", "developmentV1"]))
             self.readFrame(c)
         }
     }
@@ -263,6 +269,7 @@ struct Packet: Codable, Sendable {
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
                     self.supportsHistory = msg.capabilities?.contains("sharedHistoryV1") == true
+                    self.supportsDevelopment = msg.capabilities?.contains("developmentV1") == true
                     self.online = true
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
                         try self.bind(Topic("fixture", name))
@@ -289,6 +296,10 @@ struct Packet: Codable, Sendable {
         let original: SharedEvent
         do {
             try validate(msg)
+            if msg.kind.hasPrefix("dev_") {
+                try developmentCall(msg, reply:reply)
+                return
+            }
             if msg.kind == "history" { reply(true, try localHistory(msg)); return }
             guard pending.isEmpty else { throw Problem("请等待上次结果") }
             if msg.kind == "recover" {
@@ -327,6 +338,8 @@ struct Packet: Codable, Sendable {
     private func handle(_ msg: Packet) {
         let id = msg.id
         switch msg.kind {
+        case "dev_offer", "dev_query", "dev_update":
+            receiveDevelopment(msg)
         case "ping": return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }
@@ -396,6 +409,132 @@ struct Packet: Codable, Sendable {
                 }
             } catch { send(Packet(id: id, kind: "error", text: error.localizedDescription)) }
         default: break
+        }
+    }
+}
+
+extension Peer {
+    private func job(_ id: UUID) throws -> DevJob {
+        guard let item = jobs.first(where: { $0.id == id }) else { throw Problem("当前主题没有该开发单") }
+        return item
+    }
+
+    private func save(_ item: DevJob) throws {
+        guard let db, let scope else { throw Problem("请绑定共享主题") }
+        let old = jobs.first { $0.id == item.id }
+        if old == item { return }
+        do { try db.saveJob(item, replacing:old, in:scope) }
+        catch {
+            jobs = try db.jobs(in:scope)
+            throw error
+        }
+        if let index = jobs.firstIndex(where: { $0.id == item.id }) {
+            jobs[index] = item
+        } else {
+            jobs.insert(item, at:0)
+        }
+    }
+
+    private func updateLocal(_ item: DevJob) throws {
+        try save(item)
+        if online, supportsDevelopment {
+            send(Packet(id:UUID(), kind:"dev_update", text:try item.json(), topic:topic))
+        }
+    }
+
+    func decide(_ item: DevJob, approve: Bool) throws {
+        guard try job(item.id) == item else { throw Problem("状态已变化，请重新查看开发单") }
+        try updateLocal(item.changing(approve ? "approve" : "reject"))
+    }
+
+    private func developmentCall(_ msg: Packet, reply: @escaping (Bool,String) -> Void) throws {
+        guard let topic else { throw Problem("请先绑定项目和主题") }
+        let fields = try JSONDecoder().decode([String:String].self, from:Data(msg.text.utf8))
+        if msg.kind == "dev_list" {
+            let list = jobs.map { ["taskId":$0.id.uuidString, "repository":$0.repository,
+                                   "direction":$0.incoming ? "incoming":"outgoing", "state":$0.state.rawValue] }
+            reply(true,String(decoding:try JSONEncoder().encode(list),as:UTF8.self))
+            return
+        }
+        let item: DevJob
+        if msg.kind == "dev_submit" {
+            item = try DevJob(request:fields)
+            if let existing = jobs.first(where: { $0.id == item.id }) {
+                guard !existing.incoming, existing.repository == item.repository, existing.text == item.text else {
+                    throw Problem("开发单 ID 冲突")
+                }
+                if existing.state != .sending { reply(true,try existing.json()); return }
+            }
+        } else {
+            guard let id = UUID(uuidString:fields["taskId"] ?? "") else { throw Problem("缺少有效 taskId") }
+            item = try job(id)
+            if ["dev_claim","dev_report","dev_block"].contains(msg.kind) {
+                let changed = try item.changing(msg.kind,fields)
+                try updateLocal(changed)
+                reply(true,try changed.json())
+                return
+            }
+            guard msg.kind == "dev_status" else { throw Problem("不支持的开发单操作") }
+            if item.incoming { reply(true,try item.json()); return }
+        }
+        guard supportsDevelopment else { throw Problem("请先将对端升级至支持开发单的版本") }
+        guard pending.isEmpty else { throw Problem("请等待上次回执") }
+        let offer = msg.kind == "dev_submit"
+        if offer { try save(item) }
+        let request = Packet(id:msg.id,kind:offer ? "dev_offer":"dev_query",
+                             text:offer ? try item.json() : item.id.uuidString,topic:topic)
+        pending[msg.id] = { [weak self] ok, text in
+            guard let self, ok, self.topic == topic else {
+                reply(false,"taskId=\(item.id) · \(text)")
+                return
+            }
+            do {
+                let remote = try JSONDecoder().decode(DevJob.self,from:Data(text.utf8))
+                let updated = try self.job(item.id).mirroring(remote)
+                try self.save(updated)
+                reply(true,try updated.json())
+            } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
+        }
+        send(request)
+        DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
+            self?.pending.removeValue(forKey:msg.id)?(false,"结果未知，请按原 taskId 查询")
+        }
+    }
+
+    private func receiveDevelopment(_ msg: Packet) {
+        do {
+            try validate(msg)
+            guard supportsDevelopment, let topic else { throw Problem("请先绑定共享主题") }
+            let item: DevJob
+            switch msg.kind {
+            case "dev_update":
+                let update = try JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8))
+                try save(job(update.id).mirroring(update))
+                return
+            case "dev_query":
+                guard let id = UUID(uuidString:msg.text), try job(id).incoming else { throw Problem("没有该接单记录") }
+                item = try job(id)
+            case "dev_offer":
+                let offer = try JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8)).received()
+                if let existing = jobs.first(where: { $0.id == offer.id }) {
+                    guard existing.incoming, existing.repository == offer.repository, existing.text == offer.text else {
+                        throw Problem("开发单 ID 冲突")
+                    }
+                    item = existing
+                } else {
+                    guard allow else { throw Problem("对端未开启接单") }
+                    guard jobs.filter({ $0.incoming && $0.state == .pending }).count < 20 else {
+                        throw Problem("对端待批准开发单已满")
+                    }
+                    item = offer
+                    try save(item)
+                    record("收到开发单 · \(item.repository) · 请在「开发单」中审核")
+                }
+            default: return
+            }
+            send(Packet(id:msg.id,kind:"ok",text:try item.json(),topic:topic))
+        } catch {
+            if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }
         }
     }
 }

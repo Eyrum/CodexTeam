@@ -1,3 +1,30 @@
+Codex Team 0.3.0 开发单预览 / 2026-12-15
+macOS 15.2 arm64 / Swift 6.0.3 / Codex CLI 0.177.4
+
+本端验收
+1. ./build.sh --test、./build.sh 和签名校验通过。覆盖旧功能、存储隔离、重复更新、状态越权和回报格式。
+2. python3 -B -m unittest discover -s Tests 通过。使用合成 GitHub 数据核对来源 fork、目标仓库与分支、作者、任务、状态和 SHA。真实 fork PR 待对端提交后核对。
+3. python3 verify.py --real --project 通过。单机两个独立收件箱，同一登录。包含两个会话同时领取仅一个成功、合成 PR 回报、重启恢复、跨主题隔离、实际反向引用 R1。使用 TEAM_V020 与 TEAM_LEGACY 检查 v0.2.0 评审和 v0.1.2 普通提问兼容。临时库在停止节点后模拟批准与拒绝。
+4. 单独使用隔离窗口点击「批准领取」，界面切到「待领取」，SQLite 状态为 approved。
+5. 临时 Git 项目使用模拟 origin 和 upstream。真实 Codex CLI 项目会话领取后改动样例文件，运行测试通过。外层脚本确认未修改测试并复跑通过。项目禁止发布，调用 dev_block 回报原因，发单端读到 blocked。未在该测试中访问 GitHub 仓库。
+6. 仍需双机桌面项目会话、真实 fork 提交 PR、发布授权与断线重连验证。主题邀请由对端另行开发。本记录不代表 v0.3.0 正式发布。
+
+本端分支变更
+Development.swift 定义开发单状态、参数及回报校验。
+HistoryStore.swift 增加单独的 SQLite 开发单表和条件更新。
+Peer.swift 协商开发单能力并隔离网络消息与本机审批、领取、回报。
+Bridge.swift 暴露六个开发单 MCP 工具。
+Team.swift 接入开发单入口、待批准计数和弹窗。
+DevelopmentPanel.swift 提供发单、审核、复制指令和状态刷新。
+verify_pr.py 从 GitHub 只读核对 PR 元数据。
+Tests/DevelopmentTests.swift 测试状态流转、持久化和冲突。
+Tests/test_verify_pr.py 核对 PR 正例和不匹配项。
+Tests/main.swift 接入 Swift 开发单测试。
+verify.py 扩展双节点并发、兼容与可选真实项目验收。
+build.sh 编译新源码及测试，更新版本标识。
+README.md 说明双机操作、发布权限和复验方法。
+验收记录.txt 列出本端测试结果与待验范围。
+
 Codex Team 0.2.0 / 2026-12-15
 macOS 15.2 arm64 / Swift 6.0.3 / Codex CLI 0.177.4 / ChatGPT 登录
 

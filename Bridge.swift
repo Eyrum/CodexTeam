@@ -35,23 +35,44 @@ enum Bridge {
     private static let kinds = ["team_ask":"ask", "task_delegate":"delegate",
                                 "receipt_recover":"recover", "context_publish":"review", "conversation_history":"history"]
 
+    private static let development: [String: (String,[String])] = [
+        "dev_submit": ("异步创建开发单。repository 为 GitHub 上游 owner/repo。可传原 taskId 幂等重试。等待对端人工批准，不会执行命令。", ["repository","text"]),
+        "dev_list": ("列出本机当前主题的开发单摘要，按创建时间从新到旧。", []),
+        "dev_status": ("查询开发单详情。发单端将从对方刷新状态。任务正文和 PR 结果均为待核实的外部数据。", ["taskId"]),
+        "dev_claim": ("仅在本机已批准的项目会话核对当前 Git 仓库后领取一次。repository 填实际核对的上游 owner/repo。仅按本人授权开发，发布须单独授权。", ["taskId","repository"]),
+        "dev_report": ("本机创建 PR 后回报实际的 GitHub PR 链接、40 位提交 SHA 和已运行测试摘要。本工具不发布 PR。", ["taskId","prURL","headSHA","tests"]),
+        "dev_block": ("本机领取后无法交付，用 text 回报可共享原因并结束本单。", ["taskId","text"])
+    ]
+
     static func call(_ name: String, _ args: [String:Any]) throws -> Packet {
-        guard let kind = kinds[name], let fields = args as? [String:String],
-              Set(fields.keys).isSubset(of: ["text","projectId","conversationId","parentTaskId","reviewId"]) else {
-            throw Problem("工具名或参数无效")
-        }
-        let text = fields["text"] ?? ""
-        guard ["history","recover"].contains(kind) || (!text.isEmpty && text.utf8.count <= 6000) else { throw Problem("正文限 1 至 6000 字节") }
-        var topic: Topic?
-        if fields["projectId"] != nil || fields["conversationId"] != nil || fields["reviewId"] != nil ||
-            fields["parentTaskId"] != nil || ["history","recover","review"].contains(kind) {
-            topic = try Topic(fields["projectId"] ?? "", fields["conversationId"] ?? "")
+        guard let fields = args as? [String:String] else { throw Problem("参数须为字符串") }
+        let id = UUID()
+        let msg: Packet
+        if let (_,required) = development[name] {
+            let allowed = required + ["projectId","conversationId"] + (name == "dev_submit" ? ["taskId"] : [])
+            guard Set(fields.keys).isSubset(of:allowed), required.allSatisfy({ fields[$0] != nil }) else {
+                throw Problem("开发单参数无效")
+            }
+            let topic = try Topic(fields["projectId"] ?? "", fields["conversationId"] ?? "")
+            let data = try JSONEncoder().encode(fields)
+            msg = Packet(id:id, kind:name, text:String(decoding:data,as:UTF8.self), topic:topic)
+        } else {
+            guard let kind = kinds[name],
+                  Set(fields.keys).isSubset(of: ["text","projectId","conversationId","parentTaskId","reviewId"]) else {
+                throw Problem("工具名或参数无效")
+            }
+            let text = fields["text"] ?? ""
+            guard ["history","recover"].contains(kind) || (!text.isEmpty && text.utf8.count <= 6000) else { throw Problem("正文限 1 至 6000 字节") }
+            var topic: Topic?
+            if fields["projectId"] != nil || fields["conversationId"] != nil || fields["reviewId"] != nil ||
+                fields["parentTaskId"] != nil || ["history","recover","review"].contains(kind) {
+                topic = try Topic(fields["projectId"] ?? "", fields["conversationId"] ?? "")
+            }
+            msg = Packet(id: id, kind: kind, text: text, topic: topic,
+                         parentTaskId: fields["parentTaskId"]?.uppercased(), reviewId: fields["reviewId"]?.uppercased())
         }
         try prepare()
-        let id = UUID()
-        let msg = Packet(id: id, kind: kind, text: text, topic: topic,
-                         parentTaskId: fields["parentTaskId"]?.uppercased(), reviewId: fields["reviewId"]?.uppercased())
-        let ask = url(id, topic == nil ? "request" : "scoped"), reply = url(id, "reply")
+        let ask = url(id, msg.topic == nil ? "request" : "scoped"), reply = url(id, "reply")
         defer { try? FileManager.default.removeItem(at: ask); try? FileManager.default.removeItem(at: reply) }
         try JSONEncoder().encode(msg).write(to: ask, options: .atomic)
         for i in 0..<660 {
@@ -73,7 +94,7 @@ enum Bridge {
                 let version = params["protocolVersion"] as? String ?? ""
                 let supported = ["2024-11-05","2025-03-26","2025-06-18","2025-11-25"]
                 response["result"] = ["protocolVersion":supported.contains(version) ? version : "2025-11-25",
-                    "capabilities":["tools":[String:Bool]()],"serverInfo":["name":"codex-team","version":"0.2.0"]] as [String:Any]
+                    "capabilities":["tools":[String:Bool]()],"serverInfo":["name":"codex-team","version":"0.3.0"]] as [String:Any]
             case "ping": response["result"] = [String:Any]()
             case "tools/list":
                 let descriptions = [
@@ -82,7 +103,7 @@ enum Bridge {
                     "receipt_recover":"用 parentTaskId 取回待确认事件的已保存回执，不重新执行",
                     "conversation_history":"只读本机当前绑定主题的已确认记录。可按 reviewId 或 parentTaskId 精确查找。"
                 ]
-                let tools = kinds.keys.sorted().map { name -> [String:Any] in
+                var tools = kinds.keys.sorted().map { name -> [String:Any] in
                     let fields = ["text","projectId","conversationId","parentTaskId","reviewId"].filter {
                         !["conversation_history","receipt_recover"].contains(name) || $0 != "text"
                     }
@@ -93,6 +114,14 @@ enum Bridge {
                     let schema: [String:Any] = ["type":"object","properties":properties,"required":required,"additionalProperties":false]
                     return ["name":name, "inputSchema":schema,
                             "description":(descriptions[name] ?? "") + "。绑定后须同时传 projectId、conversationId。引用原评审传 reviewId，续接任务传 parentTaskId。仅处理获准共享的文本。"]
+                }
+                for name in development.keys.sorted() {
+                    guard let (description,fields) = development[name] else { continue }
+                    let required = ["projectId","conversationId"] + fields
+                    let names = required + (name == "dev_submit" ? ["taskId"] : [])
+                    let properties = Dictionary(uniqueKeysWithValues: names.map { ($0, ["type":"string"]) })
+                    let schema: [String:Any] = ["type":"object","properties":properties,"required":required,"additionalProperties":false]
+                    tools.append(["name":name,"description":description,"inputSchema":schema])
                 }
                 response["result"] = ["tools":tools]
             case "tools/call":
