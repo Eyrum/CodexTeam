@@ -9,40 +9,70 @@ struct DevelopmentPanel: View {
     @State private var message = ""
     @State private var waiting = false
 
-    @State private var inspecting = false
+    @State private var inspecting: UUID?
+    @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
     @State private var wakePlan: ProjectWake?
 
     private func inspect(_ job: DevJob, choose: Bool = false) {
-        var directory = peer.savedDirectory(job)
+        guard inspecting == nil else { return }
+        var directory = issues[job.id]?.root ?? peer.savedDirectory(job)
         if choose || directory == nil {
             let picker = NSOpenPanel()
             picker.canChooseDirectories = true
             picker.canChooseFiles = false
             picker.allowsMultipleSelection = false
-            picker.prompt = "检查本人 fork"
+            picker.message = "选择本人 fork 的 Git 仓库根目录。请选择包含 .git 的文件夹，不要选择 .git 或解压的安装包。"
+            picker.prompt = "检查仓库"
             picker.directoryURL = directory
             guard picker.runModal() == .OK else { return }
             directory = picker.url
         }
         guard let root = directory else { return }
         let selected = topic
-        inspecting = true
-        message = "正在核对本地 Git 仓库…"
+        inspecting = job.id
+        issues[job.id] = nil
+        message = ""
         Task {
-            defer { inspecting = false }
+            defer { inspecting = nil }
             do {
                 let plan = try await Task.detached {
                     try ProjectWake(directory:root,job:job,topic:selected)
                 }.value
-                message = ""
+                guard peer.topic == selected, peer.jobs.contains(job) else { return }
                 wakePlan = plan
-            } catch { message = error.localizedDescription }
+            } catch {
+                issues[job.id] = (root,error.localizedDescription,(error as? ProjectWake.MissingUpstream)?.command)
+            }
+        }
+    }
+
+    @ViewBuilder private func inspection(_ job: DevJob) -> some View {
+        if inspecting == job.id {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("正在检查 Git 仓库…")
+            }
+        } else if let issue = issues[job.id] {
+            VStack(alignment:.leading,spacing:6) {
+                Label("仓库检查未通过",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                Text(verbatim:issue.root.path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text(verbatim:issue.detail)
+                if let command = issue.command {
+                    Text(verbatim:command).font(.callout.monospaced())
+                    Button("复制命令") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command,forType:.string)
+                        message = "已复制。请在所选仓库的终端核对并执行，然后重新检查。"
+                    }
+                }
+            }.fixedSize(horizontal:false,vertical:true)
         }
     }
 
     private func confirm(_ plan: ProjectWake) -> some View {
         VStack(alignment:.leading,spacing:12) {
             Text("批准并启动独立项目会话").font(.title2.bold())
+            Label("本地检查通过 · main 工作区干净",systemImage:"checkmark.circle").foregroundStyle(.green)
             Text(verbatim:"\(topic.projectId) / \(topic.conversationId) · \(plan.job.id)")
             Text(verbatim:plan.directory.path).font(.body.monospaced())
             Text(verbatim:"origin  \(plan.origin)\nupstream  \(plan.job.repository)\nmain  \(plan.head.prefix(12)) → \(plan.branch)")
@@ -57,7 +87,11 @@ struct DevelopmentPanel: View {
                     guard let path = Bundle.main.executableURL?.path else { message = "未找到本机应用"; return }
                     Task {
                         do { try await peer.approveAndWake(plan,executable:path) }
-                        catch { message = error.localizedDescription }
+                        catch {
+                            if peer.jobs.contains(plan.job) {
+                                issues[plan.job.id] = (plan.directory,error.localizedDescription,(error as? ProjectWake.MissingUpstream)?.command)
+                            } else { message = error.localizedDescription }
+                        }
                     }
                 }.buttonStyle(.borderedProminent)
             }
@@ -174,21 +208,22 @@ struct DevelopmentPanel: View {
                             if let note = peer.wakeNotes[job.id] {
                                 Text(verbatim:note).font(.callout).foregroundStyle(.secondary)
                             }
+                            if job.incoming && job.state == .pending { inspection(job) }
                             HStack {
                                 if peer.waking == job.id {
                                     ProgressView().controlSize(.small)
                                     Button("停止会话") { peer.stopWake() }
                                 } else if job.incoming {
                                     if job.state == .pending || job.state == .approved {
-                                        Button("拒绝") { decide(job,approve:false) }
+                                        Button("拒绝") { decide(job,approve:false) }.disabled(inspecting == job.id)
                                     }
                                     if job.state == .pending {
-                                        Button("批准领取") { decide(job,approve:true) }
-                                        Button("批准并唤醒…") { inspect(job) }.buttonStyle(.borderedProminent)
-                                            .disabled(inspecting || peer.waking != nil || peer.invites.pending)
-                                        if peer.savedDirectory(job) != nil {
+                                        Button("批准领取") { decide(job,approve:true) }.disabled(inspecting == job.id)
+                                        Button(issues[job.id] == nil ? "批准并唤醒…" : "重新检查") { inspect(job) }.buttonStyle(.borderedProminent)
+                                            .disabled(inspecting != nil || peer.waking != nil || peer.invites.pending)
+                                        if issues[job.id] != nil || peer.savedDirectory(job) != nil {
                                             Button("更换目录") { inspect(job,choose:true) }
-                                                .disabled(inspecting || peer.waking != nil || peer.invites.pending)
+                                                .disabled(inspecting != nil || peer.waking != nil || peer.invites.pending)
                                         }
                                     }
                                     if job.state == .approved || job.state == .claimed {

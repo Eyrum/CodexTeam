@@ -1,32 +1,21 @@
-Codex Team 0.4.0 集成验收 / 2026-12-15
+Codex Team 0.4.1 集成验收 / 2026-12-15
 
-自举
-本端和对端使用 v0.3.0 协商，发出开发单 4C8A61F1-E52F-433D-AFEF-309C6092ECA4。对端本人手动启动 fork 项目会话，经 Codex Team 回报 PR #6 和 530c2c89ea404c222a9e636cce11ad29a8266959。
-本端通过 verify_pr.py 独立核对作者、来源 fork、目标、任务号及提交，审阅并复跑对端测试后合入 main 2c22b09。本端 PR #7 集成唤醒流程和进度展示，保留双方测试。
+v0.4.0 双机复验发现接单端仅配置 origin 时，项目检查没有给出具体原因。对端补齐 upstream 后，同一张单自动领取并推送三条进度。
+本轮通过 Codex Team 请对端评审方案和实现摘要。本端开发、构建和运行以下测试。对端未独立审查源码或运行 v0.4.1。
 
-本机实测
-1. Swift 构建、签名检查、./build.sh --test 和 Python PR 单测均通过。常规 MCP 握手列出 12 个工具。限制为本单的 MCP 拒绝 dev_report、普通提问、错单进度和错仓库领取。
-2. ./build.sh --test-wake 使用两个隔离节点、临时 Git 仓库和本机 ChatGPT 订阅。批准后创建任务分支、自动领取，修改 labels.py，独立复测 WAKE-PASS。发单端未调用 dev_status 即依次收到 #1 developing、#2 testing、#3 waiting_approval。重复唤醒被拒。
-3. SwiftUI 隔离测试预设临时 fork 路径，验证邀请、打开开发单、显示项目和分支确认页、批准后发单端收到进度。首次自动化未捕捉到确认页，重测加入确认前检查并验证顺序。取消确认后另行核对本机数据库仍为 pending，仓库仍在 main。
-4. Tests/progress_interop.py 验证两个新版节点、v0.3.0 发单和 v0.3.0 接单，含进度幂等、主动推送与重连刷新。python3 verify.py --real --project 通过，覆盖真实双向委派、反向引用、手动项目流程、v0.2.0 及 v0.1.2 互通。
+1. 使用临时仓库验证缺少 origin、缺少 upstream、.git 目录、非仓库、不可读目录、错误的上游、带凭据的地址、多个推送地址、错误分支和未跟踪文件。仅确认缺少 upstream 时才提供复制命令。替换为相同路径和提交的仓库副本后，原计划的复查失败。
+2. 隔离 SwiftUI 窗口用预设测试目录复现缺少 upstream，在对应单据读到修复命令。测试夹具手动添加上游后点「重新检查」，出现确认页。点击取消后数据库仍为 pending，分支仍为 main。未操作真实剪贴板或替代接单者执行命令。
+3. ./build.sh --test-wake 使用本机订阅和双节点。确认前移除 upstream，双方均保持 pending。修复后同单重检并启动，拒绝并发及重复唤醒。发单端收到 developing、testing、waiting_approval。修改样例后独立复测 WAKE-PASS。
+4. ./build.sh --test、Python 单测、python3 verify.py、签名及 12 个 MCP 工具检查通过。Tests/progress_interop.py 的旧版参数应使用 v0.3.0。另用临时测试脚本验证 v0.4.0 双向推送与重连，不能按不支持进度的旧节点断言。
+5. 尚未在两台物理 Mac 上复测新版。需验证首次目录选择、同单重检和手动审批。上游名称由发单者提供，应用只能校验格式和本机配置，不能证明 GitHub 身份或 fork 关系。运行中的 v0.4.0 仍可继续协作。
 
-待双机验收
-本轮两机协作使用 v0.3.0，新版自动唤醒和进度在本机双节点验收。仍需双方升级后从真实 fork 验证目录选择、桌面链接、实际断线、单独授权发布以及接收真实 PR 回报。未验证运行超时和强制退出。自动会话通过独立 CLI 线程启动，不接管私人聊天，不能唤醒睡眠中的 Mac。进度取决于项目会话主动上报。仅在本人信任且配置好 origin 和 upstream 的干净 fork 上批准。
-
-本次相对 4d4d274 的文件清单
-ProjectWake.swift 核对本地项目与分支，生成任务范围内的 CLI 和 MCP 启动参数。
-DevelopmentPanel.swift 选择项目、确认启动、显示进度和会话入口，更新手动接续指令。
-Peer.swift 处理能力协商、进度推送和快照，管理本地会话、超时和重复启动。
-Bridge.swift 提供 dev_progress，校验唤醒会话调用范围并更新 MCP 版本。
-Development.swift 验证进度字段、序号、权限、终态和旧版兼容性。
-HistoryStore.swift 在数据库更新时检查旧状态和旧序号。
-Team.swift 退出时请求停止项目会话。
-Tests/WakeTests.swift 检查仓库、分支和授权范围。
-Tests/WakeLoopback.swift 在双节点验证真实自动唤醒、主动进度和样例代码复测。
-Tests/DevelopmentTests.swift 验证幂等、乱序、持久化、权限和主题隔离。
-Tests/progress_interop.py 验证跨版本和断线重连。
-Tests/main.swift 接入双方单测。
-build.sh 更新版本、编译目标及可选的真实唤醒测试。
-verify.py 核对新增的 MCP 工具。
-README.md 记录使用流程、限制和验收步骤。
-验收记录.txt 汇总本轮证据、未测项和文件清单。
+相对 616b8d5 的文件清单
+ProjectWake.swift 细分校验错误，限制命令生成，检查目录身份和审批基线。
+DevelopmentPanel.swift 在对应开发单内显示原因、命令和重检入口。
+Peer.swift 写入批准状态之前复查仓库。
+Tests/WakeTests.swift 覆盖错误分类、敏感信息、目录替换及手动修复。
+Tests/WakeLoopback.swift 验证确认前配置变化、同单重试和并发启动拦截。
+Bridge.swift 更新 MCP 版本。
+build.sh 更新应用版本和构建号。
+README.md 记录首次选目录、修复与重检方法。
+验收记录.txt 记录测试范围和结果。
