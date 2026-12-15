@@ -65,3 +65,5 @@ for (input,expected) in cases {
     require(err.contains(expected) && !err.contains("private"),input)
 }
 print("8 proxy cases and 11 error cases passed")
+
+try testHistoryStore()

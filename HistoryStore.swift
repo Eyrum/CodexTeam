@@ -1,0 +1,88 @@
+import Foundation
+import SQLite3
+
+final class HistoryStore {
+    private let db: OpaquePointer
+    private let err = Problem("历史数据库操作失败")
+
+    init(url: URL) throws {
+        var handle: OpaquePointer?
+        guard sqlite3_open(url.path, &handle) == SQLITE_OK, let handle else {
+            sqlite3_close(handle)
+            throw err
+        }
+        var version: OpaquePointer?
+        guard sqlite3_busy_timeout(handle, 5000) == SQLITE_OK,
+              sqlite3_prepare_v2(handle, "PRAGMA user_version", -1, &version, nil) == SQLITE_OK,
+              sqlite3_step(version) == SQLITE_ROW,
+              (0...1).contains(sqlite3_column_int(version, 0)) else {
+            sqlite3_finalize(version)
+            sqlite3_close(handle)
+            throw Problem("无法读取历史库或版本过高")
+        }
+        sqlite3_finalize(version)
+        let schema = """
+            PRAGMA journal_mode=WAL;
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS e(s TEXT NOT NULL,i TEXT NOT NULL,j TEXT NOT NULL,
+                p INTEGER NOT NULL,PRIMARY KEY(s,i));
+            PRAGMA user_version=1;
+            COMMIT;
+            """
+        guard sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK else {
+            sqlite3_close(handle)
+            throw err
+        }
+        db = handle
+    }
+
+    deinit { sqlite3_close(db) }
+
+    private func run(_ sql: String, _ args: [String]) throws -> [SharedEvent] {
+        var q: OpaquePointer?
+        defer { sqlite3_finalize(q) }
+        guard sqlite3_prepare_v2(db, sql, -1, &q, nil) == SQLITE_OK else { throw err }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (n, v) in args.enumerated() {
+            guard !v.utf8.contains(0),
+                  sqlite3_bind_text(q, Int32(n+1), v, -1, transient) == SQLITE_OK else { throw err }
+        }
+        var events = [SharedEvent]()
+        while true {
+            switch sqlite3_step(q) {
+            case SQLITE_DONE: return events
+            case SQLITE_ROW:
+                guard let t = sqlite3_column_text(q, 0),
+                      let event = try? JSONDecoder().decode(SharedEvent.self,
+                        from: Data(bytes: t, count: Int(sqlite3_column_bytes(q, 0)))) else { throw err }
+                events.append(event)
+            default: throw err
+            }
+        }
+    }
+
+    @discardableResult
+    func put(_ event: SharedEvent, in scope: String, pending: Bool) throws -> Bool {
+        let json = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
+        _ = try run("INSERT INTO e VALUES(?,?,?,?) ON CONFLICT(s,i) DO NOTHING",
+                    [scope, event.id, json, pending ? "1" : "0"])
+        if sqlite3_changes(db) == 1 { return true }
+        guard try run("SELECT j FROM e WHERE s=? AND i=?", [scope,event.id]).first == event else {
+            throw Problem("事件 ID 冲突")
+        }
+        return false
+    }
+
+    func confirm(_ id: String, in scope: String) throws {
+        _ = try run("UPDATE e SET p=0 WHERE s=? AND i=?", [scope,id])
+    }
+
+    func get(_ id: String, in scope: String) throws -> SharedEvent? {
+        try run("SELECT j FROM e WHERE s=? AND i=? AND p=0", [scope,id]).first
+    }
+
+    func recent(in scope: String, limit: Int, pending: Bool) throws -> [SharedEvent] {
+        try run("SELECT j FROM e WHERE s=? AND p=? ORDER BY rowid DESC LIMIT ?",
+                [scope, pending ? "1":"0", String(max(0,limit))]).reversed()
+    }
+}
