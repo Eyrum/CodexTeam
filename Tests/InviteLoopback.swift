@@ -1,6 +1,19 @@
 import Foundation
 import CryptoKit
 
+private actor TestKeyStore: DeviceKeyStore {
+    var key: Data?
+    func load() throws -> Data {
+        guard let key else { throw Problem("missing") }
+        return key
+    }
+    func save(_ value: Data) throws {
+        guard key == nil else { throw Problem("duplicate") }
+        key = value
+    }
+    func remove() { key = nil }
+}
+
 @main @MainActor enum InviteLoopback {
     static func wait(_ label: String, until ready: () -> Bool) async throws {
         for _ in 0..<250 {
@@ -31,7 +44,8 @@ import CryptoKit
         precondition(RuntimeInfo(hello: message).label == "0.4.1 (构建未知)")
         message.appBuild = "7"
         precondition(RuntimeInfo(hello: message).label == "0.4.1 (7)")
-        let a = Peer(), b = Peer()
+        let left = TestKeyStore(), right = TestKeyStore()
+        let a = Peer(store: left), b = Peer(store: right)
         a.testing = true
         b.testing = true
         defer { a.stop(); b.stop() }
@@ -46,6 +60,11 @@ import CryptoKit
             precondition(node.remoteInfo == RuntimeInfo.local)
             precondition(node.remoteInfo?.label != "未知" && node.supportsProgress)
         }
+        let firstCode = a.trustCode!
+        precondition(firstCode == b.trustCode)
+        a.confirmTrust(firstCode)
+        try await wait("one confirmation") { b.remoteConfirmed }
+        do { try await a.saveTrust(firstCode); fatalError("one-sided trust") } catch {}
         try a.invite(topic)
         try await wait("incoming") { b.invites.incoming != nil }
         precondition(a.topic == nil && b.topic == nil)
@@ -73,6 +92,7 @@ import CryptoKit
         b.stop()
         try await wait("disconnect") { !a.online }
         for node in [a,b] {
+            precondition(node.trustCode == nil && !node.remoteConfirmed && !node.localConfirmed)
             precondition(node.remoteInfo == nil && !node.supportsHistory && !node.supportsProgress)
             precondition(node.topic == nil && !node.invites.pending && !node.invites.supported)
         }
@@ -81,6 +101,60 @@ import CryptoKit
         precondition(!a.invites.pending && !b.invites.pending)
         try a.bind(other)
         try b.bind(other)
-        print("Encrypted invitation loopback passed")
+        let code = a.trustCode!
+        precondition(code != firstCode && code == b.trustCode)
+        a.confirmTrust(firstCode)
+        precondition(!a.localConfirmed)
+        a.confirmTrust(code)
+        b.confirmTrust(code)
+        try await wait("mutual confirmation") { a.remoteConfirmed && b.remoteConfirmed }
+        try await a.saveTrust(code)
+        try await wait("first save") { b.savedRemotely }
+        precondition(!a.savedRemotely && !b.savedLocally)
+        try await b.saveTrust(code)
+        try await wait("both saved") { a.savedRemotely }
+        let l = try await left.load(), r = try await right.load()
+        precondition(l == r && l.count == 32 && !a.invitation.contains(l.base64EncodedString()))
+        b.stop()
+        try await wait("new invitation session") { !a.online }
+        try b.join(a.invitation)
+        try await wait("same invitation is not trust") { a.online && b.online }
+        precondition(!a.trustedMode && !b.trustedMode && !a.savedLocally && !a.remoteConfirmed)
+        let replacement = a.trustCode!
+        a.confirmTrust(replacement); b.confirmTrust(replacement)
+        try await wait("second candidate") { a.remoteConfirmed && b.remoteConfirmed }
+        do { try await a.saveTrust(replacement); fatalError("overwrote existing key") } catch {}
+        let original = try await left.load()
+        precondition(l == original && !a.savedLocally)
+        a.stop(); b.stop()
+        let c = Peer(store: left), d = Peer(store: right)
+        c.testing = true; d.testing = true
+        defer { c.stop(); d.stop() }
+        try await c.hostTrusted("127.0.0.1")
+        try await wait("trusted listener") { !c.trustedAddress.isEmpty }
+        precondition(c.invitation.isEmpty && !c.trustedAddress.contains("#"))
+        let intruder = Peer()
+        intruder.testing = true
+        try intruder.join(c.trustedAddress + "#" + Data(repeating:7,count:32).base64EncodedString())
+        try await wait("wrong device") { intruder.status.contains("失败") || intruder.status.contains("关闭") }
+        precondition(!c.online && !intruder.online)
+        intruder.stop()
+        try await d.joinTrusted(c.trustedAddress)
+        try await wait("trusted reconnect") { c.online && d.online }
+        for node in [c,d] {
+            precondition(node.trustedMode && node.trustCode == nil && node.topic == nil && !node.allow)
+        }
+        let request = Packet(id: UUID(), kind: "connection_status", text: "")
+        let inbox = Bridge.folder.appendingPathComponent(request.id.uuidString)
+        try JSONEncoder().encode(request).write(to: inbox.appendingPathExtension("request"))
+        Bridge.drain(c)
+        let reply = try JSONDecoder().decode(Packet.self, from: Data(contentsOf: inbox.appendingPathExtension("reply")))
+        let status = try JSONSerialization.jsonObject(with: Data(reply.text.utf8)) as? [String:Any]
+        precondition(status?["trusted"] as? Bool == true && status?["online"] as? Bool == true)
+        precondition(!reply.text.contains(code) && !reply.text.contains(l.base64EncodedString()))
+        try await d.revokeTrust()
+        try await wait("revoked") { !c.online && !d.online }
+        do { try await d.joinTrusted(c.trustedAddress); fatalError("revoked credential reused") } catch {}
+        print("Encrypted invitation and device trust loopback passed")
     }
 }

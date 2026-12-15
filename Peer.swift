@@ -13,6 +13,8 @@ struct Packet: Codable, Sendable {
     var capabilities: [String]?
     var appVersion: String?
     var appBuild: String?
+    var trustPublicKey: Data?
+    var trustResume: Bool?
 
     static var hello: Packet {
         Packet(id: UUID(), kind: "hello", text: "1",
@@ -26,7 +28,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -42,6 +44,7 @@ struct RuntimeInfo: Encodable, Equatable {
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
+            if name == "deviceTrustV1" { return offered.contains(name) }
             guard offered.contains("sharedHistoryV1"), offered.contains(name) else { return false }
             return name != "progress_v1" || offered.contains("developmentV1")
         }
@@ -82,6 +85,21 @@ struct RuntimeInfo: Encodable, Equatable {
     private var listener: NWListener?
     private var link: NWConnection?
     private var secret = Data()
+    private let store: any DeviceKeyStore
+    private var ephemeral: Curve25519.KeyAgreement.PrivateKey?
+    private var sessionSalt = Data()
+    private var candidate: TrustCandidate?
+    @Published private(set) var trustedMode = false
+    @Published private(set) var trustedAddress = ""
+    @Published private(set) var localConfirmed = false
+    @Published private(set) var remoteConfirmed = false
+    @Published private(set) var savedLocally = false
+    @Published private(set) var savedRemotely = false
+    @Published private(set) var accessingKeychain = false
+    var trustCode: String? { candidate?.code }
+
+    init(store: any DeviceKeyStore = DeviceKeychain()) { self.store = store }
+
     private var sender: SymmetricKey?
     private var receiver: SymmetricKey?
     private var tx: UInt64 = 0
@@ -195,10 +213,65 @@ struct RuntimeInfo: Encodable, Equatable {
         health = Date().formatted(date: .omitted, time: .standard) + " · " + summary
     }
 
+    func confirmTrust(_ code: String) {
+        guard online, code == trustCode, !localConfirmed else { return }
+        localConfirmed = true
+        send(Packet(id: UUID(), kind: "trust_confirm", text: code))
+    }
+
+    func saveTrust(_ code: String) async throws {
+        guard !accessingKeychain, online, let candidate, candidate.code == code,
+              localConfirmed, remoteConfirmed, !savedLocally else { throw Problem("请双方先核对并确认本次配对码") }
+        accessingKeychain = true
+        defer { accessingKeychain = false }
+        try await store.save(candidate.key)
+        guard online, code == trustCode else { throw Problem("密钥已保存，连接已变化，请与对方核对保存结果") }
+        savedLocally = true
+        send(Packet(id: UUID(), kind: "trust_saved", text: code))
+    }
+
+    func revokeTrust() async throws {
+        guard !accessingKeychain else { throw Problem("钥匙串正在使用") }
+        accessingKeychain = true
+        defer { accessingKeychain = false }
+        stop("已断开")
+        try await store.remove()
+        status = "已撤销本机信任"
+    }
+
+    private func trustedKey() async throws -> Data {
+        guard !accessingKeychain, listener == nil, link == nil else { throw Problem("请先断开或取消原邀请") }
+        accessingKeychain = true
+        defer { accessingKeychain = false }
+        let key = try await store.load()
+        guard listener == nil, link == nil, key.count == 32 else { throw Problem("连接已变化或密钥无效") }
+        return key
+    }
+
+    func hostTrusted(_ address: String) async throws {
+        guard IPv4Address(address) != nil else { throw Problem("请输入本机局域网 IPv4") }
+        let key = try await trustedKey()
+        try host(address: address, key: key, port: 0, trusted: true)
+    }
+
+    func joinTrusted(_ endpoint: String) async throws {
+        let parts = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let ip = IPv4Address(String(parts[0])),
+              let number = UInt16(parts[1]), number != 0, let port = NWEndpoint.Port(rawValue: number)
+        else { throw Problem("请输入可信主持端显示的 IPv4:端口") }
+        let key = try await trustedKey()
+        stop()
+        trustedMode = true
+        secret = key
+        connect(NWConnection(host: .ipv4(ip), port: port, using: .tcp), host: false)
+    }
+
     func stop(_ message: String = "已断开") {
         listener?.cancel()
         listener = nil
         invitation = ""
+        trustedAddress = ""
+        trustedMode = false
         secret = Data()
         allow = false
         disconnect(message)
@@ -213,6 +286,17 @@ struct RuntimeInfo: Encodable, Equatable {
         online = false
         wakeNotes = [:]
         remoteInfo = nil
+        ephemeral = nil
+        sessionSalt = Data()
+        candidate = nil
+        localConfirmed = false
+        remoteConfirmed = false
+        savedLocally = false
+        savedRemotely = false
+        if listener == nil {
+            trustedMode = false
+            secret = Data()
+        }
         jobs = []
         invites = TopicInvites()
         topic = nil
@@ -226,12 +310,13 @@ struct RuntimeInfo: Encodable, Equatable {
         for cb in waiting.values { cb(false, "连接中断，执行结果未知") }
     }
 
-    func host(address: String, key: Data, port: UInt16) throws {
+    func host(address: String, key: Data, port: UInt16, trusted: Bool = false) throws {
         stop()
-        secret = key
         let params = NWParameters.tcp
         if testing { params.requiredInterfaceType = .loopback }
         let server = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+        secret = key
+        trustedMode = trusted
         listener = server
         status = "正在监听…"
         server.stateUpdateHandler = { [weak self, weak server] state in
@@ -240,7 +325,13 @@ struct RuntimeInfo: Encodable, Equatable {
                 switch state {
                 case .ready:
                     self.status = "等待另一台 Mac"
-                    self.invitation = "\(address):\(server.port!.rawValue)#\(key.base64EncodedString())"
+                    let endpoint = "\(address):\(server.port!.rawValue)"
+                    if trusted {
+                        self.trustedAddress = endpoint
+                        self.status = "等待可信设备"
+                    } else {
+                        self.invitation = endpoint + "#" + key.base64EncodedString()
+                    }
                     if self.testing { self.record("LISTEN \(server.port!.rawValue)") }
                 case .failed(let e): self.stop(e.localizedDescription)
                 default: break
@@ -315,7 +406,16 @@ struct RuntimeInfo: Encodable, Equatable {
             }
             self.sender = key(host)
             self.receiver = key(!host)
-            self.send(.hello)
+            var hello = Packet.hello
+            if self.trustedMode {
+                hello.trustResume = true
+            } else {
+                let local = Curve25519.KeyAgreement.PrivateKey()
+                self.ephemeral = local
+                self.sessionSalt = salt
+                hello.trustPublicKey = local.publicKey.rawRepresentation
+            }
+            self.send(hello)
             self.readFrame(c)
         }
     }
@@ -345,13 +445,24 @@ struct RuntimeInfo: Encodable, Equatable {
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
                     let info = RuntimeInfo(hello: msg)
+                    guard (msg.trustResume == true) == self.trustedMode else { throw Problem("连接模式不匹配") }
+                    if self.trustedMode {
+                        guard info.capabilities.contains("deviceTrustV1"), msg.trustPublicKey == nil else {
+                            throw Problem("可信设备验证失败")
+                        }
+                    } else if info.capabilities.contains("deviceTrustV1") {
+                        guard let local = self.ephemeral, let remote = msg.trustPublicKey else { throw Problem("缺少配对公钥") }
+                        self.candidate = try TrustCandidate(local: local, remote: remote, salt: self.sessionSalt)
+                    }
+                    self.ephemeral = nil
+                    self.sessionSalt = Data()
                     self.remoteInfo = info
                     self.invites = TopicInvites(remote: info.capabilities)
                     self.online = true
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
                         try self.bind(Topic("fixture", name))
                     }
-                    self.status = "已加密连接"
+                    self.status = self.trustedMode ? "可信设备已连接" : "已加密连接"
                     self.record("已配对")
                 } else { self.handle(msg) }
                 if self.link === c { self.readFrame(c) }
@@ -424,6 +535,10 @@ struct RuntimeInfo: Encodable, Equatable {
             if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, after: 60) }
             invites = state
             if let reply { send(reply) }
+        case "trust_confirm":
+            if msg.text == trustCode { remoteConfirmed = true }
+        case "trust_saved":
+            if msg.text == trustCode && localConfirmed && remoteConfirmed { savedRemotely = true }
         case "ping": return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }

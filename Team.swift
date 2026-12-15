@@ -86,6 +86,7 @@ struct Dashboard: View {
     @State private var parent = ""
     @State private var review = ""
     @State private var showJobs = false
+    @State private var showTrust = false
     @State private var address = Dashboard.localIP()
 
     static func localIP() -> String {
@@ -124,7 +125,14 @@ struct Dashboard: View {
     var pairing: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("连接另一台 Mac").font(.headline)
-            if peer.invitation.isEmpty {
+            if peer.trustedMode {
+                HStack {
+                    Text(peer.trustedAddress.isEmpty ? "正在连接可信设备…" : "可信主持地址 " + peer.trustedAddress)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("取消连接") { peer.stop() }
+                }
+            } else if peer.invitation.isEmpty {
                 HStack {
                     TextField("本机局域网 IPv4", text: $address)
                     Button("创建邀请") {
@@ -254,6 +262,9 @@ struct Dashboard: View {
                         .compactMap { $0 }.joined(separator: " · ")
                     Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")
                 }
+                Button(peer.trustCode != nil ? "核对设备" : "设备信任") {
+                    showTrust = true
+                }.buttonStyle(.link)
             }.font(.caption).foregroundStyle(.secondary)
             HStack {
                 Text(peer.login)
@@ -324,6 +335,9 @@ struct Dashboard: View {
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
         }.padding(24).frame(minWidth: 630, minHeight: 650)
+        .sheet(isPresented: $showTrust) {
+            DeviceTrustPanel(peer: peer, address: $address)
+        }
         .sheet(isPresented:$showJobs) {
             if let topic = peer.topic { DevelopmentPanel(peer:peer, topic:topic) }
         }
@@ -333,5 +347,88 @@ struct Dashboard: View {
             tip = ""
             if !online { parent = ""; review = ""; mode = "ask"; message = "" }
         }
+    }
+}
+
+private struct DeviceTrustPanel: View {
+    @ObservedObject var peer: Peer
+    @Binding var address: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var endpoint = ""
+    @State private var problem = ""
+    @State private var confirmRemoval = false
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        problem = ""
+        Task { @MainActor in
+            do { try await action() }
+            catch { problem = error.localizedDescription }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("设备信任").font(.title2.bold())
+                Spacer()
+                Button("完成") { dismiss() }
+            }
+            if peer.online, peer.trustedMode {
+                Label("已使用保存的设备密钥验证对方", systemImage: "checkmark.shield")
+            } else if let code = peer.trustCode {
+                if peer.savedLocally && peer.savedRemotely {
+                    Text("双方均已保存。下次连接可在「设备信任」中主持或加入。")
+                } else {
+                    Text("通过当面或通话核对两台 Mac 的确认码。只有完全一致才确认，随后双方分别保存。")
+                    Text(code).font(.title.monospaced()).textSelection(.enabled)
+                    HStack {
+                        Button(peer.localConfirmed ? "本机已确认" : "确认两端一致") { peer.confirmTrust(code) }
+                            .disabled(peer.localConfirmed)
+                        Text(peer.remoteConfirmed ? "对端已确认" : "等待对端确认")
+                    }
+                    HStack {
+                        Button(peer.savedLocally ? "本机已保存" : "保存到钥匙串") {
+                            perform { try await peer.saveTrust(code) }
+                        }.disabled(!peer.localConfirmed || !peer.remoteConfirmed || peer.savedLocally)
+                        Text(peer.savedRemotely ? "对端已保存" : "等待对端保存")
+                    }
+                }
+                Text("本次仍为邀请连接。保存后请双方断开，再用可信设备连接。旧邀请下的历史保留隔离。")
+            } else if peer.online {
+                Text("对端未提供设备信任能力，请双方升级后重新配对。")
+            } else if peer.trustedMode {
+                Text(peer.status)
+                if !peer.trustedAddress.isEmpty {
+                    Text("请将下方地址告知已互信的对方，仅包含 IP 和端口。")
+                    Text(peer.trustedAddress).font(.body.monospaced()).textSelection(.enabled)
+                }
+                Button("取消连接") { peer.stop() }
+            } else if !peer.invitation.isEmpty {
+                Text("请在邀请配对成功后核对确认码。要使用已保存的密钥，请先取消邀请。")
+            } else {
+                Text("首次使用请先在主窗口通过邀请配对。双方已保存设备密钥时，一端主持，另一端填入主持端显示的地址。")
+                HStack {
+                    TextField("本机局域网 IPv4", text: $address)
+                    Button("主持可信连接") { perform { try await peer.hostTrusted(address) } }
+                }
+                HStack {
+                    TextField("对端 IPv4:端口", text: $endpoint)
+                    Button("加入可信连接") { perform { try await peer.joinTrusted(endpoint) } }
+                }
+                Text(peer.status).foregroundStyle(.secondary)
+            }
+            Divider()
+            Text("本机仅保存一台可信 Mac。连接后需重新绑定主题，接单和项目执行仍需本人授权。")
+                .foregroundStyle(.secondary)
+            Button("撤销本机信任…", role: .destructive) { confirmRemoval = true }
+                .confirmationDialog("将断开连接、请求停止唤醒的会话并删除本机保存的设备密钥。对端副本和历史保留。",
+                                    isPresented: $confirmRemoval, titleVisibility: .visible) {
+                    Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust() } }
+                    Button("取消", role: .cancel) {}
+                }
+            if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
+        }
+        .padding(24).frame(width: 490).textFieldStyle(.roundedBorder)
+        .disabled(peer.accessingKeychain).interactiveDismissDisabled(peer.accessingKeychain)
     }
 }
