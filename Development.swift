@@ -79,6 +79,10 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         guard incoming else { throw Problem("仅接单端可更新开发单") }
         var job = self
         switch (state, action) {
+        case (.submitted,"dev_report") where fields["prURL"] == prURL && fields["headSHA"] == headSHA && fields["tests"] == tests:
+            return self
+        case (.blocked,"dev_block") where fields["text"] == reason:
+            return self
         case (.pending,"approve"): job.state = .approved
         case (.pending,"reject"), (.approved,"reject"): job.state = .rejected
         case (.approved,"dev_claim"):
@@ -161,6 +165,12 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         }
         guard verified == other else { throw Problem("开发单回执无效") }
         return next
+    }
+
+    func queuedJSON() throws -> String {
+        var fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String:Any] ?? [:]
+        fields["syncPending"] = true
+        return String(decoding:try JSONSerialization.data(withJSONObject:fields,options:.sortedKeys),as:UTF8.self)
     }
 
     func json() throws -> String {
