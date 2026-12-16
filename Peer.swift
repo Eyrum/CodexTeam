@@ -16,6 +16,9 @@ struct Packet: Codable, Sendable {
     var trustPublicKey: Data?
     var trustResume: Bool?
     var resumeScope: String?
+    var syncBinding: UUID?
+    var syncRevision: UUID?
+    var syncNeedsReview: Bool?
 
     static var hello: Packet {
         Packet(id: UUID(), kind: "hello", text: "1",
@@ -29,7 +32,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -45,6 +48,9 @@ struct RuntimeInfo: Encodable, Equatable {
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
+            if name == "devSyncV1" {
+                return offered.isSuperset(of: [name,"deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
+            }
             if name == "discoveryV1" {
                 return offered.contains(name) && offered.contains("trustedRetryV1") && offered.contains("deviceTrustV1")
             }
@@ -82,9 +88,18 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var jobs = [DevJob]()
     var supportsDevelopment: Bool { remoteInfo?.capabilities.contains("developmentV1") == true }
     var supportsProgress: Bool { remoteInfo?.capabilities.contains("progress_v1") == true }
+    var supportsSync: Bool { trustedMode && remoteInfo?.capabilities.contains("devSyncV1") == true }
+    @Published private(set) var pendingSync = [UUID:UUID]()
+    @Published private(set) var syncConflicts = Set<UUID>()
+    @Published private(set) var needsReview = Set<UUID>()
+    private var offline: (topic: Topic, scope: String, db: HistoryStore, claimed: Set<UUID>)?
+    private var syncQueue = DevSync()
+    private var bindingID = UUID()
+    private var remoteBinding: UUID?
     @Published private(set) var invites = TopicInvites()
     @Published private(set) var waking: UUID?
     @Published private(set) var wakeNotes: [UUID:String] = [:]
+    var runningJob: UUID? { wakeProcess?.isRunning == true && !wakeCancelled ? waking : nil }
     private var wakeProcess: Process?
     private var wakeCancelled = false
     private var db: HistoryStore?
@@ -191,7 +206,7 @@ struct RuntimeInfo: Encodable, Equatable {
             return
         }
         do {
-            try applyBinding(lastTopic)
+            try applyBinding(lastTopic, restoring:true)
             resumeNote = "已恢复上次主题和本机记录。接单需重新开启。"
         } catch {
             resumeNote = "上次主题加载失败，请核对后手动绑定。"
@@ -239,8 +254,8 @@ struct RuntimeInfo: Encodable, Equatable {
         } catch { clearImport(error.localizedDescription) }
     }
 
-    private func applyBinding(_ selection: Topic?) throws {
-        guard canNegotiate else { throw Problem("请先连接并等待当前任务完成") }
+    private func applyBinding(_ selection: Topic?, restoring: Bool = false) throws {
+        guard canNegotiate || (restoring && online && pending.isEmpty) else { throw Problem("请先连接并等待当前任务完成") }
         if let selection {
             guard supportsHistory else { throw Problem("对端不支持共享主题，请升级") }
             let store = try historyStore()
@@ -248,7 +263,16 @@ struct RuntimeInfo: Encodable, Equatable {
             let rows = try store.recent(in: key, limit: 30, pending: false)
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
             let loadedJobs = try store.jobs(in:key)
+            let pending = try store.pendingJobs(in:key)
             if trustedMode { try store.remember(selection, for: deviceID) }
+            resetSync()
+            pendingSync = pending
+            if supportsSync {
+                for item in loadedJobs.reversed() where item.incoming {
+                    if let revision = pending[item.id] { syncQueue.enqueue(taskID:item.id, revision:revision) }
+                }
+            }
+            needsReview = Set(loadedJobs.filter { $0.state == .claimed }.map { $0.id })
             jobs = loadedJobs
             db = store
             scope = key
@@ -256,6 +280,8 @@ struct RuntimeInfo: Encodable, Equatable {
             for entry in uncertain { record("未确认 · \(entry.id) · 不自动重发") }
         } else {
             if trustedMode { try historyStore().remember(nil, for: deviceID) }
+            if supportsSync { send(Packet(id:bindingID, kind:"dev_sync_end", text:"")) }
+            resetSync()
             db = nil
             scope = nil
             jobs = []
@@ -267,6 +293,9 @@ struct RuntimeInfo: Encodable, Equatable {
             clearImport()
         }
         topic = selection
+        if supportsSync, let scope {
+            send(Packet(id:bindingID, kind:"dev_sync_ready", text:scope))
+        }
     }
 
     private func validate(_ msg: Packet) throws {
@@ -430,6 +459,13 @@ struct RuntimeInfo: Encodable, Equatable {
                 ? .authenticationFailed(reconnect.attempt) : .lost(reconnect.attempt)
             retryAt = reconnect.handle(event, now: now, jitter: .random(in: -0.2...0.2)).retryAt
         }
+        if !trustedMode || authenticationFailed {
+            offline = nil
+        } else if online, supportsSync, remoteBinding != nil, let topic, let scope, let db {
+            let claimed = Set(jobs.filter { $0.incoming && $0.state == .claimed }.map { $0.id })
+            if !claimed.isEmpty { offline = (topic,scope,db,claimed) }
+        }
+        resetSync()
         stopWake()
         link?.cancel()
         link = nil
@@ -452,6 +488,7 @@ struct RuntimeInfo: Encodable, Equatable {
             stopDiscovery()
             retryTarget = nil
             reconnect = Reconnect()
+            offline = nil
             trustedMode = false
             secret = Data()
         }
@@ -609,8 +646,9 @@ struct RuntimeInfo: Encodable, Equatable {
             let head = withUnsafeBytes(of: UInt32(frame.count).bigEndian) { Data($0) }
             if final {
                 link = nil
+                // Allow the peer to read trusted_stop while binding frames are still arriving.
                 c.send(content: head + frame, contentContext: .finalMessage, isComplete: true,
-                       completion: .contentProcessed { _ in c.cancel() })
+                       completion: .idempotent)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { c.cancel() }
             } else {
                 c.send(content: head + frame, completion: .idempotent)
@@ -662,6 +700,7 @@ struct RuntimeInfo: Encodable, Equatable {
                         self.reconnect = Reconnect()
                     }
                     self.invites = TopicInvites(remote: info.capabilities)
+                    self.offline = nil
                     self.online = true
                     self.restoreBinding(msg)
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
@@ -690,6 +729,7 @@ struct RuntimeInfo: Encodable, Equatable {
         }
         guard online else { return }
         if Date().timeIntervalSince(lastReceived) > 45 { connectionLost("对端超时，请重新连接"); return }
+        flushSync()
         if Date().timeIntervalSince(lastPing) > 10 {
             lastPing = Date()
             send(Packet(id: UUID(), kind: "ping", text: ""))
@@ -697,7 +737,11 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func submit(_ msg: Packet, reply: @escaping (Bool, String) -> Void) {
-        guard online else { reply(false, "请先配对"); return }
+        guard online else {
+            do { reply(true, try offlineUpdate(msg)) }
+            catch { reply(false, error.localizedDescription) }
+            return
+        }
         let original: SharedEvent
         do {
             try validate(msg)
@@ -744,6 +788,8 @@ struct RuntimeInfo: Encodable, Equatable {
     private func handle(_ msg: Packet) {
         let id = msg.id
         switch msg.kind {
+        case "dev_sync_ready", "dev_sync_bound", "dev_sync_end", "dev_sync", "dev_sync_ack", "dev_sync_conflict":
+            receiveSync(msg)
         case "dev_offer", "dev_query", "dev_update":
             receiveDevelopment(msg)
         case "topic_invite", "topic_accept", "topic_reject":
@@ -842,6 +888,87 @@ struct RuntimeInfo: Encodable, Equatable {
 }
 
 extension Peer {
+    private func resetSync() {
+        remoteBinding = nil
+        bindingID = UUID()
+        syncQueue = DevSync()
+        pendingSync = [:]
+        syncConflicts = []
+        needsReview = []
+    }
+
+    private func flushSync() {
+        guard online, supportsSync, let topic, let remoteBinding else { return }
+        for attempt in syncQueue.poll(now:uptime) {
+            guard pendingSync[attempt.taskID] == attempt.revision,
+                  let item = try? job(attempt.taskID), item.incoming, let payload = try? item.json() else { continue }
+            send(Packet(id:attempt.id, kind:"dev_sync", text:payload, topic:topic,
+                        syncBinding:remoteBinding, syncRevision:attempt.revision,
+                        syncNeedsReview:needsReview.contains(item.id)))
+        }
+    }
+
+    private func receiveSync(_ msg: Packet) {
+        guard supportsSync, let topic, let scope, let db else { return }
+        switch msg.kind {
+        case "dev_sync_end":
+            if remoteBinding == msg.id { remoteBinding = nil }
+        case "dev_sync_ready", "dev_sync_bound":
+            guard msg.text == scope, msg.kind == "dev_sync_ready" || msg.syncBinding == bindingID else { return }
+            remoteBinding = msg.id
+            if msg.kind == "dev_sync_ready" {
+                send(Packet(id:bindingID, kind:"dev_sync_bound", text:scope, syncBinding:msg.id))
+            }
+            flushSync()
+        case "dev_sync":
+            guard msg.topic == topic, msg.syncBinding == bindingID, let remoteBinding,
+                  let revision = msg.syncRevision,
+                  let snapshot = try? JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8)),
+                  snapshot.incoming else { return }
+            var response = Packet(id:msg.id,kind:"dev_sync_ack",text:snapshot.id.uuidString,topic:topic,
+                                  syncBinding:remoteBinding,syncRevision:revision)
+            guard let current = try? job(snapshot.id), !current.incoming,
+                  let updated = try? current.mirroring(snapshot) else {
+                if jobs.contains(where: { $0.id == snapshot.id && !$0.incoming }) { syncConflicts.insert(snapshot.id) }
+                response.kind = "dev_sync_conflict"
+                send(response)
+                return
+            }
+            do { try save(updated) } catch { return }
+            if updated.state == .claimed && msg.syncNeedsReview == true { needsReview.insert(current.id) }
+            syncConflicts.remove(current.id)
+            send(response)
+        case "dev_sync_ack", "dev_sync_conflict":
+            guard msg.topic == topic, msg.syncBinding == bindingID, let id = UUID(uuidString:msg.text),
+                  let revision = msg.syncRevision, pendingSync[id] == revision else { return }
+            let attempt = DevSync.Attempt(taskID:id,revision:revision,id:msg.id)
+            guard syncQueue.matches(attempt) else { return }
+            if msg.kind == "dev_sync_conflict" {
+                syncConflicts.insert(id)
+            } else {
+                guard (try? db.acknowledge(id,revision:revision,in:scope)) == true else { return }
+                pendingSync.removeValue(forKey:id)
+                syncConflicts.remove(id)
+            }
+            _ = syncQueue.acknowledge(attempt)
+        default: break
+        }
+    }
+
+    private func offlineUpdate(_ msg: Packet) throws -> String {
+        guard trustedMode, let offline, msg.topic == offline.topic,
+              ["dev_progress","dev_block","dev_report"].contains(msg.kind) else { throw Problem("请先配对") }
+        let fields = try JSONDecoder().decode([String:String].self,from:Data(msg.text.utf8))
+        guard let id = UUID(uuidString:fields["taskId"] ?? ""), offline.claimed.contains(id),
+              let item = try offline.db.jobs(in:offline.scope).first(where:{ $0.id == id && $0.incoming })
+        else { throw Problem("仅可更新断线前本机已领取的原任务") }
+        let changed = try item.changing(msg.kind,fields)
+        if changed != item {
+            try offline.db.saveJob(changed,replacing:item,in:offline.scope,pending:UUID())
+        }
+        return try changed.queuedJSON()
+    }
+
     private func job(_ id: UUID) throws -> DevJob {
         guard let item = jobs.first(where: { $0.id == id }) else { throw Problem("当前主题没有该开发单") }
         return item
@@ -851,10 +978,17 @@ extension Peer {
         guard let db, let scope else { throw Problem("请绑定共享主题") }
         let old = jobs.first { $0.id == item.id }
         if old == item { return }
-        do { try db.saveJob(item, replacing:old, in:scope) }
+        let revision = item.incoming && supportsSync ? UUID() : nil
+        do { try db.saveJob(item, replacing:old, in:scope, pending:revision) }
         catch {
             jobs = try db.jobs(in:scope)
             throw error
+        }
+        needsReview.remove(item.id)
+        syncConflicts.remove(item.id)
+        if let revision {
+            pendingSync[item.id] = revision
+            syncQueue.enqueue(taskID:item.id,revision:revision)
         }
         if let index = jobs.firstIndex(where: { $0.id == item.id }) {
             jobs[index] = item
@@ -865,7 +999,8 @@ extension Peer {
 
     private func updateLocal(_ item: DevJob) throws {
         try save(item)
-        if online, supportsDevelopment {
+        if supportsSync { flushSync() }
+        else if online, supportsDevelopment {
             send(Packet(id:UUID(), kind:"dev_update", text:try item.wireJSON(supportsProgress:supportsProgress), topic:topic))
         }
     }
@@ -879,8 +1014,15 @@ extension Peer {
         guard let topic else { throw Problem("请先绑定项目和主题") }
         let fields = try JSONDecoder().decode([String:String].self, from:Data(msg.text.utf8))
         if msg.kind == "dev_list" {
-            let list = jobs.map { ["taskId":$0.id.uuidString, "repository":$0.repository,
-                                   "direction":$0.incoming ? "incoming":"outgoing", "state":$0.state.rawValue] }
+            let list = jobs.map { job in
+                var summary = ["taskId":job.id.uuidString, "repository":job.repository,
+                               "direction":job.incoming ? "incoming":"outgoing", "state":job.state.rawValue]
+                if pendingSync[job.id] != nil { summary["sync"] = "pending" }
+                if syncConflicts.contains(job.id) { summary["sync"] = "conflict" }
+                if needsReview.contains(job.id) { summary["execution"] = "needs_review" }
+                if runningJob == job.id { summary["execution"] = "running_local" }
+                return summary
+            }
             reply(true,String(decoding:try JSONEncoder().encode(list),as:UTF8.self))
             return
         }
@@ -902,11 +1044,14 @@ extension Peer {
                     if msg.kind == "dev_progress" && !supportsProgress { try save(changed) }
                     else { try updateLocal(changed) }
                 }
-                reply(true,try changed.json())
+                reply(true,try pendingSync[changed.id] == nil ? changed.json() : changed.queuedJSON())
                 return
             }
             guard msg.kind == "dev_status" else { throw Problem("不支持的开发单操作") }
-            if item.incoming { reply(true,try item.json()); return }
+            if item.incoming {
+                reply(true,try pendingSync[item.id] == nil ? item.json() : item.queuedJSON())
+                return
+            }
         }
         guard !invites.pending else { throw Problem("请先处理主题邀请") }
         guard supportsDevelopment else { throw Problem("请先将对端升级至支持开发单的版本") }
@@ -940,6 +1085,7 @@ extension Peer {
             let item: DevJob
             switch msg.kind {
             case "dev_update":
+                guard !supportsSync else { return }
                 let update = try JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8))
                 try save(job(update.id).mirroring(update, supportsProgress:supportsProgress))
                 return

@@ -1,3 +1,28 @@
+Codex Team 0.5.0-alpha.5 (13) 联合集成 / 2026-12-16
+
+基线 c059639。双方通过 Codex Team 讨论 B96FFB6C 确定分工。
+本端 PR #16 为 1364919df8a5e3741be3a6fa000de5999dcefcc1。对端开发单 9A6182DA-02CA-409A-9A54-E06F273CF197 经本人审查、发布，进度到 #6 publishing，dev_status 查询为 submitted。核对 PR #17 作者和 fork 为 wenmeimty-sys，目标 Eyrum/CodexTeam 的 main，开发单 ID 及提交 0defbc9036477b7d0ff97ae12e6164019f128a63 与回执一致。
+
+相较构建 12 的变更
+Development.swift 对相同提交回报或阻塞原因去重，区分待确认的本地响应。HistoryStore.swift 将状态和最新待发版本写入同一事务，按主题、任务和版本确认。Tests/DevelopmentTests.swift 覆盖回滚、重开数据库、迟到回执和终态冲突。
+对端 DevSync.swift 调度最新快照，最多 4 个在途，超时从 3 秒递增到 60 秒，按任务、版本和本次尝试核对回执。Tests/DevSyncTests.swift 覆盖公平调度、超时、替换版本和重建。
+Peer.swift 管理可信主题协商、断线写入资格、恢复标记、补发、回执和冲突，修复恢复后立即主动停止的竞态。Bridge.swift 说明 MCP 的执行和确认状态。DevelopmentPanel.swift 区分实际运行、待核对、待确认和冲突。Team.swift 显示补发能力。
+build.sh 更新版本和编译清单。Tests/main.swift 接入调度单测。Tests/InviteLoopback.swift 接入能力降级和恢复测试。Tests/SyncLoopback.swift 验证可信断线、MCP 离线进度、重新绑定、重启、重复回执、缺失原单和终态冲突。
+README.md 说明恢复条件和操作。ROADMAP.md 更新第 3 至 5 项。验收记录.txt 记录本机结果和双机步骤。
+
+本机验证（macOS arm64，Apple Swift 6.0.3）
+1. 对端报告 Swift 5.10 独立测试 100 轮和 Python 1 项通过。本端使用 PR #17 原提交，以 Swift 6 严格并发检查、警告视为错误独立运行调度测试 100 轮通过。
+2. ./build.sh --test 通过。单机加密双节点验证最新进度合并、丢失确认后重放、数据库重开、主题隔离、保留待核对提示、冲突不覆盖及主动停止。模拟 PR 回报仅用于隔离数据库，没有创建测试 PR。
+3. 另在临时仓库用模拟 CLI 启动可终止的子进程。领取并上报测试中后中断连接，进程停止，重连后两端保留原任务和进度，本机仍能定位原会话，接单关闭且未重启进程。未调用真实模型。
+4. ./build.sh --test-discovery 首次在主动停止时超时。快速恢复后立即停止的独立测试复现 43/50 次误重连。保留最终帧发送后的清理窗口后两批共 100 次未再复现。重新运行 Bonjour 实际发布、发现、换端口恢复、主动停止通过。
+5. ./build.sh 和临时签名校验通过。Python unittest 1 项通过。verify.py 配合 v0.2.0、v0.4.1，progress_interop.py 配合 v0.3.0 均通过。alpha.4 与 alpha.5 双向普通邀请及可信连接验证通过，旧端不协商补发。
+
+双机验收（待实测）
+双方确认运行 alpha.5 构建 13，使用已有可信连接，核对「补发」和同一测试主题。分三轮使用独立开发单，记录原任务 ID。仅临时中断网络，保持两端应用运行。恢复后先看自动同步，再查 dev_list 和 dev_status。
+1. 领取后断线。确认重连后仍为原单，接单关闭，显示执行待核对，无自动续跑或重复领取。
+2. 测试中断线。在接单端本人授权的常规项目会话中为原单离线上报两次不同摘要，再重复最后一次。确认 syncPending=true，恢复后发单端只看到最新进度，序号只增加两次，待确认标记消失。
+3. 最终回报前断线。使用真实已授权发布的 PR 和 SHA 执行 dev_report，或对确实阻塞的测试单执行 dev_block。重复同一回报，恢复后核对双方终态和最后进度一致。再重连一次，确认没有重复结果。未实测的终态另行记录，不虚构发布或测试结果。
+
 Codex Team 0.5.0-alpha.4 (12) 联合集成 / 2026-12-15
 
 开发单 5E0BF3D2-6D19-4383-BB30-4487B3427D8D

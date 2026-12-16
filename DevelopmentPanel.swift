@@ -100,21 +100,19 @@ struct DevelopmentPanel: View {
 
     private func status(_ job: DevJob) -> String {
         if !job.incoming && job.state == .pending { return "待对端批准" }
+        if peer.runningJob == job.id && [.approved,.claimed].contains(job.state) { return "本机会话运行中" }
         guard job.state == .claimed else { return job.state.label }
-        switch job.progress?.phase {
-        case "developing": return "开发中"
-        case "testing": return "测试中"
-        case "waiting_approval": return job.incoming ? "待本人审查" : "待对端审查"
-        case "publishing": return "正在发布"
-        case "network_issue": return "网络异常"
-        default: return "已领取"
-        }
+        if peer.needsReview.contains(job.id) { return "已领取 · 执行待核对" }
+        if job.progress?.phase == "waiting_approval" { return job.incoming ? "待本人审查" : "待对端审查" }
+        return "已领取"
     }
 
     @ViewBuilder private func progress(_ job: DevJob) -> some View {
         if let event = job.progress {
+            let phase = ["developing":"开发","testing":"测试","waiting_approval":"等待审查",
+                         "publishing":"发布","network_issue":"网络异常"][event.phase] ?? event.phase
             HStack {
-                Text("最近进度 · #\(event.seq)")
+                Text("最近进度 · #\(event.seq) · \(phase)")
                 Text(event.updatedAt,format:.dateTime.month().day().hour().minute().second())
                 if !peer.supportsProgress { Text(job.incoming ? "仅本机" : "历史记录") }
             }.font(.caption).foregroundStyle(.secondary)
@@ -200,6 +198,15 @@ struct DevelopmentPanel: View {
                             }
                             Text(job.id.uuidString).font(.caption.monospaced()).foregroundStyle(.secondary)
                             Text(verbatim:job.text).fixedSize(horizontal:false,vertical:true)
+                            if peer.syncConflicts.contains(job.id) {
+                                Text("状态冲突，请双方核对原单。已保留本机记录。").foregroundStyle(.orange)
+                            } else if peer.pendingSync[job.id] != nil {
+                                Text("已保存到本机，等待对端确认。").foregroundStyle(.secondary)
+                            }
+                            if peer.needsReview.contains(job.id) {
+                                Text(job.incoming ? "已恢复记录。请核对分支、改动与会话后决定是否继续，勿重复领取。" :
+                                     "已恢复记录。最近进度不能证明对端仍在执行。").font(.callout)
+                            }
                             progress(job)
                             if let url = job.prURL {
                                 Text(verbatim:"已回报，尚需核对 GitHub 记录\n\(url)\n\(job.headSHA ?? "")\n\(job.tests ?? "")")

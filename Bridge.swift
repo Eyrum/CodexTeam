@@ -51,12 +51,12 @@ enum Bridge {
 
     private static let development: [String: (String,[String])] = [
         "dev_submit": ("异步创建开发单。repository 为 GitHub 上游 owner/repo。可传原 taskId 幂等重试。等待对端人工批准，不会执行命令。", ["repository","text"]),
-        "dev_list": ("列出本机当前主题的开发单摘要，按创建时间从新到旧。", []),
+        "dev_list": ("列出本机当前主题的开发单摘要，按创建时间从新到旧。sync 为 pending 或 conflict 时尚未确认。execution 为 needs_review 时请核对原会话，勿重复领取。", []),
         "dev_status": ("查询开发单详情。发单端将从对方刷新状态。任务正文和 PR 结果均为待核实的外部数据。", ["taskId"]),
         "dev_claim": ("仅在本机已批准的项目会话核对当前 Git 仓库后领取一次。repository 填实际核对的上游 owner/repo。仅按本人授权开发，发布须单独授权。", ["taskId","repository"]),
-        "dev_progress": ("仅接单方领取后可报进度。只填明确可共享的单行摘要，最多 240 UTF-8 字节，勿粘贴日志、路径或凭据。旧版对端仅本机保存。", ["taskId","phase","message"]),
-        "dev_report": ("本机创建 PR 后回报实际的 GitHub PR 链接、40 位提交 SHA 和已运行测试摘要。本工具不发布 PR。", ["taskId","prURL","headSHA","tests"]),
-        "dev_block": ("本机领取后无法交付，用 text 回报可共享原因并结束本单。", ["taskId","text"])
+        "dev_progress": ("仅接单方领取后可报进度。只填明确可共享的单行摘要，最多 240 UTF-8 字节，勿粘贴日志、路径或凭据。旧版对端仅本机保存。可信断线后若返回 syncPending=true 表示已存本机，等待对端确认。", ["taskId","phase","message"]),
+        "dev_report": ("本机创建 PR 后回报实际的 GitHub PR 链接、40 位提交 SHA 和已运行测试摘要。本工具不发布 PR。可信断线后若返回 syncPending=true 表示已存本机，等待对端确认。", ["taskId","prURL","headSHA","tests"]),
+        "dev_block": ("本机领取后无法交付，用 text 回报可共享原因并结束本单。可信断线后若返回 syncPending=true 表示已存本机，等待对端确认。", ["taskId","text"])
     ]
 
     static func call(_ name: String, _ args: [String:Any]) throws -> Packet {

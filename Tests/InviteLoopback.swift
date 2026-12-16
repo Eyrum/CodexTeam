@@ -81,6 +81,7 @@ private actor TestKeyStore: DeviceKeyStore {
             try await checkBonjour()
             return
         }
+        try await checkSync(TestKeyStore(), TestKeyStore())
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""
             {"id":"\(UUID())","kind":"hello","text":"1","capabilities":["sharedHistoryV1","future"]}
             """.utf8))
@@ -92,7 +93,7 @@ private actor TestKeyStore: DeviceKeyStore {
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
         message.capabilities = ["deviceTrustV1", "discoveryV1"]
         precondition(RuntimeInfo(hello: message).capabilities == ["deviceTrustV1"])
-        message.capabilities = ["trustedRetryV1", "topicResumeV1", "legacyImportV1", "discoveryV1"]
+        message.capabilities = ["trustedRetryV1", "topicResumeV1", "legacyImportV1", "discoveryV1", "devSyncV1"]
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
         message.appVersion = "0.4.1\n"
         message.appBuild = "8\t"
