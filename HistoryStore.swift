@@ -28,6 +28,8 @@ final class HistoryStore {
                 p INTEGER NOT NULL,PRIMARY KEY(s,i));
             CREATE TABLE IF NOT EXISTS development(s TEXT NOT NULL,i TEXT NOT NULL,j TEXT NOT NULL,
                 PRIMARY KEY(s,i));
+            CREATE TABLE IF NOT EXISTS development_pending(s TEXT NOT NULL,i TEXT NOT NULL,r TEXT NOT NULL,
+                PRIMARY KEY(s,i));
             CREATE TABLE IF NOT EXISTS remembered_topic(device TEXT PRIMARY KEY,j TEXT NOT NULL);
             PRAGMA user_version=1;
             COMMIT;
@@ -95,7 +97,37 @@ final class HistoryStore {
         try rows("SELECT j FROM development WHERE s=? ORDER BY rowid DESC", [scope], DevJob.self)
     }
 
-    func saveJob(_ job: DevJob, replacing previous: DevJob? = nil, in scope: String) throws {
+    func pendingJobs(in scope: String) throws -> [UUID:UUID] {
+        struct Entry: Decodable { let task: UUID; let revision: UUID }
+        let entries = try rows("SELECT json_object('task',i,'revision',r) FROM development_pending WHERE s=? ORDER BY rowid",
+                               [scope], Entry.self)
+        var result = [UUID:UUID]()
+        for entry in entries { result[entry.task] = entry.revision }
+        return result
+    }
+
+    func acknowledge(_ id: UUID, revision: UUID, in scope: String) throws -> Bool {
+        _ = try run("DELETE FROM development_pending WHERE s=? AND i=? AND r=?",
+                    [scope,id.uuidString,revision.uuidString])
+        return sqlite3_changes(db) == 1
+    }
+
+    func saveJob(_ job: DevJob, replacing previous: DevJob? = nil, in scope: String, pending: UUID? = nil) throws {
+        guard let pending else { return try writeJob(job, replacing:previous, in:scope) }
+        guard job.incoming else { throw Problem("只允许接单端补发状态") }
+        _ = try run("BEGIN IMMEDIATE", [])
+        do {
+            try writeJob(job, replacing:previous, in:scope)
+            _ = try run("INSERT OR REPLACE INTO development_pending VALUES(?,?,?)",
+                        [scope,job.id.uuidString,pending.uuidString])
+            _ = try run("COMMIT", [])
+        } catch {
+            _ = try? run("ROLLBACK", [])
+            throw error
+        }
+    }
+
+    private func writeJob(_ job: DevJob, replacing previous: DevJob?, in scope: String) throws {
         if let previous {
             // Within a state only progress can change. A missing legacy sequence is zero.
             let sql = """

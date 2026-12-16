@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 func testDevelopment() throws {
     func check(_ ok: Bool) throws { if !ok { throw Problem("开发单断言失败") } }
@@ -31,6 +32,10 @@ func testDevelopment() throws {
     try check(done.state == .submitted && done.prURL == result["prURL"])
     try check((try? done.changing("dev_block",["text":"x"])) == nil)
     try check(try claimed.changing("dev_block",["text":"测试失败"]).state == .blocked)
+    try check(try done.changing("dev_report",result) == done)
+    let stopped = try claimed.changing("dev_block",["text":"waiting"])
+    try check(try stopped.changing("dev_block",["text":"waiting"]) == stopped)
+    try check((try? stopped.changing("dev_block",["text":"other"])) == nil)
     let mirrored = try outgoing.mirroring(done)
     try check(!mirrored.incoming && mirrored.state == .submitted)
     try check(try mirrored.mirroring(done) == mirrored)
@@ -38,6 +43,7 @@ func testDevelopment() throws {
     try check((try? mirroredClaim.mirroring(approved)) == nil)
     var changedResult = result
     changedResult["headSHA"] = String(repeating:"b", count:40)
+    try check((try? done.changing("dev_report",changedResult)) == nil)
     let conflicting = try claimed.changing("dev_report", changedResult)
     try check((try? mirrored.mirroring(conflicting)) == nil)
     try check(try mirrored.mirroring(done) == mirrored && mirrored.headSHA == result["headSHA"])
@@ -115,5 +121,27 @@ func testDevelopmentProgress() throws {
     try db.saveJob(second, replacing:first, in:"pair")
     try check(try HistoryStore(url:url).jobs(in:"pair") == [second], "reopen")
     try check(try rival.jobs(in:"other").isEmpty, "topic isolation")
+    let old = UUID(), latest = UUID()
+    try db.saveJob(first, in:"queue", pending:old)
+    try db.saveJob(done, replacing:first, in:"queue", pending:latest)
+    try check((try? rival.saveJob(blocked, replacing:first, in:"queue", pending:UUID())) == nil, "stale write")
+    let reopened = try HistoryStore(url:url)
+    try check(reopened.pendingJobs(in:"queue") == [done.id:latest], "reopen latest only")
+    try check(reopened.pendingJobs(in:"other").isEmpty, "isolate queue")
+    try check(!reopened.acknowledge(done.id, revision:latest, in:"other"), "wrong topic")
+    try check(!reopened.acknowledge(done.id, revision:old, in:"queue"), "stale ACK")
+    try check(reopened.acknowledge(done.id, revision:latest, in:"queue"), "exact ACK")
+    try check(!reopened.acknowledge(done.id, revision:latest, in:"queue"), "duplicate ACK")
+    try check(db.pendingJobs(in:"queue").isEmpty && db.jobs(in:"queue") == [done], "ACK retains result")
+    var handle: OpaquePointer?
+    try check(sqlite3_open(url.path, &handle) == SQLITE_OK, "open fixture")
+    defer { sqlite3_close(handle) }
+    try check(sqlite3_exec(handle, """
+        CREATE TRIGGER fail_outbox BEFORE INSERT ON development_pending
+        BEGIN SELECT RAISE(ABORT,'fixture'); END;
+        """, nil,nil,nil) == SQLITE_OK, "inject outbox failure")
+    try db.saveJob(claimed,in:"rollback")
+    try check((try? db.saveJob(second,replacing:claimed,in:"rollback",pending:UUID())) == nil, "failed transaction")
+    try check(rival.jobs(in:"rollback") == [claimed] && rival.pendingJobs(in:"rollback").isEmpty, "atomic rollback")
     print("Development progress tests passed")
 }
