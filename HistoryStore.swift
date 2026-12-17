@@ -129,13 +129,8 @@ final class HistoryStore {
 
     private func writeJob(_ job: DevJob, replacing previous: DevJob?, in scope: String) throws {
         if let previous {
-            // Within a state only progress can change. A missing legacy sequence is zero.
-            let sql = """
-                UPDATE development SET j=? WHERE s=? AND i=? AND json_extract(j,'$.state')=?
-                AND coalesce(json_extract(j,'$.progress.seq'),0)=CAST(? AS INTEGER)
-                """
-            _ = try run(sql, [try job.json(), scope, job.id.uuidString, previous.state.rawValue,
-                              String(previous.progress?.seq ?? 0)])
+            _ = try run("UPDATE development SET j=? WHERE s=? AND i=? AND j=?",
+                        [try job.json(), scope, job.id.uuidString, try previous.json()])
         } else {
             _ = try run("INSERT INTO development VALUES(?,?,?) ON CONFLICT(s,i) DO NOTHING",
                         [scope,job.id.uuidString,try job.json()])
