@@ -121,6 +121,9 @@ func testDevelopmentProgress() throws {
     try db.saveJob(second, replacing:first, in:"pair")
     try check(try HistoryStore(url:url).jobs(in:"pair") == [second], "reopen")
     try check(try rival.jobs(in:"other").isEmpty, "topic isolation")
+    try db.saveJob(conflict,in:"sameVersion")
+    try check((try? rival.saveJob(second,replacing:first,in:"sameVersion")) == nil, "same state and sequence, different snapshot")
+    try check(try db.jobs(in:"sameVersion") == [conflict], "never clobber a different result")
     let old = UUID(), latest = UUID()
     try db.saveJob(first, in:"queue", pending:old)
     try db.saveJob(done, replacing:first, in:"queue", pending:latest)
@@ -136,6 +139,10 @@ func testDevelopmentProgress() throws {
     var handle: OpaquePointer?
     try check(sqlite3_open(url.path, &handle) == SQLITE_OK, "open fixture")
     defer { sqlite3_close(handle) }
+    try db.saveJob(first,in:"formatted")
+    try check(sqlite3_exec(handle, "UPDATE development SET j=' ' || j WHERE s='formatted'",nil,nil,nil) == SQLITE_OK, "different JSON formatting")
+    try db.saveJob(second,replacing:first,in:"formatted")
+    try check(try db.jobs(in:"formatted") == [second], "equivalent snapshot")
     try check(sqlite3_exec(handle, """
         CREATE TRIGGER fail_outbox BEFORE INSERT ON development_pending
         BEGIN SELECT RAISE(ABORT,'fixture'); END;
