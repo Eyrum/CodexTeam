@@ -139,6 +139,10 @@ func testDevelopmentProgress() throws {
     var handle: OpaquePointer?
     try check(sqlite3_open(url.path, &handle) == SQLITE_OK, "open fixture")
     defer { sqlite3_close(handle) }
+    try db.saveJob(first,in:"formatted")
+    try check(sqlite3_exec(handle, "UPDATE development SET j=' ' || j WHERE s='formatted'",nil,nil,nil) == SQLITE_OK, "different JSON formatting")
+    try db.saveJob(second,replacing:first,in:"formatted")
+    try check(try db.jobs(in:"formatted") == [second], "equivalent snapshot")
     try check(sqlite3_exec(handle, """
         CREATE TRIGGER fail_outbox BEFORE INSERT ON development_pending
         BEGIN SELECT RAISE(ABORT,'fixture'); END;
