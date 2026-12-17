@@ -114,7 +114,7 @@ final class HistoryStore {
 
     func saveJob(_ job: DevJob, replacing previous: DevJob? = nil, in scope: String, pending: UUID? = nil) throws {
         guard let pending else { return try writeJob(job, replacing:previous, in:scope) }
-        guard job.incoming else { throw Problem("只允许接单端补发状态") }
+        guard job.incoming || job.hasReview else { throw Problem("仅可补发执行结果或发单端决定") }
         _ = try run("BEGIN IMMEDIATE", [])
         do {
             try writeJob(job, replacing:previous, in:scope)

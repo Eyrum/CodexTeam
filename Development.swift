@@ -21,7 +21,7 @@ struct DevProgress: Codable, Equatable, Sendable {
 
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
     enum State: String, Codable, Sendable {
-        case sending, pending, approved, claimed, rejected, submitted, blocked
+        case sending, pending, approved, claimed, rejected, submitted, blocked, completed, cancelled
 
         var label: String {
             switch self {
@@ -32,6 +32,8 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             case .rejected: "已拒绝"
             case .submitted: "已回报 PR"
             case .blocked: "已阻塞"
+            case .completed: "已完成"
+            case .cancelled: "已取消"
             }
         }
     }
@@ -47,6 +49,68 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     private(set) var headSHA: String?
     private(set) var tests: String?
     private(set) var reason: String?
+    private(set) var completion: String?
+    private(set) var cancelRequest: String?
+    private(set) var accepted: Bool?
+    private(set) var closed: Bool?
+
+    var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil }
+    var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview }
+
+    func permits(_ action: DevLifecycle.Action, executing: Bool = false) -> Bool {
+        DevLifecycle.permits(action, incoming:incoming, state:state.rawValue, requested:cancelRequest != nil,
+                             accepted:accepted == true, closed:closed == true, executing:executing)
+    }
+
+    func applying(_ action: DevLifecycle.Action, note: String = "", executing: Bool = false) throws -> Self {
+        guard permits(action, executing:executing) else { throw Problem("当前角色或任务状态不允许此操作") }
+        if action == .complete || action == .cancel || action == .requestCancel {
+            guard DevLifecycle.validText(note) else { throw Problem("请输入可共享的单行说明，最多 600 字节") }
+        }
+        var job = self
+        switch action {
+        case .complete: job.state = .completed; job.completion = note
+        case .cancel: job.state = .cancelled; job.reason = note
+        case .requestCancel: job.cancelRequest = note
+        case .accept: job.accepted = true
+        case .close: job.closed = true
+        }
+        return job
+    }
+
+    var executionOnly: Self {
+        var value = self
+        value.cancelRequest = nil
+        value.accepted = nil
+        value.closed = nil
+        return value
+    }
+
+    // Requests are independent of progress. Acceptance and closure bind the full result.
+    func reviewPacket() throws -> Self {
+        guard !incoming, hasReview else { throw Problem("无发单端决定") }
+        if accepted != nil || closed != nil { return self }
+        var request = try Self(request:["taskId":id.uuidString,"repository":repository,"text":text])
+        request.cancelRequest = cancelRequest
+        return request
+    }
+
+    func receivingReview(_ update: Self) throws -> Self {
+        guard incoming, !update.incoming, update.hasReview, update.accepted != false, update.closed != false,
+              cancelRequest == nil || cancelRequest == update.cancelRequest,
+              accepted == nil || update.accepted == true, closed == nil || update.closed == true,
+              update.cancelRequest.map(DevLifecycle.validText) ?? true,
+              DevLifecycle.validReview(state:state.rawValue, accepted:update.accepted == true, closed:update.closed == true)
+        else { throw Problem("验收、关闭或取消请求冲突") }
+        var merged = self
+        merged.cancelRequest = update.cancelRequest
+        merged.accepted = update.accepted
+        merged.closed = update.closed
+        var expected = merged
+        expected.incoming = false
+        guard try expected.reviewPacket() == update else { throw Problem("发单端确认的内容与本机结果不一致") }
+        return merged
+    }
 
     private static func valid(_ text: String) -> Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 6000
@@ -119,13 +183,24 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         return job
     }
 
-    func wireJSON(supportsProgress: Bool) throws -> String {
-        var snapshot = self
+    func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false) throws -> String {
+        guard supportsLifecycle || !requiresLifecycle else { throw Problem("此单需双方升级并使用可信连接才能同步") }
+        var snapshot = executionOnly
         if !supportsProgress { snapshot.progress = nil }
         return try snapshot.json()
     }
 
-    func mirroring(_ snapshot: Self, supportsProgress: Bool = true) throws -> Self {
+    func mirroring(_ snapshot: Self, supportsProgress: Bool = true, supportsLifecycle: Bool = false) throws -> Self {
+        guard !snapshot.hasReview, supportsLifecycle || (!snapshot.requiresLifecycle && !requiresLifecycle)
+        else { throw Problem("未协商生命周期或收到越权的发单端决定") }
+        var merged = try executionOnly.mirroringExecution(snapshot, supportsProgress:supportsProgress)
+        merged.cancelRequest = cancelRequest
+        merged.accepted = accepted
+        merged.closed = closed
+        return merged
+    }
+
+    private func mirroringExecution(_ snapshot: Self, supportsProgress: Bool) throws -> Self {
         var other = snapshot
         if !supportsProgress {
             guard other.progress == nil else { throw Problem("对端未协商进度同步") }
@@ -134,7 +209,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         }
         if let update = other.progress {
             try update.validate()
-            guard [.claimed, .submitted, .blocked].contains(other.state),
+            guard [.claimed, .submitted, .blocked, .completed, .cancelled].contains(other.state),
                   update == progress || update.seq > (progress?.seq ?? 0) else {
                 throw Problem("开发单进度冲突")
             }
@@ -148,15 +223,19 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         if self == next { return self }
         switch state {
         case .sending, .pending: break
-        case .approved where [.claimed,.submitted,.blocked,.rejected].contains(other.state): break
-        case .claimed where [.claimed,.submitted,.blocked].contains(other.state): break
+        case .approved where [.claimed,.submitted,.blocked,.rejected,.completed,.cancelled].contains(other.state): break
+        case .claimed where [.claimed,.submitted,.blocked,.completed,.cancelled].contains(other.state): break
         default: throw Problem("开发单状态冲突")
         }
         var verified = self
         verified.incoming = true
         verified.state = other.state
         verified.progress = other.progress
-        if other.state == .submitted {
+        if other.state == .completed || other.state == .cancelled {
+            verified.state = .claimed
+            verified = try verified.applying(other.state == .completed ? .complete : .cancel,
+                                             note:other.completion ?? other.reason ?? "")
+        } else if other.state == .submitted {
             verified.state = .claimed
             verified = try verified.changing("dev_report", ["prURL":other.prURL ?? "", "headSHA":other.headSHA ?? "", "tests":other.tests ?? ""])
         } else if other.state == .blocked {

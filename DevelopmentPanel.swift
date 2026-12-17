@@ -12,6 +12,31 @@ struct DevelopmentPanel: View {
     @State private var inspecting: UUID?
     @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
     @State private var wakePlan: ProjectWake?
+    @State private var decision: Decision?
+    @State private var note = ""
+
+    private struct Decision: Identifiable {
+        let id = UUID()
+        let job: DevJob
+        let binding: UUID
+        let action: DevLifecycle.Action
+        var title: String {
+            switch action {
+            case .complete: "确认完成"
+            case .cancel: "确认取消任务"
+            case .requestCancel: "请求取消"
+            case .accept: "验收通过"
+            case .close: "关闭开发单"
+            }
+        }
+        var prompt: String? {
+            switch action {
+            case .complete: "可共享的完成摘要"
+            case .cancel, .requestCancel: "可共享的取消原因"
+            case .accept, .close: nil
+            }
+        }
+    }
 
     private func inspect(_ job: DevJob, choose: Bool = false) {
         guard inspecting == nil else { return }
@@ -99,8 +124,13 @@ struct DevelopmentPanel: View {
     }
 
     private func status(_ job: DevJob) -> String {
+        if job.closed == true { return "已关闭 · " + job.state.label }
+        if job.accepted == true { return "已验收 · 待关闭" }
         if !job.incoming && job.state == .pending { return "待对端批准" }
         if peer.runningJob == job.id && [.approved,.claimed].contains(job.state) { return "本机会话运行中" }
+        if peer.supportsLifecycle && (job.state == .completed || job.state == .submitted) {
+            return job.state.label + " · 待验收"
+        }
         guard job.state == .claimed else { return job.state.label }
         if peer.needsReview.contains(job.id) { return "已领取 · 执行待核对" }
         if job.progress?.phase == "waiting_approval" { return job.incoming ? "待本人审查" : "待对端审查" }
@@ -156,13 +186,77 @@ struct DevelopmentPanel: View {
         } catch { message = error.localizedDescription }
     }
 
+    @ViewBuilder private func lifecycle(_ job: DevJob) -> some View {
+        if let summary = job.completion {
+            Text(verbatim:"完成摘要 · " + summary)
+        }
+        if let reason = job.cancelRequest {
+            let active = [.pending, .approved, .claimed].contains(job.state)
+            Text(verbatim:(active ? "请求取消，待接单人决定 · " : "历史取消请求 · ") + reason)
+                .foregroundStyle(active ? Color.orange : Color.secondary)
+        }
+        if job.accepted == true && job.closed == true { Text("发单人已验收").font(.caption) }
+        if let binding = peer.lifecycleBinding {
+            HStack {
+                ForEach([DevLifecycle.Action.complete,.cancel,.requestCancel,.accept,.close], id:\.self) { action in
+                    if job.permits(action, executing:peer.waking == job.id) {
+                        let item = Decision(job:job, binding:binding, action:action)
+                        Button(item.title + "…") { note = ""; decision = item }
+                    }
+                }
+            }.disabled(peer.syncConflicts.contains(job.id) || inspecting == job.id || peer.invites.pending)
+        } else if job.requiresLifecycle {
+            Text("请双方升级并恢复同一可信主题后核对本单。").foregroundStyle(.orange)
+        }
+    }
+
+    private func confirmDecision(_ item: Decision) -> some View {
+        let job = item.job
+        return VStack(alignment:.leading,spacing:12) {
+            Text(item.title).font(.title2.bold())
+            Text(verbatim:topic.projectId + " / " + topic.conversationId + " · " + job.repository)
+            Text(job.id.uuidString).font(.caption.monospaced())
+            ScrollView {
+                VStack(alignment:.leading,spacing:8) {
+                    Text(verbatim:job.text)
+                    if let request = job.cancelRequest { Text(verbatim:"取消请求 · " + request) }
+                    if let summary = job.completion ?? job.reason { Text(verbatim:summary) }
+                    if let url = job.prURL { Text(verbatim:[url,job.headSHA,job.tests].compactMap { $0 }.joined(separator:"\n")) }
+                }.frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true)
+            }.frame(maxHeight:180)
+            switch item.action {
+            case .complete: Text("仅用于无需提交 PR 的工作。请先确认执行已结束，完成后不能继续上报。")
+            case .cancel: Text("请先核实所有会话已停止。取消不可撤销，不会清理文件或撤销提交。")
+            case .requestCancel: Text("请接单人核对后决定。请求不会停止会话，也不会覆盖已有交付。")
+            case .accept: Text("请本人核对实际交付与测试。验收不可撤销，不会合并 PR。")
+            case .close: Text("关闭后保留原结果和进度，不能重新打开。")
+            }
+            if let prompt = item.prompt {
+                TextField(prompt + "，单行，最多 600 UTF-8 字节",text:$note)
+                    .textFieldStyle(.roundedBorder)
+            }
+            HStack {
+                Spacer()
+                Button("返回") { decision = nil }.keyboardShortcut(.cancelAction)
+                Button(item.title) {
+                    do {
+                        try peer.confirmLifecycle(item.action,job:job,binding:item.binding,note:note)
+                        message = "已保存，请核对本单同步状态"
+                    } catch { message = error.localizedDescription }
+                    decision = nil
+                }.buttonStyle(.borderedProminent)
+                .disabled(item.prompt != nil && !DevLifecycle.validText(note))
+            }
+        }.textSelection(.enabled).padding(20).frame(width:520)
+    }
+
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             HStack {
                 Text("开发单").font(.title2.bold())
                 Text("\(topic.projectId) / \(topic.conversationId)").foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             Text("可手动领取，或批准后自动启动独立项目会话。推送与发布 PR 均需另行授权。")
                 .font(.callout).foregroundStyle(.secondary)
@@ -209,10 +303,11 @@ struct DevelopmentPanel: View {
                             }
                             progress(job)
                             if let url = job.prURL {
-                                Text(verbatim:"已回报，尚需核对 GitHub 记录\n\(url)\n\(job.headSHA ?? "")\n\(job.tests ?? "")")
+                                Text(verbatim:(job.accepted == true ? "已验收 PR" : "已回报，尚需核对 GitHub 记录") + "\n\(url)\n\(job.headSHA ?? "")\n\(job.tests ?? "")")
                             }
                             if let reason = job.reason { Text(verbatim:reason) }
-                            if let note = peer.wakeNotes[job.id] {
+                            lifecycle(job)
+                            if let note = peer.wakeNotes[job.id], job.state == .claimed || job.state == .approved {
                                 Text(verbatim:note).font(.callout).foregroundStyle(.secondary)
                             }
                             if job.incoming && job.state == .pending { inspection(job) }
@@ -253,6 +348,7 @@ struct DevelopmentPanel: View {
             }
             Text(message).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)
         }.textFieldStyle(.roundedBorder).padding(20).frame(width:640,height:580)
+        .sheet(item:$decision) { confirmDecision($0) }
         .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
             if let plan = wakePlan { confirm(plan) }
         }

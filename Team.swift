@@ -265,7 +265,7 @@ struct Dashboard: View {
                 if peer.online {
                     let features = [peer.supportsHistory ? "历史" : nil, peer.invites.supported ? "主题邀请" : nil,
                                     peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil,
-                                    peer.canRetry ? "重连" : nil, peer.supportsSync ? "补发" : nil,
+                                    peer.canRetry ? "重连" : nil, peer.supportsSync ? "补发" : nil, peer.supportsLifecycle ? "验收" : nil,
                                     peer.trustedMode && peer.remoteInfo?.capabilities.contains("discoveryV1") == true ? "发现" : nil]
                         .compactMap { $0 }.joined(separator: " · ")
                     Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")
