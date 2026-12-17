@@ -1,0 +1,144 @@
+import Foundation
+import CryptoKit
+
+extension InviteLoopback {
+    static func checkLifecycle(_ left: any DeviceKeyStore, _ right: any DeviceKeyStore) async throws {
+        let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+        try await left.save(key)
+        try await right.save(key)
+        let topic = try Topic("lifecycle","check")
+        let folder = Bridge.folder
+        let senderURL = folder.appendingPathComponent("owner.sqlite")
+        let receiverURL = folder.appendingPathComponent("worker.sqlite")
+        var a = Peer(store:left,historyURL:senderURL)
+        let b = Peer(store:right,historyURL:receiverURL)
+        a.testing = true
+        b.testing = true
+        defer { b.stop(); a.stop() }
+        let repo = "org/project"
+        func connect() async throws {
+            try await a.hostTrusted("127.0.0.1")
+            try await wait("lifecycle listener") { !a.trustedAddress.isEmpty }
+            try await b.joinTrusted(a.trustedAddress)
+            try await wait("lifecycle online") { a.online && b.online }
+            if a.topic == nil { try a.bind(topic); try b.bind(topic) }
+            try await wait("mutual lifecycle binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+        }
+        func settle() async throws {
+            try await wait("both directions ACK") {
+                a.tick(); b.tick()
+                return a.pendingSync.isEmpty && b.pendingSync.isEmpty
+            }
+            precondition(a.syncConflicts.isEmpty && b.syncConflicts.isEmpty)
+        }
+        func call(_ peer: Peer, _ name: String, _ fields: [String:String], ok: Bool = true) async throws -> String {
+            let msg = Packet(id:UUID(), kind:name, text:String(decoding:try JSONEncoder().encode(fields),as:UTF8.self), topic:topic)
+            let (success, text) = await withCheckedContinuation { c in
+                peer.submit(msg) { c.resume(returning:($0,$1)) }
+            }
+            guard success == ok else { throw Problem("lifecycle call " + name + " " + text) }
+            return text
+        }
+        func claim() async throws -> UUID {
+            b.allow = true
+            let task = UUID()
+            let fields = ["taskId":task.uuidString,"repository":repo]
+            _ = try await call(a,"dev_submit",fields.merging(["text":"read only"]){x,_ in x})
+            try b.decide(b.jobs[0],approve:true)
+            _ = try await call(b,"dev_claim",fields)
+            try await settle()
+            precondition(a.jobs[0].state == .claimed && b.jobs[0].id == task)
+            return task
+        }
+        func act(_ peer: Peer, _ action: DevLifecycle.Action, _ note: String = "") throws {
+            try peer.confirmLifecycle(action,job:peer.jobs[0],binding:peer.lifecycleBinding!,note:note)
+        }
+
+        try await connect()
+        let task = try await claim()
+        let firstBinding = a.lifecycleBinding!
+        try b.bind(nil)
+        try await wait("remote unbound") { a.lifecycleBinding == nil }
+        try b.bind(topic)
+        try await wait("remote rebound") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+        precondition((try? a.confirmLifecycle(.requestCancel,job:a.jobs[0],binding:firstBinding,note:"expired")) == nil)
+        let fields = ["taskId":task.uuidString]
+        let obsolete = b.jobs[0]
+        _ = try await call(b,"dev_progress",["taskId":task.uuidString,"phase":"waiting_approval","message":"done"])
+        try await settle()
+        precondition((try? b.confirmLifecycle(.complete,job:obsolete,binding:b.lifecycleBinding!,note:"stale")) == nil)
+        precondition((try? act(a,.complete,"wrong owner")) == nil)
+        _ = try await call(b,"dev_complete",fields,ok:false)
+        try act(a,.requestCancel,"stop")
+        let retry = try JSONEncoder().encode(["taskId":task.uuidString,"repository":repo,"text":"read only"])
+        var stillPending = false
+        a.submit(Packet(id:UUID(),kind:"dev_submit",text:String(decoding:retry,as:UTF8.self),topic:topic)) { ok, text in
+            stillPending = ok && text.contains("\"syncPending\":true")
+        }
+        precondition(stillPending)
+        try act(b,.complete,"read-only checks passed")
+        try await settle()
+        for peer in [a,b] {
+            let job = peer.jobs[0]
+            precondition(job.state == .completed && job.cancelRequest == "stop" && job.progress?.seq == 1)
+            precondition(job.completion == "read-only checks passed" && job.prURL == nil)
+        }
+        precondition((try? act(a,.close)) == nil)
+        try act(a,.accept)
+        try await settle()
+        precondition(b.jobs[0].accepted == true)
+        let oldBinding = a.lifecycleBinding!
+        try act(a,.close)
+        let saved = a.jobs[0]
+        precondition(a.pendingSync[task] != nil)
+        a.stop()
+        try await wait("disconnect before ACK") { !b.online }
+        a = Peer(store:left,historyURL:senderURL)
+        a.testing = true
+        try await connect()
+        try await settle()
+        precondition(a.jobs[0] == saved && b.jobs[0].closed == true && b.jobs[0].accepted == true)
+        _ = try await call(b,"dev_progress",["taskId":task.uuidString,"phase":"testing","message":"late"],ok:false)
+        let detail = try await call(a,"dev_status",fields)
+        let decoded = try JSONDecoder().decode(DevJob.self,from:Data(detail.utf8))
+        precondition(decoded == saved)
+        let list = try await call(b,"dev_list",[:])
+        precondition(list.contains("closed") && list.contains("accepted"))
+        _ = try await claim()
+        precondition((try? a.confirmLifecycle(.requestCancel,job:a.jobs[0],binding:oldBinding,note:"stale")) == nil)
+        try act(a,.requestCancel,"obsolete")
+        try await settle()
+        precondition(b.jobs[0].state == .claimed && b.jobs[0].cancelRequest == "obsolete")
+        try act(b,.cancel,"execution stopped")
+        try await settle()
+        precondition((try? act(a,.accept)) == nil)
+        try act(a,.close)
+        try await settle()
+        for peer in [a,b] {
+            precondition(peer.jobs.count == 2 && peer.jobs[0].state == .cancelled && peer.jobs[0].closed == true)
+            precondition(peer.jobs[0].reason == "execution stopped" && peer.jobs[0].accepted == nil)
+        }
+        let delivery = try await claim()
+        let report = ["taskId":delivery.uuidString, "prURL":"https://github.com/org/project/pull/7",
+                      "headSHA":String(repeating:"a",count:40), "tests":"passed"]
+        _ = try await call(b,"dev_report",report)
+        try await settle()
+        try act(a,.accept)
+        try act(a,.close)
+        try await settle()
+        _ = try await call(b,"dev_report",report)
+        for peer in [a,b] {
+            let job = peer.jobs[0]
+            precondition(job.state == .submitted && job.accepted == true && job.closed == true)
+            precondition(job.prURL == report["prURL"] && job.headSHA == report["headSHA"] && job.tests == report["tests"])
+        }
+        let blocked = try await claim()
+        _ = try await call(b,"dev_block",["taskId":blocked.uuidString,"text":"blocked"])
+        try await settle()
+        precondition((try? act(a,.accept)) == nil)
+        try act(a,.close)
+        try await settle()
+        precondition(b.jobs[0].closed == true && b.jobs[0].state == .blocked && b.jobs[0].reason == "blocked")
+        print("Lifecycle completion, cancellation, acceptance, closure and restart passed")
+    }
+}

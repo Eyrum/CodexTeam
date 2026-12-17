@@ -32,7 +32,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -48,6 +48,9 @@ struct RuntimeInfo: Encodable, Equatable {
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
+            if name == "devLifecycleV1" {
+                return offered.isSuperset(of: [name,"devSyncV1","deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
+            }
             if name == "devSyncV1" {
                 return offered.isSuperset(of: [name,"deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
             }
@@ -89,13 +92,21 @@ struct RuntimeInfo: Encodable, Equatable {
     var supportsDevelopment: Bool { remoteInfo?.capabilities.contains("developmentV1") == true }
     var supportsProgress: Bool { remoteInfo?.capabilities.contains("progress_v1") == true }
     var supportsSync: Bool { trustedMode && remoteInfo?.capabilities.contains("devSyncV1") == true }
+    var supportsLifecycle: Bool { supportsSync && remoteInfo?.capabilities.contains("devLifecycleV1") == true }
+    @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
     @Published private(set) var syncConflicts = Set<UUID>()
     @Published private(set) var needsReview = Set<UUID>()
     private var offline: (topic: Topic, scope: String, db: HistoryStore, claimed: Set<UUID>)?
     private var syncQueue = DevSync()
     private var bindingID = UUID()
-    private var remoteBinding: UUID?
+    private var remoteBinding: UUID? {
+        didSet {
+            if remoteBinding != oldValue {
+                lifecycleBinding = remoteBinding != nil && supportsLifecycle ? UUID() : nil
+            }
+        }
+    }
     @Published private(set) var invites = TopicInvites()
     @Published private(set) var waking: UUID?
     @Published private(set) var wakeNotes: [UUID:String] = [:]
@@ -268,7 +279,7 @@ struct RuntimeInfo: Encodable, Equatable {
             resetSync()
             pendingSync = pending
             if supportsSync {
-                for item in loadedJobs.reversed() where item.incoming {
+                for item in loadedJobs.reversed() where supportsLifecycle || (item.incoming && !item.requiresLifecycle) {
                     if let revision = pending[item.id] { syncQueue.enqueue(taskID:item.id, revision:revision) }
                 }
             }
@@ -462,7 +473,7 @@ struct RuntimeInfo: Encodable, Equatable {
         if !trustedMode || authenticationFailed {
             offline = nil
         } else if online, supportsSync, remoteBinding != nil, let topic, let scope, let db {
-            let claimed = Set(jobs.filter { $0.incoming && $0.state == .claimed }.map { $0.id })
+            let claimed = Set(jobs.filter { $0.incoming && $0.state == .claimed && (supportsLifecycle || !$0.requiresLifecycle) }.map { $0.id })
             if !claimed.isEmpty { offline = (topic,scope,db,claimed) }
         }
         resetSync()
@@ -788,7 +799,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private func handle(_ msg: Packet) {
         let id = msg.id
         switch msg.kind {
-        case "dev_sync_ready", "dev_sync_bound", "dev_sync_end", "dev_sync", "dev_sync_ack", "dev_sync_conflict":
+        case "dev_sync_ready", "dev_sync_bound", "dev_sync_end", "dev_sync", "dev_review", "dev_sync_ack", "dev_sync_conflict":
             receiveSync(msg)
         case "dev_offer", "dev_query", "dev_update":
             receiveDevelopment(msg)
@@ -901,8 +912,10 @@ extension Peer {
         guard online, supportsSync, let topic, let remoteBinding else { return }
         for attempt in syncQueue.poll(now:uptime) {
             guard pendingSync[attempt.taskID] == attempt.revision,
-                  let item = try? job(attempt.taskID), item.incoming, let payload = try? item.json() else { continue }
-            send(Packet(id:attempt.id, kind:"dev_sync", text:payload, topic:topic,
+                  let item = try? job(attempt.taskID),
+                  supportsLifecycle || (item.incoming && !item.requiresLifecycle),
+                  let payload = try? (item.incoming ? item.executionOnly : item.reviewPacket()).json() else { continue }
+            send(Packet(id:attempt.id, kind:item.incoming ? "dev_sync" : "dev_review", text:payload, topic:topic,
                         syncBinding:remoteBinding, syncRevision:attempt.revision,
                         syncNeedsReview:needsReview.contains(item.id)))
         }
@@ -920,23 +933,25 @@ extension Peer {
                 send(Packet(id:bindingID, kind:"dev_sync_bound", text:scope, syncBinding:msg.id))
             }
             flushSync()
-        case "dev_sync":
-            guard msg.topic == topic, msg.syncBinding == bindingID, let remoteBinding,
+        case "dev_sync", "dev_review":
+            let review = msg.kind == "dev_review"
+            guard !review || supportsLifecycle, msg.topic == topic, msg.syncBinding == bindingID, let remoteBinding,
                   let revision = msg.syncRevision,
                   let snapshot = try? JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8)),
-                  snapshot.incoming else { return }
+                  snapshot.incoming != review else { return }
             var response = Packet(id:msg.id,kind:"dev_sync_ack",text:snapshot.id.uuidString,topic:topic,
                                   syncBinding:remoteBinding,syncRevision:revision)
-            guard let current = try? job(snapshot.id), !current.incoming,
-                  let updated = try? current.mirroring(snapshot) else {
-                if jobs.contains(where: { $0.id == snapshot.id && !$0.incoming }) { syncConflicts.insert(snapshot.id) }
+            guard let current = try? job(snapshot.id), current.incoming == review,
+                  let updated = try? (review ? current.receivingReview(snapshot)
+                                              : current.mirroring(snapshot, supportsLifecycle:supportsLifecycle)) else {
+                if jobs.contains(where: { $0.id == snapshot.id && $0.incoming == review }) { syncConflicts.insert(snapshot.id) }
                 response.kind = "dev_sync_conflict"
                 send(response)
                 return
             }
             do { try save(updated) } catch { return }
-            if updated.state == .claimed && msg.syncNeedsReview == true { needsReview.insert(current.id) }
-            syncConflicts.remove(current.id)
+            if !review && updated.state == .claimed && msg.syncNeedsReview == true { needsReview.insert(current.id) }
+            if pendingSync[current.id] == nil { syncConflicts.remove(current.id) }
             send(response)
         case "dev_sync_ack", "dev_sync_conflict":
             guard msg.topic == topic, msg.syncBinding == bindingID, let id = UUID(uuidString:msg.text),
@@ -974,18 +989,18 @@ extension Peer {
         return item
     }
 
-    private func save(_ item: DevJob) throws {
+    private func save(_ item: DevJob, enqueue: Bool = false) throws {
         guard let db, let scope else { throw Problem("请绑定共享主题") }
         let old = jobs.first { $0.id == item.id }
         if old == item { return }
-        let revision = item.incoming && supportsSync ? UUID() : nil
+        let revision = supportsSync && enqueue ? UUID() : nil
         do { try db.saveJob(item, replacing:old, in:scope, pending:revision) }
         catch {
             jobs = try db.jobs(in:scope)
             throw error
         }
-        needsReview.remove(item.id)
-        syncConflicts.remove(item.id)
+        if old?.executionOnly != item.executionOnly { needsReview.remove(item.id) }
+        if revision != nil || pendingSync[item.id] == nil { syncConflicts.remove(item.id) }
         if let revision {
             pendingSync[item.id] = revision
             syncQueue.enqueue(taskID:item.id,revision:revision)
@@ -997,8 +1012,17 @@ extension Peer {
         }
     }
 
+    func confirmLifecycle(_ action: DevLifecycle.Action, job item: DevJob, binding: UUID, note: String = "") throws {
+        guard online, binding == lifecycleBinding, !invites.pending, !syncConflicts.contains(item.id),
+              try job(item.id) == item else { throw Problem("连接、主题或原单已变化，请重新核对") }
+        let updated = try item.applying(action, note:note, executing:waking == item.id)
+        try save(updated, enqueue:true)
+        flushSync()
+    }
+
     private func updateLocal(_ item: DevJob) throws {
-        try save(item)
+        guard !item.requiresLifecycle || supportsLifecycle else { throw Problem("此单需双方升级并使用可信连接") }
+        try save(item, enqueue:true)
         if supportsSync { flushSync() }
         else if online, supportsDevelopment {
             send(Packet(id:UUID(), kind:"dev_update", text:try item.wireJSON(supportsProgress:supportsProgress), topic:topic))
@@ -1017,6 +1041,9 @@ extension Peer {
             let list = jobs.map { job in
                 var summary = ["taskId":job.id.uuidString, "repository":job.repository,
                                "direction":job.incoming ? "incoming":"outgoing", "state":job.state.rawValue]
+                if job.cancelRequest != nil { summary["cancelRequested"] = "true" }
+                if job.accepted == true { summary["accepted"] = "true" }
+                if job.closed == true { summary["closed"] = "true" }
                 if pendingSync[job.id] != nil { summary["sync"] = "pending" }
                 if syncConflicts.contains(job.id) { summary["sync"] = "conflict" }
                 if needsReview.contains(job.id) { summary["execution"] = "needs_review" }
@@ -1033,12 +1060,16 @@ extension Peer {
                 guard !existing.incoming, existing.repository == item.repository, existing.text == item.text else {
                     throw Problem("开发单 ID 冲突")
                 }
-                if existing.state != .sending { reply(true,try existing.json()); return }
+                if existing.state != .sending {
+                    reply(true,try pendingSync[existing.id] == nil ? existing.json() : existing.queuedJSON())
+                    return
+                }
             }
         } else {
             guard let id = UUID(uuidString:fields["taskId"] ?? "") else { throw Problem("缺少有效 taskId") }
             item = try job(id)
             if ["dev_claim","dev_progress","dev_report","dev_block"].contains(msg.kind) {
+                guard !item.requiresLifecycle || supportsLifecycle else { throw Problem("此单需启用可信生命周期协作") }
                 let changed = try item.changing(msg.kind,fields)
                 if changed != item {
                     if msg.kind == "dev_progress" && !supportsProgress { try save(changed) }
@@ -1067,9 +1098,9 @@ extension Peer {
             }
             do {
                 let remote = try JSONDecoder().decode(DevJob.self,from:Data(text.utf8))
-                let updated = try self.job(item.id).mirroring(remote, supportsProgress:self.supportsProgress)
+                let updated = try self.job(item.id).mirroring(remote, supportsProgress:self.supportsProgress, supportsLifecycle:self.supportsLifecycle)
                 try self.save(updated)
-                reply(true,try updated.json())
+                reply(true,try self.pendingSync[updated.id] == nil ? updated.json() : updated.queuedJSON())
             } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
         }
         send(request)
@@ -1106,12 +1137,12 @@ extension Peer {
                         throw Problem("对端待批准开发单已满")
                     }
                     item = offer
-                    try save(item)
+                    try save(item, enqueue:true)
                     record("收到开发单 · \(item.repository) · 请在「开发单」中审核")
                 }
             default: return
             }
-            send(Packet(id:msg.id,kind:"ok",text:try item.wireJSON(supportsProgress:supportsProgress),topic:topic))
+            send(Packet(id:msg.id,kind:"ok",text:try item.wireJSON(supportsProgress:supportsProgress, supportsLifecycle:supportsLifecycle),topic:topic))
         } catch {
             if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }
         }
