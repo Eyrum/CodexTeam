@@ -351,15 +351,17 @@ extension InviteLoopback {
         let attempted = try a.usedHelpDraft(job:pendingHelp,binding:helpBinding)
         precondition(!attempted)
         let never: @Sendable (String) async throws -> String = { _ in fatalError("unexpected model call") }
-        a.remaining = 0
+        try a.setProjectLimit(0,for:a.projectBudget!)
         let noBudget = try? await a.draftHelp(job:pendingHelp,binding:helpBinding,generate:never)
-        precondition(noBudget == nil)
-        a.remaining = 1
+        let unused = try !a.usedHelpDraft(job:pendingHelp,binding:helpBinding)
+        precondition(noBudget == nil && unused && a.sessionRemaining == 8)
+        try a.setProjectLimit(1,for:a.projectBudget!)
         let draft = try await a.draftHelp(job:pendingHelp,binding:helpBinding) { text in
             precondition(text == "Suggest a test")
             return " Private\ndraft "
         }
         precondition(draft == "Private draft" && !a.busy && a.remaining == 0 && a.jobs[0] == pendingHelp)
+        precondition(a.sessionRemaining == 7 && a.projectBudget?.usage.used == 1)
         try await settle()
         precondition(a.pendingSync.isEmpty && b.jobs[0].answers == nil)
         a.stop()
@@ -384,9 +386,10 @@ extension InviteLoopback {
         let secondHelp = ["taskId":support.uuidString,"questionId":UUID().uuidString,"text":"Any more tests?"]
         _ = try await call(b,"dev_request_help",secondHelp)
         try await settle()
-        a.remaining = 1
+        try a.setProjectLimit(1,for:a.projectBudget!)
         let failure = try? await a.draftHelp(job:a.jobs[0],binding:a.lifecycleBinding!) { _ in throw Problem("fixture failure") }
         precondition(failure == nil && a.remaining == 0 && !a.busy && a.jobs[0].helpToReview != nil)
+        precondition(a.sessionRemaining == 7 && a.projectBudget?.usage.used == 1)
         try a.resolveHelp(job:a.jobs[0],binding:a.lifecycleBinding!,advice:nil)
         try await settle()
         try await checkList(b,"attention",[support],hint:"help_declined")
@@ -408,7 +411,7 @@ extension InviteLoopback {
         let crossing = try await claim()
         _ = try await call(b,"dev_request_help",["taskId":crossing.uuidString,"questionId":UUID().uuidString,"text":"advice?"])
         try await settle()
-        a.remaining = 1
+        try a.setProjectLimit(2,for:a.projectBudget!)
         let previous = a.jobs[0]
         let reviewer = a
         let waitForCompletion: @MainActor @Sendable () async throws -> Void = {
@@ -425,6 +428,7 @@ extension InviteLoopback {
         try await settle()
         let lateDraft = await drafting.value
         precondition(lateDraft == nil && !a.busy && a.remaining == 0)
+        precondition(a.sessionRemaining == 6 && a.projectBudget?.usage.used == 2)
         precondition((try? a.resolveHelp(job:previous,binding:a.lifecycleBinding!,advice:"late")) == nil)
         try act(a,.accept)
         try act(a,.close)

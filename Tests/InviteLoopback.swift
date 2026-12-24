@@ -99,6 +99,7 @@ import Network
         try await checkGitHub(TestKeyStore(), TestKeyStore())
         try await checkPlans()
         try await checkIntake()
+        try await checkQuota()
         try await checkSync(TestKeyStore(), TestKeyStore())
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
         try await checkCodeup()

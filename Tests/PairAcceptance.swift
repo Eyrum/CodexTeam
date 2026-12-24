@@ -52,9 +52,8 @@ struct SessionKey: DeviceKeyStore {
         box = URL(fileURLWithPath:args[3],isDirectory:true)
         topic = try Topic("CodexTeam","inbox-" + AppVersion.build)
         let path = box.appendingPathComponent(UUID().uuidString + ".sqlite")
-        peer = Peer(store:SessionKey(data:key),historyURL:path)
+        peer = Peer(store:SessionKey(data:key),historyURL:path,quota:ModelQuota(limit:0))
         peer.testing = mode == "local"
-        peer.remaining = 0
         bootTag = try Self.bootTag(key:key)
     }
 

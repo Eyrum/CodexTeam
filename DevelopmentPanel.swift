@@ -617,7 +617,7 @@ private struct HelpReview: View {
                 }.disabled(stale || working || attempted || !advice.isEmpty || peer.remaining <= 0 ||
                            peer.busy || peer.checking || peer.waking != nil || peer.invites.pending)
                 if working { ProgressView().controlSize(.small) }
-                Text(peer.remaining > 0 ? "本次启动剩余 \(peer.remaining) 次" : "次数已用完，请手写建议或拒绝")
+                Text(peer.remaining > 0 ? "此成员在本项目可用 \(peer.remaining) 次" : "当前无可用次数，请手写建议或拒绝")
                     .font(.caption).foregroundStyle(.secondary)
             }
             TextField("填写可共享的单行技术建议",text:$advice,axis:.vertical)

@@ -86,7 +86,32 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var intake = Set<Intake>()
     @Published private(set) var intakeVersion = UUID()
     @Published var busy = false
-    @Published var remaining = 8
+    private let quota: ModelQuota
+    private var quotaChanges: AnyCancellable?
+    private var quotaProject: ModelQuota.Project? {
+        guard online, trustedMode, let topic else { return nil }
+        return ModelQuota.Project(device:deviceID,projectId:topic.projectId)
+    }
+    var sessionRemaining: Int { quota.remaining }
+    var remaining: Int { quota.available(quotaProject) }
+
+    struct ProjectBudget: Equatable {
+        let version: UUID
+        let usage: ModelQuota.Usage
+    }
+
+    var projectBudget: ProjectBudget? {
+        guard let project = quotaProject else { return nil }
+        return ProjectBudget(version:intakeVersion,usage:quota.current(project))
+    }
+
+    func setProjectLimit(_ value: Int, for budget: ProjectBudget) throws {
+        guard let project = quotaProject, budget == projectBudget, !invites.pending else {
+            throw Problem("连接、主题或用量已变化，请重新核对")
+        }
+        try quota.setLimit(value,for:project)
+        intakeVersion = UUID()
+    }
     @Published var invitation = ""
     @Published var login = "正在检查登录…"
     @Published var checking = false
@@ -144,6 +169,7 @@ struct RuntimeInfo: Encodable, Equatable {
     var testIntakeOnConnect = false
 #if LOOPBACK_TEST
     var omitCodeupCapability = false
+    var testTextResult: (ok: Bool, reply: String, health: String)?
 #endif
     private var listener: NWListener?
     private var link: NWConnection?
@@ -222,11 +248,14 @@ struct RuntimeInfo: Encodable, Equatable {
         }
     }
 
-    init(member: Int = 1, store: (any DeviceKeyStore)? = nil, historyURL: URL? = nil) {
+    init(member: Int = 1, store: (any DeviceKeyStore)? = nil, historyURL: URL? = nil,
+         quota: ModelQuota? = nil) {
         precondition(DevPlan.members.contains(member))
         self.member = member
         self.store = store ?? DeviceKeychain(member:member)
         self.historyURL = historyURL ?? Bridge.folder.appendingPathComponent("History/events.sqlite")
+        self.quota = quota ?? ModelQuota()
+        quotaChanges = self.quota.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     private var sender: SymmetricKey?
@@ -922,6 +951,15 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 #endif
 
+    private func runText(_ msg: Packet, context: String) async -> (ok: Bool, reply: String, health: String) {
+#if LOOPBACK_TEST
+        if let testTextResult { return testTextResult }
+#endif
+        return await Task.detached {
+            Codex.execute(kind:msg.kind,text:msg.text,context:context,parent:msg.parentTaskId,review:msg.reviewId)
+        }.value
+    }
+
     private func handle(_ msg: Packet) {
         let id = msg.id
         switch msg.kind {
@@ -996,24 +1034,25 @@ struct RuntimeInfo: Encodable, Equatable {
                         return
                     }
                 }
-                guard remaining > 0 || msg.kind == "review" else { throw Problem("对端接单次数已用完") }
-                guard seen.insert(id).inserted else { throw Problem("重复请求") }
-                if let db, let scope {
-                    guard try db.put(msg.event, in: scope, pending: false) else { throw Problem("事件已存在") }
+                func reserveEvent() throws {
+                    guard !seen.contains(id) else { throw Problem("重复请求") }
+                    if let db, let scope {
+                        guard try db.put(msg.event, in: scope, pending: false) else { throw Problem("事件已存在") }
+                    }
+                    seen.insert(id)
                 }
                 if msg.kind == "review" {
+                    try reserveEvent()
                     record("评审 · \(id.uuidString)\n\(msg.text)")
                     send(Packet(id: id, kind: "ok", text: "评审已发布", topic: topic))
                     return
                 }
+                try quota.consume(quotaProject,reserve:reserveEvent)
                 busy = true
-                remaining -= 1
                 record("接单 · \(msg.kind) · \(msg.text)")
                 send(Packet(id: id, kind: "accepted", text: "", topic: topic))
                 Task { [weak original = link, db, scope] in
-                    let run = await Task.detached {
-                        Codex.execute(kind: msg.kind, text: msg.text, context: context, parent: msg.parentTaskId, review: msg.reviewId)
-                    }.value
+                    let run = await runText(msg,context:context)
                     busy = false
                     updateHealth(run.ok, run.health)
                     var result = Packet(id: id, kind: run.ok ? "ok" : "error", text: run.reply, topic: msg.topic)
@@ -1201,9 +1240,7 @@ extension Peer {
         try validateDecision(item,binding:binding)
         guard supportsHelp, let request = item.helpToReview, let db, let scope else { throw Problem("当前无法处理求助") }
         guard !checking, !busy, waking == nil else { throw Problem("本机正在处理其他任务") }
-        guard remaining > 0 else { throw Problem("本次启动的接单次数已用完，请手写建议或拒绝") }
-        try db.reserveHelpDraft(item,in:scope)
-        remaining -= 1
+        try quota.consume(quotaProject) { try db.reserveHelpDraft(item,in:scope) }
         busy = true
         defer { busy = false }
         let text = try await generate(request.text)

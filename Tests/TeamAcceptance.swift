@@ -51,9 +51,8 @@ import Foundation
                   keys.insert(key).inserted else { throw Problem("验收码无效或重复") }
             let store = TestKeyStore(key:key)
             memory.append(store)
-            let peer = Peer(member:i,store:store,historyURL:historyURL)
+            let peer = Peer(member:i,store:store,historyURL:historyURL,quota:ModelQuota(limit:0))
             peer.testing = mode == "local"
-            peer.remaining = 0
             connections.append(peer)
         }
         peers = connections
@@ -250,8 +249,8 @@ import Foundation
         // No new credential or member data is passed to any of the participants.
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         try await store.save(key)
-        let replacement = Peer(store:SessionKey(data:key),historyURL:folder.appendingPathComponent("replacement.sqlite"))
-        replacement.remaining = 0
+        let replacement = Peer(store:SessionKey(data:key),historyURL:folder.appendingPathComponent("replacement.sqlite"),
+                               quota:ModelQuota(limit:0))
         replacement.testing = true
         leaving.testing = true
         defer { replacement.stop(); leaving.stop() }

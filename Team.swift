@@ -47,9 +47,10 @@ import AppKit
     @StateObject private var peer: Peer
     private let additional: [Peer]
     init() {
-        let node = Peer()
+        let quota = ModelQuota()
+        let node = Peer(quota:quota)
         _peer = StateObject(wrappedValue: node)
-        additional = DevPlan.members.dropFirst().map { Peer(member:$0) }
+        additional = DevPlan.members.dropFirst().map { Peer(member:$0,quota:quota) }
         Team.start(node,additional:additional)
     }
     var body: some Scene {
@@ -233,6 +234,22 @@ struct Dashboard: View {
                         catch { tip = error.localizedDescription }
                     }.disabled(peer.invites.pending)
                 }
+                if let budget = peer.projectBudget {
+                    HStack(spacing:10) {
+                        Picker("此成员在本项目的上限",selection:Binding(
+                            get: { budget.usage.limit },
+                            set: { limit in
+                                do { try peer.setProjectLimit(limit,for:budget); tip = "" }
+                                catch { tip = error.localizedDescription }
+                            }
+                        )) {
+                            ForEach(0...ModelQuota.maximum,id:\.self) { value in Text("\(value) 次").tag(value) }
+                        }.pickerStyle(.menu).fixedSize().disabled(peer.invites.pending)
+                        Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    .help("本次启动内，同一可信设备在此项目的所有主题共用上限。文本任务与起草建议各扣一次，所有成员合计最多 8 次。")
+                }
                 if !memberSettings {
                     HStack {
                         TextField("关联任务 ID（可选）", text: $parent)
@@ -341,7 +358,7 @@ struct Dashboard: View {
                 Button("重新检查") { peer.refreshLogin() }.buttonStyle(.link)
                 Button("复制 MCP 配置") { copyConfig() }.buttonStyle(.link)
                 Spacer()
-                Text(peer.busy ? "正在处理接到的任务…" : "本次启动还可接 \(peer.remaining) 单")
+                Text(peer.busy ? "正在处理接到的任务…" : "本次启动合计剩余 \(peer.sessionRemaining) 次")
             }.foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 Image(systemName: peer.healthy == nil ? "circle.dashed" : peer.healthy == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")

@@ -6,13 +6,13 @@ extension InviteLoopback {
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let left = TestKeyStore(key:key), right = TestKeyStore(key:key)
         let a = Peer(store:left,historyURL:Bridge.folder.appendingPathComponent("intake-a.sqlite"))
-        let b = Peer(store:right,historyURL:Bridge.folder.appendingPathComponent("intake-b.sqlite"))
+        // A permitted text probe reaches the quota check without starting Codex.
+        let b = Peer(store:right,historyURL:Bridge.folder.appendingPathComponent("intake-b.sqlite"),
+                     quota:ModelQuota(limit:0))
         let topic = try Topic("release","alpha")
         let scope = topic.scope(key:key)
         a.testing = true
         b.testing = true
-        // A permitted text probe reaches the quota check without starting Codex.
-        b.remaining = 0
         defer { a.stop(); b.stop() }
 
         func set(_ permission: Peer.Intake, _ enabled: Bool = true) {
