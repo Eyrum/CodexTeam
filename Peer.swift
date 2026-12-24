@@ -1127,6 +1127,26 @@ extension Peer {
         return updated
     }
 
+    // The first read is for inspection only. A second, uncached read is required
+    // for the GitHub acceptance button, even if the first response was recent.
+    func checkPR(_ request: GitHubPR, read: GitHubPR.Reader = GitHubPR.read) async throws -> GitHubPR.Checked {
+        try Task.checkCancellation()
+        try validateDecision(request.job,binding:request.binding)
+        let data = try await read(request)
+        try Task.checkCancellation()
+        try validateDecision(request.job,binding:request.binding)
+        return try request.check(data)
+    }
+
+    func acceptPR(_ checked: GitHubPR.Checked, read: GitHubPR.Reader = GitHubPR.read) async throws {
+        let latest = try await checkPR(checked.request,read:read)
+        guard latest.baseSHA == checked.baseSHA else {
+            throw Problem("目标分支的基准提交已变化，请重新核对差异和测试。")
+        }
+        try Task.checkCancellation()
+        try confirmLifecycle(.accept,job:checked.request.job,binding:checked.request.binding)
+    }
+
     func confirmLifecycle(_ action: DevLifecycle.Action, job item: DevJob, binding: UUID, note: String = "") throws {
         try validateDecision(item,binding:binding)
         let updated = try item.applying(action, note:note, executing:waking == item.id)

@@ -1,0 +1,132 @@
+import Foundation
+
+// Only the repository and PR number go to GitHub. The expected identity, task,
+// credentials and response body are never added to the job or its sync packets.
+struct GitHubPR: Sendable, Equatable {
+    let job: DevJob
+    let binding: UUID
+    let fork: String
+    let author: String
+    let base: String
+    let number: Int
+
+    struct Checked: Sendable {
+        let request: GitHubPR
+        let baseSHA: String
+        fileprivate init(request: GitHubPR, baseSHA: String) {
+            self.request = request
+            self.baseSHA = baseSHA
+        }
+    }
+
+    init(job: DevJob, binding: UUID, fork: String, author: String, base: String) throws {
+        let prefix = "https://github.com/\(job.repository)/pull/"
+        guard job.state == .submitted, job.permits(.accept),
+              let sha = job.headSHA, DevJob.validSHA(sha),
+              let url = job.prURL, url.hasPrefix(prefix),
+              let number = Int(url.dropFirst(prefix.count)), number > 0, url == prefix + String(number)
+        else { throw Problem("请先确认原单为待验收的 GitHub PR，且评审均已回应。") }
+        // Revalidate even restored records before constructing a gh endpoint.
+        guard DevJob.validRepository(job.repository), DevJob.validRepository(fork),
+              fork.lowercased() != job.repository.lowercased(),
+              author.range(of:#"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}\z"#,options:.regularExpression) != nil,
+              DevLifecycle.validText(base), !base.contains(" ")
+        else { throw Problem("请填写事先约定的来源 fork、作者账号和目标分支。") }
+        self.job = job
+        self.binding = binding
+        self.fork = fork
+        self.author = author
+        self.base = base
+        self.number = number
+    }
+
+    private struct Pull: Decodable {
+        struct User: Decodable { let login: String }
+        struct Repo: Decodable { let full_name: String; let fork: Bool }
+        struct Branch: Decodable { let repo: Repo?; let ref: String; let sha: String }
+        let number: Int
+        let user: User
+        let head: Branch
+        let base: Branch
+        let state: String
+        let draft: Bool
+        let body: String?
+    }
+
+    func check(_ data: Data) throws -> Checked {
+        guard let pr = try? JSONDecoder().decode(Pull.self,from:data) else {
+            throw Problem("GitHub 返回的 PR 信息不完整，请重试。")
+        }
+        guard pr.number == number, pr.base.repo?.full_name.lowercased() == job.repository.lowercased() else {
+            throw Problem("PR 编号或上游仓库不符。")
+        }
+        guard pr.state == "open", !pr.draft else { throw Problem("PR 已关闭、已合并或仍为草稿。") }
+        guard pr.base.ref.utf8.elementsEqual(base.utf8), DevJob.validSHA(pr.base.sha) else {
+            throw Problem("目标分支或基准提交不符。")
+        }
+        guard let source = pr.head.repo, source.fork, source.full_name.lowercased() == fork.lowercased() else {
+            throw Problem("来源 fork 不符或已删除。")
+        }
+        guard pr.user.login.lowercased() == author.lowercased() else { throw Problem("PR 作者不符。") }
+        guard DevJob.validSHA(pr.head.sha), pr.head.sha.lowercased() == job.headSHA?.lowercased() else {
+            let current = DevJob.validSHA(pr.head.sha) ? String(pr.head.sha.prefix(12)) : "未知"
+            throw Problem("GitHub 当前提交 \(current) 与原单不符。请核对差异，并在原单评审中回传实际修复。")
+        }
+        let pattern = "(?i)(?<![0-9a-f])" + job.id.uuidString + "(?![0-9a-f])"
+        guard pr.body?.range(of:pattern,options:.regularExpression) != nil else {
+            throw Problem("PR 正文缺少本单的完整 UUID。")
+        }
+        return Checked(request:self,baseSHA:pr.base.sha.lowercased())
+    }
+
+    typealias Reader = @Sendable (GitHubPR) async throws -> Data
+
+    // Call gh directly, outside any project. No shell, stdin, cached responses or raw
+    // diagnostics. Read the pipe off the main actor and limit both wait and output.
+    static let read: Reader = { request in
+        try await Task.detached(priority:.userInitiated) { try request.fetch() }.value
+    }
+
+    private func fetch() throws -> Data {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", home.appendingPathComponent(".local/bin/gh").path]
+        guard let gh = candidates.first(where:fm.isExecutableFile(atPath:)) else {
+            throw Problem("未找到 GitHub CLI。请安装 gh 并登录 github.com，或使用独立人工核对。")
+        }
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath:gh)
+        process.currentDirectoryURL = home
+        process.arguments = ["api","--hostname","github.com","--method","GET","repos/\(job.repository)/pulls/\(number)"]
+        var environment = try Codex.network().env
+        environment["GH_PROMPT_DISABLED"] = "1"
+        environment["GH_NO_UPDATE_NOTIFIER"] = "1"
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardOutput = pipe
+        do { try process.run() } catch { throw Problem("无法运行 GitHub CLI，请检查本机安装。") }
+        let timeout = DispatchWorkItem {
+            if process.isRunning { kill(process.processIdentifier,SIGKILL) }
+        }
+        DispatchQueue.global().asyncAfter(deadline:.now() + 20,execute:timeout)
+        defer { timeout.cancel() }
+        var data = Data()
+        while true {
+            let chunk = pipe.fileHandleForReading.readData(ofLength:32_768)
+            if chunk.isEmpty { break }
+            data.append(chunk)
+            if data.count > 1_048_576 {
+                if process.isRunning { kill(process.processIdentifier,SIGKILL) }
+                process.waitUntilExit()
+                throw Problem("GitHub 返回的数据过大，已停止核对。")
+            }
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw Problem("未能读取 GitHub，请核对 gh 登录、仓库权限和网络后重试。")
+        }
+        return data
+    }
+}

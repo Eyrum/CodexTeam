@@ -81,6 +81,16 @@ private actor TestKeyStore: DeviceKeyStore {
             try await checkBonjour()
             return
         }
+        if CommandLine.arguments.dropFirst().first == "--test-pr" {
+            do {
+                try await checkGitHub(TestKeyStore(), TestKeyStore(), live:Array(CommandLine.arguments.dropFirst(2)))
+            } catch {
+                print("FAIL · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        try await checkGitHub(TestKeyStore(), TestKeyStore())
         try await checkSync(TestKeyStore(), TestKeyStore())
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""

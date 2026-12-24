@@ -1,0 +1,168 @@
+import SwiftUI
+
+// All verification state belongs to this presentation. It expires on dismissal
+// and is never saved with the development order or sent to the other device.
+struct PRAcceptancePanel: View {
+    @ObservedObject var peer: Peer
+    let job: DevJob
+    let binding: UUID
+    let topic: Topic
+    let finish: (String) -> Void
+
+    @State private var fork = ""
+    @State private var author = ""
+    @State private var base = "main"
+    @State private var manual = false
+    @State private var manualSHA = ""
+    @State private var reviewed = false
+    @State private var checked: GitHubPR.Checked?
+    @State private var operation: Task<Void,Never>?
+    @State private var error = ""
+
+    private var stale: Bool {
+        peer.lifecycleBinding != binding || !peer.jobs.contains(job) ||
+            peer.syncConflicts.contains(job.id) || peer.invites.pending
+    }
+
+    private var request: GitHubPR? {
+        try? GitHubPR(job:job,binding:binding,fork:fork,author:author,base:base)
+    }
+
+    private var manualMatch: Bool {
+        DevJob.validSHA(manualSHA) && manualSHA.lowercased() == job.headSHA?.lowercased()
+    }
+
+    private func reset() {
+        reviewed = false
+        checked = nil
+        error = ""
+    }
+
+    private func verify(accept: Bool) {
+        guard !stale, operation == nil, let request, !manual else { return }
+        error = ""
+        operation = Task { @MainActor in
+            defer { operation = nil }
+            do {
+                if accept {
+                    guard let checked, reviewed, checked.request == request else { return }
+                    try await peer.acceptPR(checked)
+                    finish("已复核 GitHub 并验收，请核对同步状态。")
+                } else {
+                    reset()
+                    checked = try await peer.checkPR(request)
+                }
+            } catch {
+                reset()
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func acceptManually() {
+        guard manual, manualMatch, reviewed, !stale, operation == nil else { return }
+        do {
+            try peer.confirmLifecycle(.accept,job:job,binding:binding)
+            finish("已按本人独立核对结果验收，请核对同步状态。")
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private var details: some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(verbatim:job.prURL ?? "").fontWeight(.medium)
+            Text(verbatim:"交付  " + (job.headSHA ?? "")).font(.callout.monospaced())
+            Text(verbatim:"回报测试　" + (job.tests ?? "")).lineLimit(2)
+            DisclosureGroup("查看完整需求、测试与评审记录") {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(verbatim:job.text)
+                        Text(verbatim:"回报测试　" + (job.tests ?? ""))
+                        PRReviewHistory(job:job)
+                    }.frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true)
+                }.frame(height:142)
+            }
+        }.padding(12).background(.background,in:RoundedRectangle(cornerRadius:8))
+    }
+
+    @ViewBuilder private var verification: some View {
+        if manual {
+            Text("应用不会访问 GitHub。请独立确认 PR 开放且非草稿，核对任务编号、仓库、作者、来源 fork 与目标分支。")
+                .fixedSize(horizontal:false,vertical:true)
+            TextField("粘贴刚从 GitHub 核对的完整 head SHA",text:$manualSHA)
+                .onChange(of:manualSHA) { reset() }
+            if !manualSHA.isEmpty && !manualMatch {
+                Text("提交与原单不符，请重新核对。").foregroundStyle(.orange)
+            }
+        } else {
+            Text("填入事先约定的来源。使用本机 gh 只读查询此 PR，确认验收时会再次查询。")
+                .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack(alignment:.top,spacing:10) {
+                VStack(alignment:.leading) {
+                    Text("来源 fork").fontWeight(.medium)
+                    TextField("owner/repo",text:$fork)
+                }
+                VStack(alignment:.leading) {
+                    Text("PR 作者").fontWeight(.medium)
+                    TextField("GitHub 账号",text:$author)
+                }.frame(width:145)
+                VStack(alignment:.leading) {
+                    Text("目标分支").fontWeight(.medium)
+                    TextField("分支名",text:$base)
+                }.frame(width:125)
+            }.onChange(of:[fork,author,base]) { reset() }
+            if let checked {
+                Label("元数据匹配 · 基准提交 \(checked.baseSHA.prefix(12))",systemImage:"checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if operation == nil {
+                if !fork.isEmpty && !author.isEmpty && request == nil {
+                    Text("请核对来源 fork、作者和目标分支格式。").foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        let working = operation != nil
+        let ready = manual ? manualMatch : checked != nil
+        return VStack(alignment:.leading,spacing:12) {
+            Text("验收 PR").font(.title2.bold())
+            Text(verbatim:topic.projectId + " / " + topic.conversationId + " · " + job.id.uuidString)
+                .font(.caption).foregroundStyle(.secondary)
+            details
+            VStack(alignment:.leading,spacing:10) {
+                Picker("核对方式",selection:$manual) {
+                    Text("GitHub 在线核对").tag(false)
+                    Text("本人独立核对").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().onChange(of:manual) { reset(); manualSHA = "" }
+                verification
+                Toggle("我已审查当前差异、测试结果和 CI 情况",isOn:$reviewed)
+                    .disabled(!ready)
+            }.disabled(stale || working)
+            if stale {
+                Text("连接、主题或原单已变化。请返回重新核对。").foregroundStyle(.orange)
+            } else if !error.isEmpty {
+                Text(verbatim:error).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+            }
+            Divider()
+            HStack {
+                if working {
+                    ProgressView().controlSize(.small)
+                    Text(checked == nil ? "正在读取 GitHub…" : "正在复核最新提交…")
+                } else {
+                    Text("验收不可撤销，不会合并 PR。").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("返回") { operation?.cancel(); finish("") }.keyboardShortcut(.cancelAction)
+                if !manual && checked == nil {
+                    Button("核对 GitHub") { verify(accept:false) }
+                        .buttonStyle(.borderedProminent).disabled(working || stale || request == nil)
+                } else {
+                    Button(manual ? "确认人工验收" : "复核并验收") {
+                        if manual { acceptManually() } else { verify(accept:true) }
+                    }.buttonStyle(.borderedProminent).disabled(working || stale || !ready || !reviewed)
+                }
+            }
+        }.onDisappear { operation?.cancel() }
+            .textFieldStyle(.roundedBorder).textSelection(.enabled).padding(20).frame(width:580)
+    }
+}

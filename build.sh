@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.6.0
-suffix=-alpha.3
-build=18
+suffix=-alpha.4
+build=19
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -22,7 +22,7 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
 flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
-flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift)
+flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift GitHubPR.swift)
 if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--pair-kit" ]]; then
     compile_pair_test() {
         swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/PairAcceptance.swift -o "$2"
@@ -56,13 +56,13 @@ if [[ "${1:-}" == "--test" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/PRReviewTests.swift Tests/main.swift -o "$temp/check"
     "$temp/check"
 fi
-if [[ "${1:-}" == "--test" || "${1:-}" == "--test-discovery" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/InviteLoopback.swift Tests/SyncLoopback.swift Tests/LifecycleLoopback.swift -o "$temp/check"
-    TEAM_BOX="$temp/inbox" "$temp/check" "$1"
+if [[ "${1:-}" == "--test" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" ]]; then
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/InviteLoopback.swift Tests/SyncLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift -o "$temp/check"
+    TEAM_BOX="$temp/inbox" "$temp/check" "$@"
     exit 0
 fi
 mkdir -p "$app/Contents/MacOS"
-swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift DevelopmentPanel.swift Team.swift -o "$app/Contents/MacOS/CodexTeam"
+swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift PRAcceptancePanel.swift DevelopmentPanel.swift Team.swift -o "$app/Contents/MacOS/CodexTeam"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

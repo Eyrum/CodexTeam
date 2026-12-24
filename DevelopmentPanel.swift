@@ -540,7 +540,16 @@ struct DevelopmentPanel: View {
             }
             Text(message).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)
         }.textFieldStyle(.roundedBorder).padding(20).frame(width:640,height:610)
-        .sheet(item:$decision) { confirmDecision($0) }
+        .sheet(item:$decision) { item in
+            if item.action == .accept && item.job.state == .submitted {
+                PRAcceptancePanel(peer:peer,job:item.job,binding:item.binding,topic:topic) { result in
+                    message = result
+                    decision = nil
+                }.id(item.id)
+            } else {
+                confirmDecision(item)
+            }
+        }
         .sheet(item:$clarification) { compose($0) }
         .sheet(item:$prDraft) { draft in
             PRReviewEditor(peer:peer,topic:topic,draft:draft) { result in

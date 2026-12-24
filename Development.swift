@@ -191,14 +191,17 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 6000
     }
 
+    static func validRepository(_ repo: String) -> Bool {
+        repo.range(of: #"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\z"#, options:.regularExpression) != nil
+            && !repo.hasSuffix("/.") && !repo.hasSuffix("/..")
+    }
+
     init(request: [String:String]) throws {
         if let raw = request["taskId"] {
             guard let uuid = UUID(uuidString: raw) else { throw Problem("开发单 taskId 须为 UUID") }
             taskId = uuid
         } else { taskId = UUID() }
-        guard let repo = request["repository"],
-              repo.range(of: #"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\z"#, options:.regularExpression) != nil,
-              !repo.hasSuffix("/."), !repo.hasSuffix("/.."),
+        guard let repo = request["repository"], Self.validRepository(repo),
               let description = request["text"], Self.valid(description) else {
             throw Problem("请提供 GitHub 上游 owner/repo 和 1–6000 字节的开发要求")
         }
