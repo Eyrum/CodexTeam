@@ -159,7 +159,7 @@ struct PRAcceptancePanel: View {
 
     private var stale: Bool {
         peer.lifecycleBinding != binding || !peer.jobs.contains(job) ||
-            peer.syncConflicts.contains(job.id) || peer.invites.pending
+            peer.syncBlocksEdits(job.id) || peer.invites.pending
     }
 
     private var request: GitHubPR? {

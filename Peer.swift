@@ -146,6 +146,17 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
     @Published private(set) var syncConflicts = Set<UUID>()
+    // A pending revision loaded from disk could be an old backup. Do not
+    // replace it until the other device acknowledges this exact replay.
+    private var replaying = Set<UUID>()
+    func syncBlocksEdits(_ id: UUID) -> Bool {
+        syncConflicts.contains(id) || replaying.contains(id)
+    }
+
+    private func checkEdits(_ id: UUID) throws {
+        if syncConflicts.contains(id) { throw Problem("开发单同步冲突，请保留双方记录并核对原单") }
+        if replaying.contains(id) { throw Problem("正在补发已恢复的记录，请等待对端确认后再更新") }
+    }
     @Published private(set) var needsReview = Set<UUID>()
     // Local navigation only. A disconnect drops the window, including its
     // inputs, checked results and confirmation. Nothing goes into sync data.
@@ -397,6 +408,7 @@ struct RuntimeInfo: Encodable, Equatable {
             if trustedMode { try store.remember(selection, for: deviceID) }
             resetSync(.rebound)
             memberAlias = alias
+            replaying = Set(pending.keys)
             pendingSync = pending
             if supportsSync {
                 for item in loadedJobs.reversed() where supports(item) && (item.incoming || supportsLifecycle) {
@@ -611,13 +623,15 @@ struct RuntimeInfo: Encodable, Equatable {
             prReminder = nil
         } else if let window = prWindow, window.binding == lifecycleBinding,
                   let scope, let sha = window.job.headSHA, jobs.contains(window.job),
-                  !syncConflicts.contains(window.job.id) {
+                  !syncBlocksEdits(window.job.id) {
             prReminder = (scope,window.job.id,sha,window.job.prReplies?.count ?? 0)
         }
         if !trustedMode || authenticationFailed {
             offline = nil
         } else if online, supportsSync, remoteBinding != nil, let topic, let scope, let db {
-            let claimed = Set(jobs.filter { $0.incoming && $0.state == .claimed && supports($0) }.map { $0.id })
+            let claimed = Set(jobs.filter {
+                $0.incoming && $0.state == .claimed && supports($0) && !syncBlocksEdits($0.id)
+            }.map { $0.id })
             if !claimed.isEmpty { offline = (topic,scope,db,claimed) }
         }
         resetSync(.lost)
@@ -1100,7 +1114,7 @@ extension Peer {
             let execution: DevInboxItem.Execution? = running == job.id ? .running :
                 (needsReview.contains(job.id) ? .needsReview : nil)
             return DevInboxItem(job:job, sync:sync, execution:execution, waking:waking == job.id,
-                                lifecycleReady:lifecycleBinding != nil && supports(job))
+                                lifecycleReady:lifecycleBinding != nil && supports(job),replaying:replaying.contains(job.id))
         }
     }
 
@@ -1111,6 +1125,7 @@ extension Peer {
         lifecycleBinding = nil
         bindingID = UUID()
         syncQueue = DevSync()
+        replaying.removeAll()
         pendingSync = [:]
         syncConflicts = []
         needsReview = []
@@ -1175,6 +1190,7 @@ extension Peer {
                 syncConflicts.insert(id)
             } else {
                 guard (try? db.acknowledge(id,revision:revision,in:scope)) == true else { return }
+                replaying.remove(id)
                 pendingSync.removeValue(forKey:id)
                 syncConflicts.remove(id)
             }
@@ -1189,7 +1205,7 @@ extension Peer {
         let fields = try JSONDecoder().decode([String:String].self,from:Data(msg.text.utf8))
         guard let id = UUID(uuidString:fields["taskId"] ?? ""), offline.claimed.contains(id),
               let item = try offline.db.jobs(in:offline.scope).first(where:{ $0.id == id && $0.incoming })
-        else { throw Problem("仅可更新断线前本机已领取的原任务") }
+        else { throw Problem("仅可更新断线前本机已领取、没有冲突且无需等待恢复回执的原任务") }
         let changed = try item.changing(msg.kind,fields)
         if changed != item {
             try offline.db.saveJob(changed,replacing:item,in:offline.scope,pending:UUID())
@@ -1204,6 +1220,7 @@ extension Peer {
 
     private func save(_ item: DevJob, enqueue: Bool = false) throws {
         guard let db, let scope else { throw Problem("请绑定共享主题") }
+        if enqueue { try checkEdits(item.id) }
         let old = jobs.first { $0.id == item.id }
         if old == item { return }
         let revision = supportsSync && enqueue ? UUID() : nil
@@ -1228,7 +1245,7 @@ extension Peer {
     }
 
     private func validateDecision(_ item: DevJob, binding: UUID) throws {
-        guard online, binding == lifecycleBinding, !invites.pending, !syncConflicts.contains(item.id),
+        guard online, binding == lifecycleBinding, !invites.pending, !syncBlocksEdits(item.id),
               supports(item), try job(item.id) == item else { throw Problem("连接、主题或原单已变化，请重新核对") }
     }
 
@@ -1304,7 +1321,7 @@ extension Peer {
 
     var prRecheck: PRRecheck? {
         guard let reminder = prReminder, reminder.scope == scope, let topic, let binding = lifecycleBinding,
-              online, trustedMode, !invites.pending, !syncConflicts.contains(reminder.task),
+              online, trustedMode, !invites.pending, !syncBlocksEdits(reminder.task),
               let item = jobs.first(where:{ $0.id == reminder.task }), supports(item),
               item.state == .submitted, item.permits(.accept), item.headSHA == reminder.sha,
               (item.prReplies?.count ?? 0) == reminder.replies else { return nil }
@@ -1471,6 +1488,7 @@ extension Peer {
                 return
             }
             if ["dev_claim","dev_progress","dev_report","dev_block"].contains(msg.kind) {
+                try checkEdits(id)
                 guard supports(item) else { throw Problem("此单需双方升级并使用可信连接") }
                 let changed = try item.changing(msg.kind,fields)
                 if changed != item {
@@ -1589,6 +1607,7 @@ extension Peer {
 
     func approveAndWake(_ plan: ProjectWake, executable: String) async throws {
         let item = plan.job
+        try checkEdits(item.id)
         guard waking == nil, online, !invites.pending, topic == plan.topic,
               let scope, let connection = link, try job(item.id) == item else {
             throw Problem("请核对当前连接、开发单和正在运行的会话")
@@ -1613,7 +1632,8 @@ extension Peer {
         try decide(item,approve:true)
         do {
             try await Task.detached { try plan.prepareBranch() }.value
-            guard !wakeCancelled, link === connection, self.scope == scope, try job(item.id).state == .approved else {
+            guard !wakeCancelled, link === connection, self.scope == scope, !syncBlocksEdits(item.id),
+                  try job(item.id).state == .approved else {
                 throw Problem("连接或开发单已变化，请检查本机任务分支")
             }
             UserDefaults.standard.set(plan.directory.path, forKey:wakeKey(item.repository))

@@ -62,17 +62,23 @@ struct DevInboxItem: Identifiable {
 
     let job: DevJob
     let sync: Sync?
+    let replaying: Bool
     let execution: Execution?
     let attention: Attention?
     var id: UUID { job.id }
 
-    init(job: DevJob, sync: Sync?, execution: Execution?, waking: Bool, lifecycleReady: Bool) {
+    init(job: DevJob, sync: Sync?, execution: Execution?, waking: Bool, lifecycleReady: Bool,
+         replaying: Bool = false) {
         self.job = job
         self.sync = sync
+        self.replaying = replaying && sync == .pending
         self.execution = execution
         // A closed job may still have a conflicting result or an outstanding receipt.
         if sync == .conflict {
             attention = .conflict
+        } else if self.replaying {
+            // Suppress action hints such as claim until the restored revision is confirmed.
+            attention = lifecycleReady ? nil : .restoreBinding
         } else if !lifecycleReady && job.requiresLifecycle && (job.closed != true || sync == .pending) {
             attention = .restoreBinding
         } else if job.closed == true {
@@ -138,6 +144,7 @@ struct DevInboxItem: Identifiable {
         if let reviews = job.prReviews { fields["reviewCount"] = String(reviews.count) }
         fields["reviewId"] = job.pendingPRReview?.reviewId.uuidString
         fields["sync"] = sync?.rawValue
+        if replaying { fields["replaying"] = "true" }
         fields["execution"] = execution?.rawValue
         fields["attention"] = attention?.rawValue
         return fields

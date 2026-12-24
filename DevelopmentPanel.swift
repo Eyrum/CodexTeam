@@ -245,7 +245,7 @@ struct DevelopmentPanel: View {
                         Button(item.title + "…") { note = ""; decision = item }
                     }
                 }
-            }.disabled(peer.syncConflicts.contains(job.id) || inspecting == job.id || peer.invites.pending)
+            }.disabled(peer.syncBlocksEdits(job.id) || inspecting == job.id || peer.invites.pending)
         }
     }
 
@@ -291,7 +291,7 @@ struct DevelopmentPanel: View {
                                     clarification = ClarificationDraft(job:job,binding:binding,requestingHelp:true)
                                 }
                             }
-                        }.disabled(peer.waking == job.id || peer.invites.pending || peer.syncConflicts.contains(job.id))
+                        }.disabled(peer.waking == job.id || peer.invites.pending || peer.syncBlocksEdits(job.id))
                     }
                 }
                 clarificationHistory(job)
@@ -369,7 +369,7 @@ struct DevelopmentPanel: View {
                        job.canRequestReview || (job.incoming && job.pendingPRReview != nil) {
                         let draft = PRReviewDraft(job:job,binding:binding)
                         Button(draft.title + "…") { prDraft = draft }
-                            .disabled(peer.invites.pending || peer.syncConflicts.contains(job.id) || peer.waking == job.id)
+                            .disabled(peer.invites.pending || peer.syncBlocksEdits(job.id) || peer.waking == job.id)
                     }
                 }
                 PRReviewHistory(job:job)
@@ -497,7 +497,9 @@ struct DevelopmentPanel: View {
                             }
                             Text(verbatim:job.text).fixedSize(horizontal:false,vertical:true)
                             if item.sync == .pending {
-                                Text("已保存到本机，等待对端确认。").foregroundStyle(.secondary)
+                                Text(item.replaying
+                                     ? "正在补发已恢复的记录。对端确认前暂停更新此单。"
+                                     : "已保存到本机，等待对端确认。").foregroundStyle(.secondary)
                             }
                             if item.execution == .needsReview && !job.incoming {
                                 Text("已恢复记录。最近进度不能证明对端仍在执行。").font(.callout)
@@ -513,14 +515,16 @@ struct DevelopmentPanel: View {
                             if let note = peer.wakeNotes[job.id], job.state == .claimed || job.state == .approved {
                                 Text(verbatim:note).font(.callout).foregroundStyle(.secondary)
                             }
-                            if job.incoming && job.state == .pending && !job.isCodeup { inspection(job) }
+                            if job.incoming && job.state == .pending && !job.isCodeup && !peer.syncBlocksEdits(job.id) {
+                                inspection(job)
+                            }
                             HStack {
                                 if job.isCodeup && (!peer.supportsCodeup || peer.lifecycleBinding == nil) {
                                     Text("请双方升级并恢复同一可信主题后处理 Codeup 开发单。").foregroundStyle(.secondary)
                                 } else if peer.waking == job.id {
                                     ProgressView().controlSize(.small)
                                     Button("停止会话") { peer.stopWake() }
-                                } else if job.incoming {
+                                } else if job.incoming && !peer.syncBlocksEdits(job.id) {
                                     if job.state == .pending || job.state == .approved {
                                         Button("拒绝") { decide(job,approve:false) }.disabled(inspecting == job.id)
                                     }
@@ -538,9 +542,9 @@ struct DevelopmentPanel: View {
                                     if job.state == .approved || job.state == .claimed {
                                         Button(job.state == .approved ? "复制领取指令" : "复制继续指令") { copyInstruction(job) }
                                     }
-                                } else if peer.supportsDevelopment {
+                                } else if !job.incoming && peer.supportsDevelopment {
                                     Button("刷新状态") { send("dev_status",["taskId":job.id.uuidString]) }.disabled(peer.invites.pending || waiting)
-                                    if job.state == .sending {
+                                    if job.state == .sending && !peer.syncBlocksEdits(job.id) {
                                         Button("按原 ID 重试") {
                                             send("dev_submit",["taskId":job.id.uuidString,"repository":job.repository,"text":job.text])
                                         }.disabled(peer.invites.pending || waiting)
@@ -598,7 +602,7 @@ private struct HelpReview: View {
     }
 
     var body: some View {
-        let stale = peer.lifecycleBinding != binding || !peer.jobs.contains(job) || peer.syncConflicts.contains(job.id)
+        let stale = peer.lifecycleBinding != binding || !peer.jobs.contains(job) || peer.syncBlocksEdits(job.id)
         VStack(alignment:.leading,spacing:10) {
             Text("可手写建议，或只把这条求助交给本机 Codex。起草占用 1 次接单次数及本机模型额度，每条限一次，失败不重试。草稿须本人核对后发送。")
                 .font(.callout).fixedSize(horizontal:false,vertical:true)

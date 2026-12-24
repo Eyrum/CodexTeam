@@ -68,6 +68,14 @@ import Network
 
     static func main() async throws {
         guard ProcessInfo.processInfo.environment["TEAM_BOX"] != nil else { throw Problem("Missing test inbox") }
+        if CommandLine.arguments.dropFirst().first == "--test-restore" {
+            do { try await checkRestore() }
+            catch {
+                print("FAIL trusted restore · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--test-plan-blocks" {
             do { try await checkPlans(mode:.enforce) }
             catch {
@@ -104,6 +112,7 @@ import Network
         try await checkIntake()
         try await checkQuota()
         try await checkSync(TestKeyStore(), TestKeyStore())
+        try await checkRestore()
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
         try await checkCodeup()
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""

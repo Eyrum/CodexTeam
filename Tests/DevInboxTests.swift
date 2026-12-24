@@ -50,6 +50,15 @@ func testDevInbox() throws {
         precondition(row.matchesSearch("ORG/pro") && row.matchesSearch("  "))
         precondition(!row.matchesSearch("private fixture"))
     }
+    let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
+        (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
+    ]
+    for (sync, ready, expected) in replayCases {
+        let restored = Item(job:approved,sync:sync,execution:nil,waking:false,lifecycleReady:ready,replaying:true)
+        precondition(restored.attention == expected && restored.matches(.sync))
+        precondition(restored.summary["replaying"] == (sync == .pending ? "true" : nil))
+    }
+    precondition(item(approved,.pending).attention == .claim && item(approved,.pending).summary["replaying"] == nil)
     let summary = item(closed,.conflict).summary
     precondition(summary == ["taskId":original.id.uuidString,"repository":"org/Project","direction":"outgoing",
                             "state":"completed","closed":"true","accepted":"true","cancelRequested":"true",

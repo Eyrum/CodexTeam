@@ -105,7 +105,7 @@ struct PRReviewEditor: View {
     }
 
     var body: some View {
-        let stale = peer.lifecycleBinding != draft.binding || !peer.jobs.contains(job) || peer.syncConflicts.contains(job.id)
+        let stale = peer.lifecycleBinding != draft.binding || !peer.jobs.contains(job) || peer.syncBlocksEdits(job.id)
         let needsFix = job.incoming && repair
         let canSend = !stale && !peer.invites.pending && DevLifecycle.validText(note)
             && (!needsFix || (DevJob.validSHA(sha) && DevLifecycle.validText(tests)))
