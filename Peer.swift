@@ -145,12 +145,16 @@ struct RuntimeInfo: Encodable, Equatable {
     }
     @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
-    @Published private(set) var syncConflicts = Set<UUID>()
+    // Rejected local revisions stay in the outbox for retry on rebind.
+    // Conflicting incoming snapshots need an independent durable marker.
+    @Published private var rejectedSync = Set<UUID>()
+    @Published private var inboundConflicts = Set<UUID>()
+    var syncConflicts: Set<UUID> { inboundConflicts.union(rejectedSync) }
     // A pending revision loaded from disk could be an old backup. Do not
     // replace it until the other device acknowledges this exact replay.
     private var replaying = Set<UUID>()
     func syncBlocksEdits(_ id: UUID) -> Bool {
-        syncConflicts.contains(id) || replaying.contains(id)
+        inboundConflicts.contains(id) || rejectedSync.contains(id) || replaying.contains(id)
     }
 
     private func checkEdits(_ id: UUID) throws {
@@ -404,10 +408,12 @@ struct RuntimeInfo: Encodable, Equatable {
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
             let loadedJobs = try store.jobs(in:key)
             let pending = try store.pendingJobs(in:key)
+            let conflicts = try store.inboundConflicts(in:key)
             let alias = trustedMode ? try store.alias(for:deviceID) : ""
             if trustedMode { try store.remember(selection, for: deviceID) }
             resetSync(.rebound)
             memberAlias = alias
+            inboundConflicts = conflicts
             replaying = Set(pending.keys)
             pendingSync = pending
             if supportsSync {
@@ -1108,8 +1114,9 @@ struct RuntimeInfo: Encodable, Equatable {
 extension Peer {
     var inbox: [DevInboxItem] {
         let running = runningJob
+        let conflicts = syncConflicts
         return jobs.map { job in
-            let sync: DevInboxItem.Sync? = syncConflicts.contains(job.id) ? .conflict :
+            let sync: DevInboxItem.Sync? = conflicts.contains(job.id) ? .conflict :
                 (pendingSync[job.id] != nil ? .pending : nil)
             let execution: DevInboxItem.Execution? = running == job.id ? .running :
                 (needsReview.contains(job.id) ? .needsReview : nil)
@@ -1127,7 +1134,8 @@ extension Peer {
         syncQueue = DevSync()
         replaying.removeAll()
         pendingSync = [:]
-        syncConflicts = []
+        rejectedSync = []
+        inboundConflicts = []
         needsReview = []
     }
 
@@ -1172,14 +1180,21 @@ extension Peer {
                                               : current.mirroring(snapshot, supportsLifecycle:supportsLifecycle,
                                                                   supportsClarification:supportsClarification, supportsHelp:supportsHelp,
                                                                   supportsPRReview:supportsPRReview, supportsCodeup:supportsCodeup)) else {
-                if jobs.contains(where: { $0.id == snapshot.id && $0.incoming == review }) { syncConflicts.insert(snapshot.id) }
+                if jobs.contains(where: { $0.id == snapshot.id && $0.incoming == review }) {
+                    inboundConflicts.insert(snapshot.id)
+                    do { try db.recordInboundConflict(snapshot.id,in:scope) }
+                    catch {
+                        // Leave the peer's attempt outstanding so it will retry.
+                        record("同步冲突未能保存，请检查历史库并保留双方记录。")
+                        return
+                    }
+                }
                 response.kind = "dev_sync_conflict"
                 send(response)
                 return
             }
-            do { try save(updated) } catch { return }
+            do { try save(updated,validatedInbound:true) } catch { return }
             if !review && updated.state == .claimed && msg.syncNeedsReview == true { needsReview.insert(current.id) }
-            if pendingSync[current.id] == nil { syncConflicts.remove(current.id) }
             send(response)
         case "dev_sync_ack", "dev_sync_conflict":
             guard msg.topic == topic, msg.syncBinding == bindingID, let id = UUID(uuidString:msg.text),
@@ -1187,12 +1202,12 @@ extension Peer {
             let attempt = DevSync.Attempt(taskID:id,revision:revision,id:msg.id)
             guard syncQueue.matches(attempt) else { return }
             if msg.kind == "dev_sync_conflict" {
-                syncConflicts.insert(id)
+                rejectedSync.insert(id)
             } else {
                 guard (try? db.acknowledge(id,revision:revision,in:scope)) == true else { return }
                 replaying.remove(id)
                 pendingSync.removeValue(forKey:id)
-                syncConflicts.remove(id)
+                rejectedSync.remove(id)
             }
             _ = syncQueue.acknowledge(attempt)
         default: break
@@ -1218,21 +1233,27 @@ extension Peer {
         return item
     }
 
-    private func save(_ item: DevJob, enqueue: Bool = false) throws {
+    private func save(_ item: DevJob, enqueue: Bool = false, validatedInbound: Bool = false) throws {
         guard let db, let scope else { throw Problem("请绑定共享主题") }
-        if enqueue { try checkEdits(item.id) }
+        let receivedConflict = inboundConflicts.contains(item.id)
+        if enqueue || (receivedConflict && !validatedInbound) { try checkEdits(item.id) }
         let old = jobs.first { $0.id == item.id }
-        if old == item { return }
+        if old == item && !receivedConflict { return }
         let revision = supportsSync && enqueue ? UUID() : nil
-        do { try db.saveJob(item, replacing:old, in:scope, pending:revision) }
-        catch {
+        do {
+            if receivedConflict, let old {
+                try db.reconcileInbound(item,replacing:old,in:scope)
+                inboundConflicts.remove(item.id)
+            } else {
+                try db.saveJob(item, replacing:old, in:scope, pending:revision)
+            }
+        } catch {
             jobs = try db.jobs(in:scope)
             throw error
         }
         if prReminder?.task == item.id { prReminder = nil }
         // A clarification is not evidence that an interrupted session resumed.
         if old?.state != item.state || old?.progress != item.progress { needsReview.remove(item.id) }
-        if revision != nil || pendingSync[item.id] == nil { syncConflicts.remove(item.id) }
         if let revision {
             pendingSync[item.id] = revision
             syncQueue.enqueue(taskID:item.id,revision:revision)
@@ -1516,6 +1537,9 @@ extension Peer {
                                  reply: @escaping (Bool,String) -> Void) throws {
         let request = Packet(id:id,kind:offer ? "dev_offer":"dev_query",
                              text:offer ? try item.json() : item.id.uuidString,topic:topic)
+        // Only a fresh status check on the same trusted binding may reconcile.
+        // A legacy peer might not echo the complete progress.
+        let check = !offer && supportsProgress && inboundConflicts.contains(item.id) ? lifecycleBinding : nil
         pending[id] = { [weak self] ok, text in
             guard let self, ok, self.topic == topic else {
                 reply(false,"taskId=\(item.id) · \(text)")
@@ -1528,7 +1552,7 @@ extension Peer {
                                                             supportsLifecycle:self.supportsLifecycle, supportsClarification:self.supportsClarification,
                                                             supportsHelp:self.supportsHelp, supportsPRReview:self.supportsPRReview,
                                                             supportsCodeup:self.supportsCodeup)
-                try self.save(updated)
+                try self.save(updated,validatedInbound:check != nil && check == self.lifecycleBinding)
                 reply(true,try self.pendingSync[updated.id] == nil ? updated.json() : updated.queuedJSON())
             } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
         }

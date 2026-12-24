@@ -13,6 +13,7 @@ import time
 
 DATABASE = "events.sqlite"
 MANIFEST = "snapshot.json"
+INBOUND = "development_inbound_conflict"
 TABLES = {
     "e": ("s", "i", "j", "p"),
     "development": ("s", "i", "j"),
@@ -43,9 +44,15 @@ def check_schema(db):
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("仅支持版本 1 的历史库，未转换数据")
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    for name, expected in TABLES.items():
+    # Builds through 38 have no inbound markers. Keep their original manifest
+    # counts intact so existing backups still verify without modification.
+    schema = TABLES.copy()
+    if INBOUND in tables:
+        schema[INBOUND] = ("s", "i")
+    for name, expected in schema.items():
         if name not in tables or tuple(row[1] for row in db.execute(f"PRAGMA table_info({name})")) != expected:
             raise ValueError("历史库表结构不匹配")
+    return schema
 
 
 def check_plans(db):
@@ -85,7 +92,7 @@ def describe(path):
     # Only sealed, single-file copies are opened immutable. A source may have
     # committed transactions in WAL and must always use SQLite's normal reader.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        check_schema(db)
+        schema = check_schema(db)
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
         if db.execute("""SELECT 1 FROM development_pending p
@@ -93,7 +100,11 @@ def describe(path):
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
             raise ValueError("待同步记录缺少原单")
         check_plans(db)
-        counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in TABLES}
+        if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
+                                              LEFT JOIN development d ON d.s=c.s AND d.i=c.i
+                                              WHERE d.i IS NULL LIMIT 1""").fetchone():
+            raise ValueError("接收冲突记录缺少原单")
+        counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in schema}
         counts["unconfirmed"] = db.execute("SELECT count(*) FROM e WHERE p=1").fetchone()[0]
     return dict(format=1, schema=1, sha256=digest(path), counts=counts)
 
@@ -186,6 +197,7 @@ def main(args=None):
         sys.exit("未通过 · 请检查文件权限、空间和数据库状态，勿使用未完成的副本")
     counts = result["counts"]
     print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
+          f" · 接收冲突 {counts.get(INBOUND, '旧库未记录')}"
           f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts['dev_plan']}"
           f" · 分工单 {counts['dev_child']} · 交接 {counts['dev_handoff']} · SHA-256 {result['sha256']}")
 

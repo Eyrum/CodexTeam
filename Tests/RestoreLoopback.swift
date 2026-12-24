@@ -19,14 +19,17 @@ extension InviteLoopback {
         let copy = dir.appendingPathComponent("backup")
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let store = TestKeyStore(key:key)
-        let owner = Peer(store:TestKeyStore(key:key),historyURL:dir.appendingPathComponent("owner.sqlite"))
+        let ownerStore = TestKeyStore(key:key)
+        let ownerURL = dir.appendingPathComponent("owner.sqlite")
+        var owner = Peer(store:ownerStore,historyURL:ownerURL)
         var worker = Peer(store:store,historyURL:source)
         owner.testing = true
         worker.testing = true
         defer { worker.stop(); owner.stop() }
         let topic = try Topic("recovery","progress")
         let scope = topic.scope(key:key)
-        let task = UUID(), control = UUID()
+        let task: UUID, control = UUID()
+        let plan = try DevPlan(title:"conflict recovery",topic:topic)
         let repo = "fixture/project"
 
         func call(_ peer: Peer, _ name: String, _ id: UUID, _ args: [String:String]) async throws -> DevJob {
@@ -81,8 +84,15 @@ extension InviteLoopback {
         try worker.bind(topic)
         try await waitFor("initial") { owner.lifecycleBinding != nil && worker.lifecycleBinding != nil }
         worker.setIntake(.development,enabled:true,version:worker.intakeVersion)
+        try owner.historyStore().createPlan(plan)
+        guard let target = owner.planTarget else { throw Problem("缺少分工连接") }
+        var delivered = false
+        try owner.assign(to:target,plan:plan,repository:repo,text:"restore") { ok,_ in delivered = ok }
+        try await waitFor("assigned") { delivered }
+        guard let assigned = owner.jobs.first else { throw Problem("缺少分工原单") }
+        task = assigned.id
+        _ = try await call(owner,"dev_submit",control,["repository":repo,"text":"restore"])
         for id in [task,control] {
-            _ = try await call(owner,"dev_submit",id,["repository":repo,"text":"restore"])
             try worker.decide(worker.jobs.first { $0.id == id }!,approve:true)
             _ = try await call(worker,"dev_claim",id,["repository":repo])
         }
@@ -110,8 +120,24 @@ extension InviteLoopback {
         }
         let newer = try await call(worker,"dev_progress",task,["phase":"testing","message":"confirmed"])
         try await waitFor("newer") { worker.pendingSync.isEmpty }
+        func decide(_ node: Peer, _ action: DevLifecycle.Action) throws {
+            guard let item = node.jobs.first(where:{ $0.id == task }), let binding = node.lifecycleBinding else {
+                throw Problem("未恢复原单和连接")
+            }
+            try node.confirmLifecycle(action,job:item,binding:binding,note:"fixture")
+        }
+        func progress(_ db: HistoryStore) throws -> DevPlan.Progress {
+            .init(children:try db.children(of:plan),conflicts:[])
+        }
+        try decide(worker,.complete)
+        try await waitFor("complete") { worker.pendingSync.isEmpty }
+        try decide(owner,.accept)
+        try await waitFor("accepted") { owner.pendingSync.isEmpty }
+        try decide(owner,.close)
+        try await waitFor("closed") { owner.pendingSync.isEmpty }
         guard newer.progress?.seq == 2, let latest = owner.jobs.first(where:{ $0.id == task }),
-              latest.progress == newer.progress else { throw Problem("新进度未确认") }
+              latest.progress == newer.progress, latest.closed == true,
+              try progress(owner.historyStore()).accepted == 1 else { throw Problem("新进度或关闭未确认") }
 
         try await resume("stale",revision:revision)
         try await waitFor("conflict") { worker.syncConflicts.contains(task) && owner.syncConflicts.contains(task) }
@@ -126,6 +152,17 @@ extension InviteLoopback {
         for node in [owner,worker] {
             guard node.inbox.first(where:{ $0.id == task })?.sync == .conflict else { throw Problem("缺少冲突提示") }
         }
+        guard owner.pendingSync.isEmpty else { throw Problem("接收方不应有待发版本") }
+        try owner.bind(topic)
+        guard owner.syncConflicts == [task], owner.syncBlocksEdits(task), !owner.syncBlocksEdits(control) else {
+            throw Problem("无待发版本的接收方重绑后丢失冲突")
+        }
+        try await waitFor("owner rebind") { owner.lifecycleBinding != nil && worker.lifecycleBinding != nil }
+        do {
+            _ = try await call(owner,"dev_status",task,[:])
+            throw Problem("刷新时接受了过期进度")
+        } catch let error as Problem where error.localizedDescription.contains("开发单进度冲突") {}
+        guard owner.syncConflicts == [task] else { throw Problem("旧记录清除了冲突") }
         let changed = ["phase":"testing","message":"stale"]
         try reject("dev_progress",changed,"同步冲突后")
         try reject("dev_block",["text":"stale"],"同步冲突后")
@@ -146,5 +183,52 @@ extension InviteLoopback {
         }
         try unchanged()
         print("PASS trusted restore · \(task.uuidString.prefix(8)) · offline 1, replay twice, confirmed 2, stale conflict, rebind and independent work")
+
+        // No live Peer can supply a warning here. The coordinator has no
+        // outgoing revision and the correct worker has nothing left to replay.
+        owner.stop()
+        worker.stop()
+        func disputed(_ db: HistoryStore) throws {
+            let state = try progress(db)
+            guard state.accepted == 0, state.total == 1, state.pendingCount == 0, state.exceptions == 1,
+                  state.children.first?.conflict == true, try db.pendingJobs(in:scope).isEmpty else {
+                throw Problem("离线分工表误计冲突单")
+            }
+            do {
+                try db.setArchived(true,plan:plan)
+                throw Problem("冲突未解除时允许归档")
+            } catch let error as Problem where error.localizedDescription == "请先核对同步冲突" {}
+        }
+        try disputed(HistoryStore(url:ownerURL))
+        let saved = dir.appendingPathComponent("owner-copy")
+        let reopened = dir.appendingPathComponent("owner-restored")
+        try runSnapshot("create",ownerURL,saved)
+        try runSnapshot("restore",saved,reopened)
+        let url = reopened.appendingPathComponent("events.sqlite")
+        let db = try HistoryStore(url:url)
+        try disputed(db)
+        owner = Peer(store:ownerStore,historyURL:url)
+        worker = Peer(store:store,historyURL:dir.appendingPathComponent("duplicate/events.sqlite"))
+        owner.testing = true
+        worker.testing = true
+        try await owner.hostTrusted("127.0.0.1")
+        try await wait("reopened owner") { !owner.trustedAddress.isEmpty }
+        try await worker.joinTrusted(owner.trustedAddress)
+        try await waitFor("reopened") { owner.lifecycleBinding != nil && worker.lifecycleBinding != nil }
+        guard owner.syncConflicts == [task], worker.syncConflicts.isEmpty, worker.pendingSync.isEmpty,
+              owner.removalImpact?.unsynced == 1, owner.inbox.first(where:{ $0.id == task })?.sync == .conflict
+        else { throw Problem("重启后冲突状态不匹配") }
+        try owner.bind(nil)
+        try owner.bind(Topic("recovery","other"))
+        guard owner.jobs.isEmpty, owner.syncConflicts.isEmpty else { throw Problem("冲突跨主题显示") }
+        try owner.bind(nil)
+        try owner.bind(topic)
+        try await waitFor("original scope") { owner.lifecycleBinding != nil && worker.lifecycleBinding != nil }
+        guard owner.syncConflicts == [task], try await call(owner,"dev_status",task,[:]) == latest,
+              owner.syncConflicts.isEmpty, try progress(HistoryStore(url:url)).accepted == 1,
+              try db.pendingJobs(in:scope).isEmpty else { throw Problem("原设备核对后未恢复验收") }
+        try db.setArchived(true,plan:plan)
+        try disputed(HistoryStore(url:ownerURL))
+        print("PASS inbound conflict · \(task.uuidString.prefix(8)) · no outbox · rebind, offline, backup, restart, scope · accepted 1 → 0 → 1")
     }
 }

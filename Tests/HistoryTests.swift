@@ -148,8 +148,28 @@ private func testPlanHistory(_ url: URL) throws {
     precondition(waiting.pendingCount == 1 && waiting.stage(chain.current) == .syncing)
     precondition(waiting.stage(chain.history[0]) == .syncing && waiting.stage(chain.history[1]) == .replacing)
     precondition(waiting.reminder(for:chain.current,connected:true,archived:false) == .checkHistory)
+    // The same ID can exist in a different device's development partition.
+    let other = "different-device"
+    try db.saveJob(first.job,in:other)
+    for _ in 0..<2 { try db.recordInboundConflict(first.id,in:first.scope) }
+    let both = try snapshot()
+    precondition(both.pendingCount == 1 && both.stage(chain.current) == .conflict)
     let cleared = try db.acknowledge(first.id,revision:revision,in:first.scope)
     precondition(cleared)
+    let received = try snapshot()
+    guard received.pendingCount == 0, received.stage(chain.current) == .conflict,
+          received.stage(chain.history[0]) == .conflict, received.canHandOff(independent),
+          try db.inboundConflicts(in:first.scope) == [first.id], try db.inboundConflicts(in:other).isEmpty,
+          (try? db.recordInboundConflict(UUID(),in:first.scope)) == nil,
+          (try? db.saveJob(first.job,replacing:first.job,in:first.scope,pending:UUID())) == nil else {
+        throw Problem("接收冲突被回执清除或影响其他分区")
+    }
+    let stale = try DevJob(request:["taskId":first.id.uuidString,"text":"stale","repository":"org/test"])
+    guard (try? db.reconcileInbound(stale,replacing:stale,in:first.scope)) == nil,
+          try db.inboundConflicts(in:first.scope) == [first.id] else { throw Problem("旧核对覆盖了冲突记录") }
+    try db.reconcileInbound(first.job,replacing:first.job,in:first.scope)
+    guard try snapshot().children == before.children else { throw Problem("核对后交接历史变化") }
+    print("PASS inbound history · duplicate, independent ACK, stale check, device scope and handoff")
     let claimed = try last.received().changing("approve").changing("dev_claim",["repository":last.repository])
     let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"question")
     let asking = try last.mirroring(question,supportsLifecycle:true,supportsClarification:true)

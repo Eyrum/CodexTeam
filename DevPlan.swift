@@ -45,6 +45,7 @@ struct DevPlan: Codable, Equatable, Identifiable {
         let id: UUID
         let job: DevJob
         let pending: Bool
+        let conflict: Bool
         let previous: UUID?
         let successor: UUID?
 
@@ -52,7 +53,7 @@ struct DevPlan: Codable, Equatable, Identifiable {
             job.closed == true && job.accepted != true && [.cancelled,.rejected,.blocked].contains(job.state)
         }
 
-        var canHandOff: Bool { successor == nil && !pending && closedWithoutDelivery }
+        var canHandOff: Bool { successor == nil && !pending && !conflict && closedWithoutDelivery }
 
         func matches(_ target: Target?) -> Bool {
             target?.member == member && target?.scope == scope
@@ -115,12 +116,12 @@ struct DevPlan: Codable, Equatable, Identifiable {
             chains = groups
             // An acknowledged successor cannot settle a disputed predecessor.
             // Keep each historical row's own status for locating the problem.
-            var disputed = conflicts
+            var disputed = conflicts.union(children.filter(\.conflict).map(\.id))
             var waiting = Set(children.filter(\.pending).map(\.id))
             var unsettled = Set<UUID>()
             for chain in groups where !chain.history.isEmpty {
                 let id = chain.current.id
-                if chain.history.contains(where:{ conflicts.contains($0.id) }) {
+                if chain.history.contains(where:{ disputed.contains($0.id) }) {
                     disputed.insert(id)
                     unsettled.insert(id)
                 }

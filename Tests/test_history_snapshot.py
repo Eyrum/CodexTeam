@@ -45,6 +45,8 @@ class HistorySnapshotTests(unittest.TestCase):
         for value in ("private-payload", "private-alias", str(self.source)):
             self.assertNotIn(value, manifest + out.getvalue())
         counts = json.loads(manifest)["counts"]
+        self.assertNotIn(snapshot.INBOUND, counts)
+        self.assertIn("接收冲突 旧库未记录", out.getvalue())
         self.assertEqual((counts["development"], counts["development_pending"], counts["unconfirmed"]), (1, 1, 1))
         with closing(sqlite3.connect(self.destination / "events.sqlite")) as db:
             self.assertEqual(db.execute("SELECT r FROM development_pending").fetchall(), [("revision",)])
@@ -53,6 +55,25 @@ class HistorySnapshotTests(unittest.TestCase):
         for path in (self.copy, self.destination, self.copy / "snapshot.json",
                      self.copy / "events.sqlite", self.destination / "events.sqlite"):
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_inbound_conflict_without_outbox(self):
+        self.db.execute("DELETE FROM development_pending")
+        self.db.execute("CREATE TABLE development_inbound_conflict(s,i,PRIMARY KEY(s,i))")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope','task')")
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        self.assertEqual(saved["counts"][snapshot.INBOUND], 1)
+        self.assertEqual(saved["counts"]["development_pending"], 0)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM development_inbound_conflict").fetchall(), [("scope", "task")])
+        self.db.execute("UPDATE development_inbound_conflict SET s='other'")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "接收冲突记录缺少原单"):
+            snapshot.backup(self.source, self.root / "orphan")
+        self.db.execute("ALTER TABLE development_inbound_conflict ADD COLUMN invalid")
+        with self.assertRaisesRegex(ValueError, "表结构"):
+            snapshot.backup(self.source, self.root / "invalid")
 
     def test_existing_directories_never_overwritten(self):
         saved = snapshot.backup(self.source, self.copy)

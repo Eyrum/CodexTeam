@@ -30,6 +30,8 @@ final class HistoryStore {
                 PRIMARY KEY(s,i));
             CREATE TABLE IF NOT EXISTS development_pending(s TEXT NOT NULL,i TEXT NOT NULL,r TEXT NOT NULL,
                 PRIMARY KEY(s,i));
+            CREATE TABLE IF NOT EXISTS development_inbound_conflict(s TEXT NOT NULL,i TEXT NOT NULL,
+                PRIMARY KEY(s,i));
             CREATE TABLE IF NOT EXISTS help_draft_attempt(s TEXT NOT NULL,i TEXT NOT NULL,q TEXT NOT NULL,
                 PRIMARY KEY(s,i,q));
             CREATE TABLE IF NOT EXISTS remembered_topic(device TEXT PRIMARY KEY,j TEXT NOT NULL);
@@ -135,9 +137,11 @@ final class HistoryStore {
         let result = try rows("""
             SELECT json_object('member',c.member,'scope',c.s,'id',c.i,'job',json(d.j),
                 'previous',before.previous,'successor',after.successor,
+                'conflict',json(CASE WHEN f.i IS NULL THEN 'false' ELSE 'true' END),
                 'pending',json(CASE WHEN p.i IS NULL THEN 'false' ELSE 'true' END))
             FROM dev_child c LEFT JOIN development d ON d.s=c.s AND d.i=c.i
             LEFT JOIN development_pending p ON p.s=c.s AND p.i=c.i
+            LEFT JOIN development_inbound_conflict f ON f.s=c.s AND f.i=c.i
             LEFT JOIN dev_handoff before ON before.successor=c.i
             LEFT JOIN dev_handoff after ON after.previous=c.i
             WHERE c.parent=? ORDER BY c.rowid
@@ -168,7 +172,7 @@ final class HistoryStore {
         return result
     }
 
-    private func planTransaction<T>(_ body: () throws -> T) throws -> T {
+    private func transaction<T>(_ body: () throws -> T) throws -> T {
         _ = try run("BEGIN IMMEDIATE", [])
         do {
             let value = try body()
@@ -189,14 +193,16 @@ final class HistoryStore {
         try checkPlan(plan)
         guard archive != plan.archived else { throw Problem("请重新核对归档状态") }
         if archive {
-            guard try children(of:plan).allSatisfy({ $0.job.closed == true && !$0.pending })
+            let records = try children(of:plan)
+            guard !records.contains(where:\.conflict) else { throw Problem("请先核对同步冲突") }
+            guard records.allSatisfy({ $0.job.closed == true && !$0.pending })
             else { throw Problem("请先关闭所有开发单并等待回执") }
         }
     }
 
     @discardableResult
     func setArchived(_ archive: Bool, plan: DevPlan) throws -> DevPlan {
-        try planTransaction {
+        try transaction {
             try checkArchive(plan,archive:archive)
             let updated = plan.settingArchive(archive)
             let json = String(decoding:try JSONEncoder().encode(updated),as:UTF8.self)
@@ -232,7 +238,7 @@ final class HistoryStore {
     func addChild(_ job: DevJob, to plan: DevPlan, target: DevPlan.Target,
                   replacing source: DevPlan.Child? = nil) throws {
         guard !job.incoming, job.state == .sending else { throw Problem("只可分派新开发单") }
-        try planTransaction {
+        try transaction {
             try checkAssignment(plan,target:target,replacing:source)
             try writeJob(job,replacing:nil,in:target.scope)
             _ = try run("INSERT INTO dev_child VALUES(?,?,?,?)",
@@ -268,6 +274,30 @@ final class HistoryStore {
         }
     }
 
+    // A rejected incoming snapshot need not have a local outbox entry.
+    // Never store the rejected payload or clear this flag on an outgoing ACK.
+    func recordInboundConflict(_ id: UUID, in scope: String) throws {
+        _ = try run("""
+            INSERT OR REPLACE INTO development_inbound_conflict
+            SELECT s,i FROM development WHERE s=? AND i=?
+            """, [scope,id.uuidString])
+        guard sqlite3_changes(db) == 1 else { throw Problem("找不到发生冲突的原单") }
+    }
+
+    func inboundConflicts(in scope: String) throws -> Set<UUID> {
+        Set(try rows("SELECT json_quote(i) FROM development_inbound_conflict WHERE s=?", [scope], UUID.self))
+    }
+
+    // Recheck the original even for an identical replay, then commit the
+    // validated update and the removal of its conflict together.
+    func reconcileInbound(_ job: DevJob, replacing previous: DevJob, in scope: String) throws {
+        try transaction {
+            guard job.id == previous.id else { throw Problem("开发单与原单不匹配") }
+            try writeJob(job,replacing:previous,in:scope)
+            _ = try run("DELETE FROM development_inbound_conflict WHERE s=? AND i=?", [scope,job.id.uuidString])
+        }
+    }
+
     func pendingJobs(in scope: String) throws -> [UUID:UUID] {
         struct Entry: Decodable { let task: UUID; let revision: UUID }
         let entries = try rows("SELECT json_object('task',i,'revision',r) FROM development_pending WHERE s=? ORDER BY rowid",
@@ -286,15 +316,12 @@ final class HistoryStore {
     func saveJob(_ job: DevJob, replacing previous: DevJob? = nil, in scope: String, pending: UUID? = nil) throws {
         guard let pending else { return try writeJob(job, replacing:previous, in:scope) }
         guard job.incoming || job.hasReview else { throw Problem("仅可补发执行结果或发单端决定") }
-        _ = try run("BEGIN IMMEDIATE", [])
-        do {
+        try transaction {
+            guard try rows("SELECT 1 FROM development_inbound_conflict WHERE s=? AND i=?",
+                           [scope,job.id.uuidString],Int.self).isEmpty else { throw Problem("开发单同步冲突，请先核对原单") }
             try writeJob(job, replacing:previous, in:scope)
             _ = try run("INSERT OR REPLACE INTO development_pending VALUES(?,?,?)",
                         [scope,job.id.uuidString,pending.uuidString])
-            _ = try run("COMMIT", [])
-        } catch {
-            _ = try? run("ROLLBACK", [])
-            throw error
         }
     }
 
