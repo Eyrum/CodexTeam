@@ -21,6 +21,8 @@ struct DevelopmentPanel: View {
     @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
     @State private var wakePlan: ProjectWake?
     @State private var decision: Decision?
+    @State private var resend: SavedDecision?
+    @State private var checkedResend = false
     @State private var clarification: ClarificationDraft?
     @State private var prDraft: PRReviewDraft?
     @State private var note = ""
@@ -35,6 +37,12 @@ struct DevelopmentPanel: View {
             if job.helpToReview != nil { return "处理求助" }
             return job.incoming ? "澄清需求" : "回复问题"
         }
+    }
+
+    private struct SavedDecision: Identifiable {
+        let id = UUID()
+        let job: DevJob
+        let target: DevPlan.Target
     }
 
     private struct Decision: Identifiable {
@@ -245,6 +253,12 @@ struct DevelopmentPanel: View {
                         Button(item.title + "…") { note = ""; decision = item }
                     }
                 }
+                if job.canResendDecision, let target = peer.planTarget, target.topic == topic {
+                    Button("重发原决定…") {
+                        checkedResend = false
+                        resend = SavedDecision(job:job,target:target)
+                    }.disabled(peer.pendingSync[job.id] != nil || waiting)
+                }
             }.disabled(peer.syncBlocksEdits(job.id) || inspecting == job.id || peer.invites.pending)
         }
     }
@@ -311,6 +325,7 @@ struct DevelopmentPanel: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:8) {
                     Text(verbatim:job.text)
+                    progress(job)
                     clarificationHistory(job)
                 }.fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
             }.frame(maxHeight:175).defaultScrollAnchor(.bottom)
@@ -400,10 +415,8 @@ struct DevelopmentPanel: View {
         }
     }
 
-    private func confirmDecision(_ item: Decision) -> some View {
-        let job = item.job
-        return VStack(alignment:.leading,spacing:12) {
-            Text(item.title).font(.title2.bold())
+    private func decisionDetails(_ job: DevJob) -> some View {
+        VStack(alignment:.leading,spacing:8) {
             Text(verbatim:topic.projectId + " / " + topic.conversationId + " · " + job.repository)
             Text(job.id.uuidString).font(.caption.monospaced())
             ScrollView {
@@ -416,6 +429,44 @@ struct DevelopmentPanel: View {
                     PRReviewHistory(job:job)
                 }.frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true)
             }.frame(maxHeight:180)
+        }
+    }
+
+    private func confirmResend(_ item: SavedDecision) -> some View {
+        let job = item.job
+        let stale = peer.planTarget != item.target || !peer.jobs.contains(job)
+            || peer.pendingSync[job.id] != nil || peer.syncBlocksEdits(job.id) || !peer.supports(job)
+        let result = job.accepted == true ? (job.closed == true ? "已验收并关闭" : "已验收") : "已关闭，未验收"
+        return VStack(alignment:.leading,spacing:12) {
+            Text("重发原决定").font(.title2.bold())
+            Text(verbatim:item.target.label + " · " + job.stateLabel + " · " + result).bold()
+            decisionDetails(job)
+            Text("将原单、交付记录和已保存的决定再次发给该成员。等待回执期间暂停更新本单。结果不一致时双方保留原记录。")
+                .fixedSize(horizontal:false,vertical:true)
+            if stale {
+                Text("成员、原单或同步状态已变化，请返回后重新核对。").foregroundStyle(.orange)
+            } else {
+                Toggle("已与原成员核对单号、结果和决定",isOn:$checkedResend)
+            }
+            HStack {
+                Spacer()
+                Button("返回") { resend = nil }.keyboardShortcut(.cancelAction)
+                Button("确认重发") {
+                    do {
+                        try peer.resendDecision(job,to:item.target)
+                        message = "已排队重发原决定，请核对本单回执。"
+                    } catch { message = error.localizedDescription }
+                    resend = nil
+                }.buttonStyle(.borderedProminent).disabled(stale || !checkedResend)
+            }
+        }.textSelection(.enabled).padding(20).frame(width:520)
+    }
+
+    private func confirmDecision(_ item: Decision) -> some View {
+        let job = item.job
+        return VStack(alignment:.leading,spacing:12) {
+            Text(item.title).font(.title2.bold())
+            decisionDetails(job)
             switch item.action {
             case .complete: Text("仅用于无需提交 \(job.deliveryName) 的工作。请先确认执行已结束，完成后不能继续上报。")
             case .cancel: Text("请先核实所有会话已停止。取消不可撤销，不会清理文件或撤销提交。")
@@ -498,7 +549,7 @@ struct DevelopmentPanel: View {
                             Text(verbatim:job.text).fixedSize(horizontal:false,vertical:true)
                             if item.sync == .pending {
                                 Text(item.replaying
-                                     ? "正在补发已恢复的记录。对端确认前暂停更新此单。"
+                                     ? "正在补发已保存的记录。对端确认前暂停更新此单。"
                                      : "已保存到本机，等待对端确认。").foregroundStyle(.secondary)
                             }
                             if item.execution == .needsReview && !job.incoming {
@@ -569,6 +620,7 @@ struct DevelopmentPanel: View {
                 confirmDecision(item)
             }
         }
+        .sheet(item:$resend) { confirmResend($0) }
         .sheet(item:$clarification) { compose($0) }
         .sheet(item:$prDraft) { draft in
             PRReviewEditor(peer:peer,topic:topic,draft:draft) { result in

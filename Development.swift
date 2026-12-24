@@ -136,6 +136,13 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     private(set) var originalDelivery: DevPRDelivery?
 
     var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil || answers != nil || prReviews != nil }
+    // Only final decisions bind the full delivery. Never replay a question,
+    // cancellation request or review comment as an acceptance.
+    var canResendDecision: Bool {
+        !incoming && (accepted == true || closed == true) && accepted != false && closed != false
+            && pendingPRReview == nil
+            && DevLifecycle.validReview(state:state.rawValue,accepted:accepted == true,closed:closed == true)
+    }
     var requiresPRReview: Bool { prReviews != nil || prReplies != nil || originalDelivery != nil }
     var requiresClarification: Bool { questions != nil || answers != nil || progress?.answeredThrough != nil }
     var requiresHelp: Bool {

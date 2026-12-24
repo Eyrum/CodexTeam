@@ -97,6 +97,31 @@ func testDevelopment() throws {
     try db.saveJob(accepted,replacing:completeView,in:"accept",pending:revision)
     try check((try? other.saveJob(completeView,replacing:completeView,in:"accept")) == nil)
     try check(try other.jobs(in:"accept") == [accepted] && other.pendingJobs(in:"accept") == [accepted.id:revision])
+    // The original decision and its first outstanding receipt are immutable.
+    try check((try? other.queueSavedDecision(accepted,in:"accept")) == nil)
+    try check(try db.pendingJobs(in:"accept") == [accepted.id:revision])
+    try check(try db.acknowledge(accepted.id,revision:revision,in:"accept"))
+    try check((try? other.queueSavedDecision(closed,in:"accept")) == nil)
+    try check((try? other.queueSavedDecision(accepted,in:"wrong-device")) == nil)
+    try db.recordInboundConflict(accepted.id,in:"accept")
+    try check((try? other.queueSavedDecision(accepted,in:"accept")) == nil)
+    try check(try db.pendingJobs(in:"accept").isEmpty && db.jobs(in:"accept") == [accepted])
+    for item in [request,completeView,mirrored,confirmed,end,cancelledView] {
+        let scope = UUID().uuidString
+        try db.saveJob(item,in:scope)
+        try check((try? other.queueSavedDecision(item,in:scope)) == nil)
+        try check(try db.pendingJobs(in:scope).isEmpty && db.jobs(in:scope) == [item])
+    }
+    let reviewed = try mirrored.applying(.accept)
+    for item in [accepted,closed,closedCancel,reviewed] {
+        let scope = UUID().uuidString
+        try db.saveJob(item,in:scope)
+        let replay = try other.queueSavedDecision(item,in:scope)
+        try check(try !db.acknowledge(item.id,revision:revision,in:scope))
+        try check(try db.pendingJobs(in:scope) == [item.id:replay] && db.jobs(in:scope) == [item])
+        try check(try db.acknowledge(item.id,revision:replay,in:scope))
+    }
+    print("PASS saved decisions · roles, originals, conflict, independent revisions and stale acknowledgement")
     print("开发单测试通过")
 }
 

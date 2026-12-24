@@ -137,6 +137,7 @@ extension InviteLoopback {
             precondition(peer.jobs.count == 1 && peer.jobs[0].accepted == true && peer.jobs[0].closed == true)
             precondition(peer.jobs[0].prURL == url && peer.jobs[0].headSHA == fix)
         }
+        try await checkDeliveryReplay(a,b)
         print("PASS Codeup trusted delivery: legacy refusal, queued MR, resume, revision, stale binding and close")
     }
 }

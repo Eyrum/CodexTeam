@@ -1,0 +1,163 @@
+import Foundation
+import CryptoKit
+
+extension InviteLoopback {
+    // Both providers exercise the same local replay after a reviewed fix.
+    // This must preserve the entire history, including the initial delivery.
+    static func checkDeliveryReplay(_ owner: Peer, _ worker: Peer) async throws {
+        let sent = owner.jobs, received = worker.jobs
+        guard let job = sent.first, job.state == .submitted, job.closed == true, job.accepted == true,
+              job.originalDelivery != nil, job.prReplies?.isEmpty == false,
+              let target = owner.planTarget else { throw Problem("缺少已关闭的修复交付") }
+        try owner.resendDecision(job,to:target)
+        guard owner.pendingSync[job.id] != nil else { throw Problem("未保留重发版本") }
+        try await wait("delivery replay") {
+            owner.tick(); worker.tick()
+            return owner.pendingSync.isEmpty && worker.pendingSync.isEmpty
+        }
+        guard owner.jobs == sent, worker.jobs == received, owner.syncConflicts.isEmpty, worker.syncConflicts.isEmpty,
+              owner.waking == nil, worker.waking == nil else { throw Problem("重发改变了交付或评审历史") }
+        print("PASS delivery replay · \(job.provider) · \(job.headSHA?.prefix(12) ?? "") · original and reviewed fix preserved")
+    }
+
+    // Capture real decisions before their ACKs. The first copy predates close,
+    // the second predates the acknowledgement of an explicit replay.
+    static func checkDecisionReplay() async throws {
+        try Bridge.prepare()
+        let dir = Bridge.folder.appendingPathComponent("decision-replay")
+        let ownerURL = dir.appendingPathComponent("owner.sqlite")
+        let workerURL = dir.appendingPathComponent("worker.sqlite")
+        let early = dir.appendingPathComponent("accepted-copy")
+        let replay = dir.appendingPathComponent("replay-copy")
+        let topic = try Topic("recovery","decisions")
+        let plan = try DevPlan(title:"decision recovery",topic:topic)
+        let repo = "fixture/project"
+        let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+        let left = TestKeyStore(key:key), right = TestKeyStore(key:key)
+        let scope = topic.scope(key:key)
+        var owner = Peer(member:2,store:left,historyURL:ownerURL)
+        var worker = Peer(store:right,historyURL:workerURL)
+        defer { owner.stop(); worker.stop() }
+
+        func waitFor(_ label: String, _ ready: () -> Bool) async throws {
+            try await wait("decision " + label,seconds:8) {
+                owner.tick(); worker.tick()
+                return ready()
+            }
+        }
+        func connect(_ restart: URL? = nil) async throws {
+            if let restart {
+                owner.stop()
+                worker.stop()
+                owner = Peer(member:2,store:left,historyURL:restart)
+                worker = Peer(store:right,historyURL:workerURL)
+            }
+            owner.testing = true
+            worker.testing = true
+            try await owner.hostTrusted("127.0.0.1")
+            try await wait("decision listener") { !owner.trustedAddress.isEmpty }
+            try await worker.joinTrusted(owner.trustedAddress)
+            try await waitFor("connected") { owner.online && worker.online }
+            if restart == nil { try owner.bind(topic); try worker.bind(topic) }
+            try await waitFor("binding") { owner.planTarget?.scope == scope && worker.lifecycleBinding != nil }
+        }
+        func settle() async throws {
+            try await waitFor("receipt") { owner.pendingSync.isEmpty && worker.pendingSync.isEmpty }
+            guard owner.syncConflicts.isEmpty, worker.syncConflicts.isEmpty else { throw Problem("决定仍有冲突") }
+        }
+        func call(_ peer: Peer, _ name: String, _ id: UUID) async throws {
+            let fields = ["taskId":id.uuidString,"repository":repo]
+            let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+            let (ok, result) = await withCheckedContinuation { c in
+                peer.submit(Packet(id:UUID(),kind:name,text:text,topic:topic)) { c.resume(returning:($0,$1)) }
+            }
+            guard ok else { throw Problem("决定核对 \(name) · \(result)") }
+        }
+        func act(_ peer: Peer, _ action: DevLifecycle.Action) throws {
+            guard let item = peer.jobs.first, let binding = peer.lifecycleBinding else { throw Problem("缺少原单") }
+            try peer.confirmLifecycle(action,job:item,binding:binding,note:"fixture")
+        }
+        func progress() throws -> DevPlan.Progress {
+            .init(children:try owner.historyStore().children(of:plan),conflicts:owner.syncConflicts)
+        }
+
+        try await connect()
+        guard let firstTarget = owner.planTarget else { throw Problem("缺少原成员") }
+        try owner.historyStore().createPlan(plan)
+        worker.setIntake(.development,enabled:true,version:worker.intakeVersion)
+        var delivered = false
+        try owner.assign(to:firstTarget,plan:plan,repository:repo,text:"decision") { ok,_ in delivered = ok }
+        try await waitFor("delivery") { delivered && worker.jobs.count == 1 }
+        let id = worker.jobs[0].id
+        try worker.decide(worker.jobs[0],approve:true)
+        try await call(worker,"dev_claim",id)
+        try await settle()
+        try act(worker,.complete)
+        try await settle()
+        guard (try? owner.resendDecision(owner.jobs[0],to:firstTarget)) == nil else { throw Problem("允许重发未验收单") }
+        try act(owner,.accept)
+        guard let acceptance = owner.pendingSync[id] else { throw Problem("未生成验收回执版本") }
+        try runSnapshot("create",ownerURL,early)
+        try await settle()
+        let accepted = owner.jobs[0]
+        try owner.resendDecision(accepted,to:firstTarget)
+        guard owner.pendingSync[id] != nil, owner.pendingSync[id] != acceptance,
+              (try? act(owner,.close)) == nil, owner.jobs == [accepted] else { throw Problem("重发时决定被覆盖") }
+        try await settle()
+        try act(owner,.close)
+        try await settle()
+        let closed = owner.jobs[0], result = worker.jobs[0]
+        guard result.closed == true, result.accepted == true, try progress().accepted == 1 else {
+            throw Problem("关闭决定未确认")
+        }
+
+        let stale = dir.appendingPathComponent("before-close")
+        try runSnapshot("restore",early,stale)
+        try await connect(stale.appendingPathComponent("events.sqlite"))
+        try await waitFor("stale acceptance") { worker.syncConflicts == [id] && owner.syncConflicts == [id] }
+        guard owner.pendingSync[id] == acceptance, owner.jobs == [accepted], worker.jobs == [result],
+              worker.pendingSync.isEmpty else { throw Problem("旧决定覆盖了关闭结果") }
+
+        // The correct copy has no outbox. Neither a new binding nor an
+        // execution-only query can confirm the owner's saved decision.
+        try await connect(ownerURL)
+        try await call(worker,"dev_status",id)
+        try await call(owner,"dev_status",id)
+        guard let target = owner.planTarget, let reverse = worker.planTarget,
+              owner.pendingSync.isEmpty, worker.pendingSync.isEmpty, owner.syncConflicts.isEmpty,
+              worker.syncConflicts == [id], worker.inbox.first?.sync == .conflict,
+              (try? owner.resendDecision(closed,to:firstTarget)) == nil,
+              (try? owner.resendDecision(accepted,to:target)) == nil,
+              (try? worker.resendDecision(result,to:reverse)) == nil else { throw Problem("连接或决定校验失效") }
+        try owner.resendDecision(closed,to:target)
+        guard let revision = owner.pendingSync[id], owner.syncBlocksEdits(id),
+              (try? owner.resendDecision(closed,to:target)) == nil, owner.pendingSync[id] == revision,
+              try progress().pendingCount == 1, try progress().accepted == 0,
+              try owner.historyStore().pendingJobs(in:scope) == [id:revision] else {
+            throw Problem("重复重发替换了待发版本或提前计入验收")
+        }
+        try runSnapshot("create",ownerURL,replay)
+        try await settle()
+        func verify() throws {
+            guard owner.jobs == [closed], worker.jobs == [result],
+                  owner.waking == nil, worker.waking == nil, owner.intake.isEmpty, worker.intake.isEmpty,
+                  try owner.historyStore().pendingJobs(in:scope).isEmpty,
+                  try worker.historyStore().inboundConflicts(in:scope).isEmpty,
+                  try progress().accepted == 1, try progress().pendingCount == 0 else {
+                throw Problem("决定重发改变了结果、权限或分工")
+            }
+        }
+        try verify()
+
+        let duplicate = dir.appendingPathComponent("before-receipt")
+        try runSnapshot("restore",replay,duplicate)
+        let copy = duplicate.appendingPathComponent("events.sqlite")
+        guard try HistoryStore(url:copy).pendingJobs(in:scope) == [id:revision] else {
+            throw Problem("恢复时丢失重发版本")
+        }
+        try await connect(copy)
+        try await settle()
+        try verify()
+        print("PASS decision replay · \(id.uuidString.prefix(8)) · stale acceptance, closed result, manual replay, duplicate ACK, preserved 1/1")
+    }
+}

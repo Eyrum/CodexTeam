@@ -313,6 +313,27 @@ final class HistoryStore {
         return sqlite3_changes(db) == 1
     }
 
+    // Reserve only a fresh receipt. Do not rewrite the decision or replace
+    // another writer's outstanding revision, even if the job looks identical.
+    func queueSavedDecision(_ job: DevJob, in scope: String) throws -> UUID {
+        guard job.canResendDecision else { throw Problem("只能重发本人已保存的验收或关闭决定") }
+        return try transaction {
+            let key = [scope,job.id.uuidString]
+            guard try rows("SELECT j FROM development WHERE s=? AND i=?",key,DevJob.self).first == job else {
+                throw Problem("原单已变化，请重新核对")
+            }
+            let revision = UUID()
+            _ = try run("""
+                INSERT INTO development_pending(s,i,r)
+                SELECT ?,?,? WHERE NOT EXISTS
+                    (SELECT 1 FROM development_inbound_conflict WHERE s=? AND i=?)
+                ON CONFLICT(s,i) DO NOTHING
+                """,key + [revision.uuidString] + key)
+            guard sqlite3_changes(db) == 1 else { throw Problem("请先核对同步冲突或等待原回执") }
+            return revision
+        }
+    }
+
     func saveJob(_ job: DevJob, replacing previous: DevJob? = nil, in scope: String, pending: UUID? = nil) throws {
         guard let pending else { return try writeJob(job, replacing:previous, in:scope) }
         guard job.incoming || job.hasReview else { throw Problem("仅可补发执行结果或发单端决定") }

@@ -308,6 +308,7 @@ extension InviteLoopback {
         try a.confirmLifecycle(.close,job:a.jobs[0],binding:a.lifecycleBinding!)
         try await wait("closure delivered") { b.jobs[0].closed == true && a.pendingSync.isEmpty }
         precondition(a.jobs[0].headSHA == head && b.jobs[0].prReplies == [fix] && b.jobs[0].originalDelivery?.headSHA == old)
+        try await checkDeliveryReplay(a,b)
         let source = replay != nil ? "CI replay" : live == nil ? "fixture" : "GitHub GET"
         print("PASS \(source) · \(repo)#\(number) · \(head.prefix(12)) · 修复、重启、重新核对、验收与关闭（本机隔离单）")
     }

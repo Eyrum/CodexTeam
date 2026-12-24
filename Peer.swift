@@ -150,8 +150,8 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private var rejectedSync = Set<UUID>()
     @Published private var inboundConflicts = Set<UUID>()
     var syncConflicts: Set<UUID> { inboundConflicts.union(rejectedSync) }
-    // A pending revision loaded from disk could be an old backup. Do not
-    // replace it until the other device acknowledges this exact replay.
+    // Neither a restored revision nor an explicitly resent decision may be
+    // replaced before the other device acknowledges this exact replay.
     private var replaying = Set<UUID>()
     func syncBlocksEdits(_ id: UUID) -> Bool {
         inboundConflicts.contains(id) || rejectedSync.contains(id) || replaying.contains(id)
@@ -159,7 +159,7 @@ struct RuntimeInfo: Encodable, Equatable {
 
     private func checkEdits(_ id: UUID) throws {
         if syncConflicts.contains(id) { throw Problem("开发单同步冲突，请保留双方记录并核对原单") }
-        if replaying.contains(id) { throw Problem("正在补发已恢复的记录，请等待对端确认后再更新") }
+        if replaying.contains(id) { throw Problem("正在补发已保存的记录，请等待对端确认后再更新") }
     }
     @Published private(set) var needsReview = Set<UUID>()
     // Local navigation only. A disconnect drops the window, including its
@@ -1406,6 +1406,19 @@ extension Peer {
         try validateDecision(item,binding:binding)
         let updated = try item.applying(action, note:note, executing:waking == item.id)
         try save(updated, enqueue:true)
+        flushSync()
+    }
+
+    // Local confirmation only. Reuse the review channel and its exact ACK
+    // checks without applying a lifecycle action or starting project work.
+    func resendDecision(_ item: DevJob, to target: DevPlan.Target) throws {
+        guard target == planTarget, let db else { throw Problem("成员或主题已变化，请重新核对") }
+        try validateDecision(item,binding:target.binding)
+        guard pendingSync[item.id] == nil else { throw Problem("请等待原决定的回执") }
+        let revision = try db.queueSavedDecision(item,in:target.scope)
+        replaying.insert(item.id)
+        pendingSync[item.id] = revision
+        syncQueue.enqueue(taskID:item.id,revision:revision)
         flushSync()
     }
 
