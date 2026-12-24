@@ -81,9 +81,15 @@ private actor TestKeyStore: DeviceKeyStore {
             try await checkBonjour()
             return
         }
-        if CommandLine.arguments.dropFirst().first == "--test-pr" {
+        if let mode = CommandLine.arguments.dropFirst().first, ["--test-pr","--test-ci-recovery"].contains(mode) {
             do {
-                try await checkGitHub(TestKeyStore(), TestKeyStore(), live:Array(CommandLine.arguments.dropFirst(2)))
+                let args = Array(CommandLine.arguments.dropFirst(2))
+                if mode == "--test-ci-recovery" {
+                    let replay = try GitHubCIReplay.load(args)
+                    try await checkGitHub(TestKeyStore(), TestKeyStore(), replay:replay)
+                } else {
+                    try await checkGitHub(TestKeyStore(), TestKeyStore(), live:args)
+                }
             } catch {
                 print("FAIL · " + error.localizedDescription)
                 exit(1)

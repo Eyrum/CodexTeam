@@ -16,6 +16,29 @@ struct GitHubPR: Sendable, Equatable {
         let ci: GitHubCI
     }
 
+    struct CIChanged: LocalizedError {
+        let latest: Checked
+        var errorDescription: String? { "CI 结果已变化，请核实最新结果后重新确认。" }
+    }
+
+    // Only compare two successful reads in one sheet, against exactly the
+    // same delivery, base and trusted binding. Never carry over confirmation.
+    struct Review {
+        private(set) var checked: Checked?
+        private(set) var changes = [GitHubCI.Change]()
+        var reviewed = false
+
+        mutating func replace(with latest: Checked) {
+            reviewed = false
+            if let old = checked, old.request == latest.request, old.baseSHA == latest.baseSHA {
+                changes = latest.ci.changes(since:old.ci)
+            } else {
+                changes = []
+            }
+            checked = latest
+        }
+    }
+
     init(job: DevJob, binding: UUID, fork: String, author: String, base: String) throws {
         let prefix = "https://github.com/\(job.repository)/pull/"
         guard job.state == .submitted, job.permits(.accept),
@@ -101,7 +124,25 @@ struct GitHubPR: Sendable, Equatable {
         return try await Task.detached(priority:.userInitiated) { try request.fetch(resource) }.value
     }
 
+    static let checkFields = "{id,name,head_sha,status,conclusion,completed_at,details_url,app_id:.app.id}"
+
     private func fetch(_ resource: Resource) throws -> Data {
+        let root = "repos/\(job.repository)"
+        let commit = root + "/commits/" + (job.headSHA ?? "")
+        switch resource {
+        case .metadata:
+            return try Self.get("\(root)/pulls/\(number)")
+        case .checks(let page):
+            return try Self.get("\(commit)/check-runs?filter=latest&per_page=100&page=\(page)",
+                                fields:"{total_count,check_runs:[.check_runs[] | \(Self.checkFields)]}")
+        case .statuses(let page):
+            return try Self.get("\(commit)/status?per_page=100&page=\(page)",
+                                fields:"{total_count,sha,state,statuses:[.statuses[] | {id,context,state,updated_at}]}")
+        }
+    }
+
+    static func get(_ path: String, fields: String? = nil) throws -> Data {
+        guard path.hasPrefix("repos/") else { throw Problem("GitHub 请求路径无效。") }
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", home.appendingPathComponent(".local/bin/gh").path]
@@ -112,19 +153,8 @@ struct GitHubPR: Sendable, Equatable {
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath:gh)
         process.currentDirectoryURL = home
-        var arguments = ["api","--hostname","github.com","--method","GET"]
-        let root = "repos/\(job.repository)"
-        let commit = root + "/commits/" + (job.headSHA ?? "")
-        switch resource {
-        case .metadata:
-            arguments.append("\(root)/pulls/\(number)")
-        case .checks(let page):
-            arguments += ["\(commit)/check-runs?filter=latest&per_page=100&page=\(page)",
-                          "--jq","{total_count,check_runs:[.check_runs[] | {id,name,head_sha,status,conclusion,completed_at}]}"]
-        case .statuses(let page):
-            arguments += ["\(commit)/status?per_page=100&page=\(page)",
-                          "--jq","{total_count,sha,state,statuses:[.statuses[] | {id,context,state,updated_at}]}"]
-        }
+        var arguments = ["api","--hostname","github.com","--method","GET",path]
+        if let fields { arguments += ["--jq",fields] }
         process.arguments = arguments
         var environment = try Codex.network().env
         environment["GH_PROMPT_DISABLED"] = "1"

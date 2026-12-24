@@ -1144,11 +1144,12 @@ extension Peer {
         guard checked.ci.state.allowsReview else { throw Problem("请先处理 CI 状态并重新核对。") }
         let latest = try await checked.request.inspect(final:true,read:read)
         try Task.checkCancellation()
+        try validateDecision(checked.request.job,binding:checked.request.binding)
         guard latest.baseSHA == checked.baseSHA else {
             throw Problem("目标分支的基准提交已变化，请重新核对差异和测试。")
         }
         guard latest.ci == checked.ci else {
-            throw Problem("CI 结果已变化，\(latest.ci.summary)。请重新核对。")
+            throw GitHubPR.CIChanged(latest:latest)
         }
         try confirmLifecycle(.accept,job:checked.request.job,binding:checked.request.binding)
     }

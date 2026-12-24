@@ -4,8 +4,9 @@ import Foundation
 extension InviteLoopback {
     // Run the same recovery and acceptance with fixtures or an explicitly chosen
     // live PR. In both cases only the two temporary sqlite stores are modified.
-    static func checkGitHub(_ left: any DeviceKeyStore, _ right: any DeviceKeyStore, live: [String]? = nil) async throws {
-        let args = live ?? ["org/project","7",UUID().uuidString,String(repeating:"b",count:40),"alice/project","alice","main"]
+    static func checkGitHub(_ left: any DeviceKeyStore, _ right: any DeviceKeyStore, live: [String]? = nil,
+                            replay: GitHubCIReplay? = nil) async throws {
+        let args = live ?? ["org/project","7",UUID().uuidString,replay?.sha ?? String(repeating:"b",count:40),"alice/project","alice","main"]
         guard args.count == 7, let id = UUID(uuidString:args[2]), DevJob.validSHA(args[3]),
               let number = Int(args[1]), number > 0, String(number) == args[1] else {
             throw Problem("用法 ./build.sh --test-pr 上游 PR编号 测试单UUID headSHA 来源fork 作者 目标分支")
@@ -66,7 +67,15 @@ extension InviteLoopback {
             default: preconditionFailure("unexpected page")
             }
         }
-        let read = live == nil ? offline : GitHubPR.read
+        let read: GitHubPR.Reader = { order,resource in
+            if live != nil { return try await GitHubPR.read(order,resource) }
+            if let replay, resource == .checks(1) { return replay.recovered }
+            return try await offline(order,resource)
+        }
+        let failedRead: GitHubPR.Reader = { order,resource in
+            if let replay, resource == .checks(1) { return replay.failed }
+            return try await read(order,resource)
+        }
         try await connect()
         do {
             _ = try await a.checkPR(request(),read:read)
@@ -81,7 +90,7 @@ extension InviteLoopback {
         let fix = DevPRReply(reviewId:review.reviewId,text:"仅测试核对流程",delivery:.init(headSHA:head,tests:"隔离测试，不代表 CI"))
         try b.reviewPR(.respond(fix,reviewedSHA:old),job:b.jobs[0],binding:b.lifecycleBinding!)
         try await wait("fix delivered") { a.jobs[0].headSHA == head && b.pendingSync.isEmpty }
-        let before = try await a.checkPR(request(),read:read)
+        let before = try await a.checkPR(request(),read:failedRead)
         let saved = a.jobs[0]
         precondition(saved.accepted == nil && saved.originalDelivery?.headSHA == old)
         a.stop()
@@ -91,7 +100,7 @@ extension InviteLoopback {
         precondition(a.jobs[0] == saved)
         let forbidden: GitHubPR.Reader = { _,_ in preconditionFailure("invalid results must not access GitHub") }
         do { try await a.acceptPR(before,read:forbidden); preconditionFailure("expired binding") } catch {}
-        if live == nil {
+        if live == nil && replay == nil {
             let checked = try await a.checkPR(request(),read:read)
             precondition(checked.ci.state == .passed)
             for (run,conclusion) in [(8,"success"),(7,"failure"),(7,"cancelled"),(7,"unknown")] {
@@ -103,7 +112,13 @@ extension InviteLoopback {
                     return try await offline(order,resource)
                 }
                 do { try await a.acceptPR(checked,read:changed); preconditionFailure("changed CI") }
-                catch let error as Problem where error.localizedDescription.contains("CI 结果已变化") {}
+                catch let change as GitHubPR.CIChanged {
+                    var review = GitHubPR.Review()
+                    review.replace(with:checked)
+                    review.reviewed = true
+                    review.replace(with:change.latest)
+                    precondition(!review.reviewed && !review.changes.isEmpty && review.checked?.ci != checked.ci)
+                }
                 if conclusion != "success" {
                     let blocked = try await a.checkPR(request(),read:changed)
                     do { try await a.acceptPR(blocked,read:forbidden); preconditionFailure("bad CI") } catch {}
@@ -177,13 +192,35 @@ extension InviteLoopback {
             precondition(a.jobs[0] == saved && a.pendingSync.isEmpty)
             print("PR check: metadata, base and head changes, transport failure, cancellation and rebind passed")
         }
+        var reviewState = GitHubPR.Review()
+        if replay != nil {
+            let failure = try await a.checkPR(request(),read:failedRead)
+            guard failure.ci.state == .failed, failure.ci == before.ci else { throw Problem("失败状态没有恢复") }
+            reviewState.replace(with:failure)
+            do {
+                try await a.acceptPR(failure,read:forbidden)
+                throw Problem("未拦截失败的 CI")
+            } catch let issue as Problem where issue.localizedDescription.contains("请先处理 CI") {}
+            guard a.jobs[0] == saved, a.pendingSync.isEmpty, b.jobs[0].accepted == nil else {
+                throw Problem("失败检查触发了验收写入")
+            }
+        }
         let checked = try await a.checkPR(request(),read:read)
+        reviewState.replace(with:checked)
+        if replay != nil {
+            guard checked.ci.state == .passed, !reviewState.reviewed, reviewState.changes.count == 1,
+                  let change = reviewState.changes.first, change.kind == .rerun,
+                  change.previous?.state == .failed, change.item.state == .passed,
+                  a.jobs[0].accepted == nil else { throw Problem("未匹配同一作业的重跑，或重跑后发生自动验收") }
+            print("PR CI recovery · \(change.label) · 失败时拒绝，成功后仍待确认")
+        }
         print("PR CI · \(head.prefix(12)) · \(checked.ci.summary)")
         try await a.acceptPR(checked,read:read)
         try await wait("acceptance delivered") { b.jobs[0].accepted == true && a.pendingSync.isEmpty }
         try a.confirmLifecycle(.close,job:a.jobs[0],binding:a.lifecycleBinding!)
         try await wait("closure delivered") { b.jobs[0].closed == true && a.pendingSync.isEmpty }
         precondition(a.jobs[0].headSHA == head && b.jobs[0].prReplies == [fix] && b.jobs[0].originalDelivery?.headSHA == old)
-        print("PASS \(live == nil ? "fixture" : "GitHub GET") · \(repo)#\(number) · \(head.prefix(12)) · 修复、重启、重新核对、验收与关闭（本机隔离单）")
+        let source = replay != nil ? "CI replay" : live == nil ? "fixture" : "GitHub GET"
+        print("PASS \(source) · \(repo)#\(number) · \(head.prefix(12)) · 修复、重启、重新核对、验收与关闭（本机隔离单）")
     }
 }

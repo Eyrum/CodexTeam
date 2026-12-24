@@ -73,5 +73,38 @@ func testGitHubCI() async throws {
         let result = try? await fetch(a,b,nextRuns:c)
         try check(result == nil)
     }
+    func job(_ id: Int, _ conclusion: String, workflow: Int = 77, repo: String = "org/project",
+             app: Int = 99, name: String = "Test") -> [String:Any] {
+        var entry = run(id,conclusion)
+        entry["name"] = name
+        entry["app_id"] = app
+        entry["details_url"] = "https://github.com/\(repo)/actions/runs/\(workflow)/job/\(id)"
+        return entry
+    }
+    let first = try await fetch(runs([job(1,"failure")]),green)
+    let second = try await fetch(runs([job(2,"success")]),green)
+    let diff = second.changes(since:first)
+    try check(diff.count == 1 && diff.first?.kind == .rerun && diff.first?.previous?.detail == "failure")
+    try check(second.changes(since:second).isEmpty)
+    let rerun = try await fetch(runs([job(3,"success")]),green)
+    try check(rerun.changes(since:second).first?.kind == .rerun)
+    try check(missing.changes(since:first).allSatisfy { $0.kind == .removed })
+    let progress = try await fetch(runs([job(1,"success")]),green)
+    try check(progress.changes(since:first).first?.kind == .updated)
+    let context = try await fetch(passed,statuses([["id":2,"context":"Context 1","state":"pending"]],state:"pending"))
+    let statusDiff = context.changes(since:both)
+    try check(statusDiff.count == 1 && statusDiff.first?.kind == .updated && statusDiff.first?.item.state == .pending)
+    var external = job(2,"success")
+    external["details_url"] = "https://other.invalid/org/project/actions/runs/77/job/2"
+    for item in [job(2,"success",workflow:78),job(2,"success",repo:"other/project"),
+                 job(2,"success",app:98),job(2,"success",name:"Other test"),external] {
+        let unrelated = try await fetch(runs([item]),green)
+        let separate = unrelated.changes(since:first)
+        try check(separate.map(\.kind) == [.added,.removed])
+    }
+    let duplicate = try await fetch(runs([job(2,"success"),job(3,"success")]),green)
+    try check(!duplicate.changes(since:first).contains { $0.kind == .rerun })
+    try check(!first.changes(since:duplicate).contains { $0.kind == .rerun })
+    print("CI changes: recovery, same outcome, missing, duplicates, context and workflow isolation passed")
     print("GitHub CI: outcomes, contexts, SHA, pagination, duplicates and partial responses passed")
 }

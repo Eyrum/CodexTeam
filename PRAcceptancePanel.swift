@@ -2,6 +2,7 @@ import SwiftUI
 
 struct GitHubCISummary: View {
     let ci: GitHubCI
+    let changes: [GitHubCI.Change]
 
     @ViewBuilder private func icon(_ state: GitHubCI.State) -> some View {
         switch state {
@@ -15,6 +16,25 @@ struct GitHubCISummary: View {
     var body: some View {
         VStack(alignment:.leading,spacing:5) {
             Label { Text(verbatim:ci.summary).fontWeight(.medium) } icon: { icon(ci.state) }
+            if !changes.isEmpty {
+                Text("与上次核对相比 · \(changes.count) 项变化").font(.caption).foregroundStyle(.secondary)
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:5) {
+                        ForEach(changes) { change in
+                            HStack {
+                                if change.kind == .removed {
+                                    Image(systemName:"minus.circle").foregroundStyle(.orange)
+                                } else {
+                                    icon(change.item.state)
+                                }
+                                Text(verbatim:change.item.name).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text(verbatim:change.label).font(.caption).lineLimit(1)
+                            }.help(change.item.name + " · " + change.label)
+                        }
+                    }
+                }.frame(height:min(66,CGFloat(changes.count)*22))
+            }
             if !ci.items.isEmpty {
                 DisclosureGroup("查看检查与提交状态") {
                     ScrollView {
@@ -52,8 +72,8 @@ struct PRAcceptancePanel: View {
     @State private var base = "main"
     @State private var manual = false
     @State private var manualSHA = ""
-    @State private var reviewed = false
-    @State private var checked: GitHubPR.Checked?
+    @State private var review = GitHubPR.Review()
+    private var checked: GitHubPR.Checked? { review.checked }
     @State private var operation: Task<Void,Never>?
     @State private var error = ""
 
@@ -79,8 +99,7 @@ struct PRAcceptancePanel: View {
     }
 
     private func reset() {
-        reviewed = false
-        checked = nil
+        review = GitHubPR.Review()
         error = ""
     }
 
@@ -91,13 +110,18 @@ struct PRAcceptancePanel: View {
             defer { operation = nil }
             do {
                 if accept {
-                    guard let checked, reviewed, checked.request == request else { return }
+                    guard let checked, review.reviewed, checked.request == request else { return }
                     try await peer.acceptPR(checked)
                     finish("已复核 GitHub 并验收，请核对同步状态。")
                 } else {
-                    reset()
-                    checked = try await peer.checkPR(request)
+                    review.reviewed = false
+                    let latest = try await peer.checkPR(request)
+                    review.replace(with:latest)
                 }
+            } catch let change as GitHubPR.CIChanged {
+                guard !Task.isCancelled, !stale else { reset(); return }
+                review.replace(with:change.latest)
+                error = change.localizedDescription
             } catch {
                 reset()
                 if !Task.isCancelled { self.error = error.localizedDescription }
@@ -106,7 +130,7 @@ struct PRAcceptancePanel: View {
     }
 
     private func acceptManually() {
-        guard manual, manualMatch, reviewed, !stale, operation == nil else { return }
+        guard manual, manualMatch, review.reviewed, !stale, operation == nil else { return }
         do {
             try peer.confirmLifecycle(.accept,job:job,binding:binding)
             finish("已按本人独立核对结果验收，请核对同步状态。")
@@ -163,7 +187,7 @@ struct PRAcceptancePanel: View {
                         Spacer()
                         Button("重新核对") { verify(accept:false) }.controlSize(.small)
                     }
-                    GitHubCISummary(ci:checked.ci)
+                    GitHubCISummary(ci:checked.ci,changes:review.changes)
                 }.padding(10).background(.background,in:RoundedRectangle(cornerRadius:8))
             } else if operation == nil {
                 if !fork.isEmpty && !author.isEmpty && request == nil {
@@ -187,7 +211,7 @@ struct PRAcceptancePanel: View {
                     Text("本人独立核对").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().onChange(of:manual) { reset(); manualSHA = "" }
                 verification
-                Toggle(acknowledgement,isOn:$reviewed)
+                Toggle(acknowledgement,isOn:$review.reviewed)
                     .disabled(!ready)
             }.disabled(stale || working)
             if stale {
@@ -211,7 +235,7 @@ struct PRAcceptancePanel: View {
                 } else {
                     Button(manual ? "确认人工验收" : "复核并验收") {
                         if manual { acceptManually() } else { verify(accept:true) }
-                    }.buttonStyle(.borderedProminent).disabled(working || stale || !ready || !reviewed)
+                    }.buttonStyle(.borderedProminent).disabled(working || stale || !ready || !review.reviewed)
                 }
             }
         }.onDisappear { operation?.cancel() }

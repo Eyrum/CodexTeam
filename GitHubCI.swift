@@ -20,6 +20,70 @@ struct GitHubCI: Equatable, Sendable {
         let state: State
         let detail: String
         let timestamp: String?
+        var run: Run?
+
+        fileprivate var identity: Identity? {
+            if let run { return .job(run,name) }
+            if id.hasPrefix("status-") { return .context(name.lowercased()) }
+            return nil
+        }
+    }
+
+    struct Run: Hashable, Sendable {
+        let repository: String
+        let app: Int
+        let number: Int
+    }
+
+    fileprivate enum Identity: Hashable {
+        case job(Run,String)
+        case context(String)
+    }
+
+    struct Change: Identifiable, Equatable, Sendable {
+        enum Kind { case added, removed, updated, rerun }
+        let kind: Kind
+        let item: Item
+        let previous: Item?
+        var id: String { item.id }
+
+        var label: String {
+            switch kind {
+            case .added: return "新增 · " + item.detail
+            case .removed: return "不再返回 · 原为 " + item.detail
+            case .updated, .rerun:
+                let prefix = kind == .rerun ? "重跑" : "更新"
+                if previous?.detail == item.detail { return prefix + " · " + item.detail }
+                return prefix + " · " + (previous?.detail ?? "") + " → " + item.detail
+            }
+        }
+    }
+
+    // GitHub allocates another check ID on rerun. Only pair unambiguous
+    // replacements within the same workflow run, never by display name alone.
+    func changes(since older: Self) -> [Change] {
+        let prior = Dictionary(uniqueKeysWithValues:older.items.map { ($0.id,$0) })
+        let current = Set(items.map(\.id))
+        let before = Dictionary(grouping:older.items,by:\.identity)
+        let after = Dictionary(grouping:items,by:\.identity)
+        var paired = Set<String>()
+        var changes = [Change]()
+        for item in items {
+            if let exact = prior[item.id] {
+                if item != exact { changes.append(Change(kind:.updated,item:item,previous:exact)) }
+            } else if let key = item.identity, after[key]?.count == 1,
+                      let group = before[key], group.count == 1, let match = group.first,
+                      !current.contains(match.id) {
+                paired.insert(match.id)
+                changes.append(Change(kind:item.run == nil ? .updated : .rerun,item:item,previous:match))
+            } else {
+                changes.append(Change(kind:.added,item:item,previous:nil))
+            }
+        }
+        for item in older.items where !current.contains(item.id) && !paired.contains(item.id) {
+            changes.append(Change(kind:.removed,item:item,previous:nil))
+        }
+        return changes
     }
 
     let items: [Item]
@@ -48,6 +112,21 @@ struct GitHubCI: Equatable, Sendable {
         let id: Int
         let name, head_sha, status: String
         let conclusion, completed_at: String?
+        let app_id: Int?
+        let details_url: String?
+
+        // Treat the URL strictly as metadata. Never open or follow a check URL.
+        var run: Run? {
+            let prefix = "https://github.com/"
+            guard let app_id, app_id > 0, let details_url, details_url.hasPrefix(prefix) else { return nil }
+            let parts = details_url.dropFirst(prefix.count).split(separator:"/",omittingEmptySubsequences:false)
+            guard parts.count == 7, parts[2] == "actions", parts[3] == "runs",
+                  let number = Int(parts[4]), number > 0, String(number) == parts[4],
+                  parts[5] == "job", parts[6] == String(id) else { return nil }
+            let repo = parts.prefix(2).joined(separator:"/")
+            guard DevJob.validRepository(repo) else { return nil }
+            return Run(repository:repo.lowercased(),app:app_id,number:number)
+        }
 
         var outcome: State {
             guard status == "completed" else {
@@ -109,7 +188,7 @@ struct GitHubCI: Equatable, Sendable {
                 count = value.total_count
                 items = value.check_runs.map {
                     Item(id:"check-\($0.id)",name:$0.name,state:$0.outcome,
-                         detail:$0.conclusion ?? $0.status,timestamp:$0.completed_at)
+                         detail:$0.conclusion ?? $0.status,timestamp:$0.completed_at,run:$0.run)
                 }
             } else {
                 guard let value = try? decoder.decode(Statuses.self,from:data),
