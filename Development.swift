@@ -144,6 +144,40 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             && DevLifecycle.validReview(state:state.rawValue,accepted:accepted == true,closed:closed == true)
     }
     var requiresPRReview: Bool { prReviews != nil || prReplies != nil || originalDelivery != nil }
+
+    // Only complete local records have both sides of the review. Network
+    // packets intentionally omit either the requests or the replies.
+    var validStoredReview: Bool {
+        guard requiresPRReview else { return true }
+        guard state == .submitted, let prURL, let headSHA, let tests,
+              let reviews = prReviews, (1...DevPRReview.limit).contains(reviews.count),
+              (0...1).contains(reviews.count - (prReplies?.count ?? 0)) else { return false }
+        let original = originalDelivery ?? DevPRDelivery(headSHA:headSHA,tests:tests)
+        var replay = self
+        replay.incoming = true
+        replay.state = .claimed
+        replay.prReviews = nil
+        replay.prReplies = nil
+        replay.originalDelivery = nil
+        replay.accepted = nil
+        replay.closed = nil
+        do {
+            replay = try replay.changing("dev_report",["prURL":prURL,"headSHA":original.headSHA,"tests":original.tests])
+            for (index,review) in reviews.enumerated() {
+                replay.incoming = false
+                replay = try replay.requestingReview(review)
+                if let replies = prReplies, index < replies.count {
+                    replay.incoming = true
+                    replay = try replay.respondingToReview(replies[index],reviewedSHA:review.reviewedSHA)
+                }
+            }
+            replay.incoming = false
+            if accepted == true { replay = try replay.applying(.accept) }
+            if closed == true { replay = try replay.applying(.close) }
+            replay.incoming = incoming
+            return replay == self
+        } catch { return false }
+    }
     var requiresClarification: Bool { questions != nil || answers != nil || progress?.answeredThrough != nil }
     var requiresHelp: Bool {
         questions?.contains { $0.kind != nil } == true || answers?.contains { $0.kind != nil } == true

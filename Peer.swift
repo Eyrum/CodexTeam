@@ -352,6 +352,8 @@ struct RuntimeInfo: Encodable, Equatable {
         do {
             try applyBinding(lastTopic, restoring:true)
             resumeNote = "已恢复上次主题和本机记录。接单需重新开启。"
+        } catch let issue as HistoryStore.InvalidJob {
+            resumeNote = issue.localizedDescription
         } catch {
             resumeNote = "上次主题加载失败，请核对后手动绑定。"
         }
@@ -398,6 +400,22 @@ struct RuntimeInfo: Encodable, Equatable {
         } catch { clearImport(error.localizedDescription) }
     }
 
+    // Drop in-memory access and pending transmissions, not the stored topic
+    // or outbox. A failed refresh must not leave the old binding actionable.
+    private func clearBinding() {
+        if supportsSync, topic != nil { send(Packet(id:bindingID, kind:"dev_sync_end", text:"")) }
+        resetSync(.unbound)
+        prReminder = nil
+        memberAlias = ""
+        topic = nil
+        db = nil
+        scope = nil
+        jobs = []
+        history.removeAll()
+        wakeNotes = [:]
+        clearImport()
+    }
+
     private func applyBinding(_ selection: Topic?, restoring: Bool = false) throws {
         guard canNegotiate || (restoring && online && pending.isEmpty) else { throw Problem("请先连接并等待当前任务完成") }
         if let selection {
@@ -406,7 +424,13 @@ struct RuntimeInfo: Encodable, Equatable {
             let key = selection.scope(key: secret)
             let rows = try store.recent(in: key, limit: 30, pending: false)
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
-            let loadedJobs = try store.jobs(in:key)
+            let loadedJobs: [DevJob]
+            do { loadedJobs = try store.jobs(in:key) }
+            catch let issue as HistoryStore.InvalidJob {
+                clearBinding()
+                resumeNote = issue.localizedDescription
+                throw issue
+            }
             let pending = try store.pendingJobs(in:key)
             let conflicts = try store.inboundConflicts(in:key)
             let alias = trustedMode ? try store.alias(for:deviceID) : ""
@@ -430,14 +454,9 @@ struct RuntimeInfo: Encodable, Equatable {
             for entry in uncertain { record("未确认 · \(entry.id) · 不自动重发") }
         } else {
             if trustedMode { try historyStore().remember(nil, for: deviceID) }
-            if supportsSync { send(Packet(id:bindingID, kind:"dev_sync_end", text:"")) }
-            resetSync(.unbound)
-            prReminder = nil
-            memberAlias = ""
-            db = nil
-            scope = nil
-            jobs = []
-            history.removeAll()
+            clearBinding()
+            resumeNote = ""
+            return
         }
         if selection != topic {
             wakeNotes = [:]

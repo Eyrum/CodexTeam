@@ -2,6 +2,33 @@ import Foundation
 import SQLite3
 
 final class HistoryStore {
+    enum InvalidJob: LocalizedError {
+        case record
+        case review(UUID)
+
+        var errorDescription: String? {
+            switch self {
+            case .record: return "开发单编号或记录格式异常。请保留原库，核对原设备和备份后再试。"
+            case .review(let id): return "开发单 \(id.uuidString.prefix(8)) 的评审记录不一致。请保留原库，核对原设备的提交、回应和测试摘要。"
+            }
+        }
+    }
+
+    // Check the unmodified JSON before decoding. JSONDecoder may silently
+    // choose one of two fields with the same key. NULL fails the entire read,
+    // never filtering an assignment out of a plan or an item out of the queue.
+    private static let jobJSON = """
+        CASE WHEN NOT json_valid(d.j) THEN NULL
+             WHEN json_extract(d.j,'$.taskId') IS NOT d.i THEN NULL
+             WHEN EXISTS(SELECT 1 FROM json_tree(d.j) AS f
+                         GROUP BY f.parent,f.key HAVING count(*)>1) THEN NULL
+             ELSE d.j END
+        """
+
+    private func validate(_ job: DevJob) throws {
+        guard job.validStoredReview else { throw InvalidJob.review(job.id) }
+    }
+
     private let db: OpaquePointer
     private let err = Problem("历史数据库操作失败")
 
@@ -96,6 +123,8 @@ final class HistoryStore {
                 AND json_extract(j,'$.state') IN ('submitted','blocked','rejected') ORDER BY rowid
                 ON CONFLICT(s,i) DO NOTHING
                 """, [current,old])
+            // Validate the resulting partition while both imports can still roll back.
+            _ = try self.jobs(in:current)
             _ = try run("COMMIT", [])
         } catch {
             _ = try? run("ROLLBACK", [])
@@ -104,7 +133,10 @@ final class HistoryStore {
     }
 
     func jobs(in scope: String) throws -> [DevJob] {
-        try rows("SELECT j FROM development WHERE s=? ORDER BY rowid DESC", [scope], DevJob.self)
+        let jobs = try rows("SELECT \(Self.jobJSON) FROM development d WHERE d.s=? ORDER BY d.rowid DESC",
+                            [scope],DevJob.self,decodingError:InvalidJob.record)
+        try jobs.forEach(validate)
+        return jobs
     }
 
     func alias(for device: String) throws -> String {
@@ -135,7 +167,7 @@ final class HistoryStore {
     func children(of plan: DevPlan) throws -> [DevPlan.Child] {
         // A missing or damaged job must never silently shrink the denominator.
         let result = try rows("""
-            SELECT json_object('member',c.member,'scope',c.s,'id',c.i,'job',json(d.j),
+            SELECT json_object('member',c.member,'scope',c.s,'id',c.i,'job',json(\(Self.jobJSON)),
                 'previous',before.previous,'successor',after.successor,
                 'conflict',json(CASE WHEN f.i IS NULL THEN 'false' ELSE 'true' END),
                 'pending',json(CASE WHEN p.i IS NULL THEN 'false' ELSE 'true' END))
@@ -145,7 +177,7 @@ final class HistoryStore {
             LEFT JOIN dev_handoff before ON before.successor=c.i
             LEFT JOIN dev_handoff after ON after.previous=c.i
             WHERE c.parent=? ORDER BY c.rowid
-            """, [plan.id.uuidString], DevPlan.Child.self)
+            """, [plan.id.uuidString], DevPlan.Child.self,decodingError:InvalidJob.record)
         guard result.allSatisfy({ $0.job.id == $0.id && !$0.job.incoming && DevPlan.members.contains($0.member) })
         else { throw Problem("子任务与原开发单不匹配") }
         // Every successor was inserted after its predecessor. A backwards edge
@@ -153,6 +185,7 @@ final class HistoryStore {
         var expected = [UUID:DevPlan.Child]()
         var scopes = [Int:String](), members = [String:Int]()
         for child in result {
+            try validate(child.job)
             guard scopes[child.member,default:child.scope] == child.scope,
                   members[child.scope,default:child.member] == child.member else {
                 throw Problem("子任务与原成员不匹配")
@@ -316,10 +349,12 @@ final class HistoryStore {
     // Reserve only a fresh receipt. Do not rewrite the decision or replace
     // another writer's outstanding revision, even if the job looks identical.
     func queueSavedDecision(_ job: DevJob, in scope: String) throws -> UUID {
+        try validate(job)
         guard job.canResendDecision else { throw Problem("只能重发本人已保存的验收或关闭决定") }
         return try transaction {
             let key = [scope,job.id.uuidString]
-            guard try rows("SELECT j FROM development WHERE s=? AND i=?",key,DevJob.self).first == job else {
+            guard try rows("SELECT \(Self.jobJSON) FROM development d WHERE s=? AND i=?",key,DevJob.self,
+                           decodingError:InvalidJob.record).first == job else {
                 throw Problem("原单已变化，请重新核对")
             }
             let revision = UUID()
@@ -347,9 +382,11 @@ final class HistoryStore {
     }
 
     private func writeJob(_ job: DevJob, replacing previous: DevJob?, in scope: String) throws {
+        try validate(job)
         if let previous {
             let key = [scope, job.id.uuidString]
-            guard let raw = try rows("SELECT json_quote(j) FROM development WHERE s=? AND i=?", key, String.self).first,
+            guard let raw = try rows("SELECT json_quote(\(Self.jobJSON)) FROM development d WHERE s=? AND i=?",
+                                     key,String.self,decodingError:InvalidJob.record).first,
                   try JSONDecoder().decode(DevJob.self, from:Data(raw.utf8)) == previous
             else { throw Problem("开发单已更新，请刷新后重试") }
             _ = try run("UPDATE development SET j=? WHERE s=? AND i=? AND j=?",
@@ -361,7 +398,8 @@ final class HistoryStore {
         guard sqlite3_changes(db) == 1 else { throw Problem("开发单已更新，请刷新后重试") }
     }
 
-    private func rows<T: Decodable>(_ sql: String, _ args: [String], _ type: T.Type) throws -> [T] {
+    private func rows<T: Decodable>(_ sql: String, _ args: [String], _ type: T.Type,
+                                    decodingError: Error? = nil) throws -> [T] {
         var q: OpaquePointer?
         defer { sqlite3_finalize(q) }
         guard sqlite3_prepare_v2(db, sql, -1, &q, nil) == SQLITE_OK else { throw err }
@@ -377,7 +415,7 @@ final class HistoryStore {
             case SQLITE_ROW:
                 guard let t = sqlite3_column_text(q, 0),
                       let event = try? JSONDecoder().decode(type,
-                        from: Data(bytes: t, count: Int(sqlite3_column_bytes(q, 0)))) else { throw err }
+                        from: Data(bytes: t, count: Int(sqlite3_column_bytes(q, 0)))) else { throw decodingError ?? err }
                 events.append(event)
             default: throw err
             }

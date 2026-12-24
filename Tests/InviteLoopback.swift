@@ -68,6 +68,14 @@ import Network
 
     static func main() async throws {
         guard ProcessInfo.processInfo.environment["TEAM_BOX"] != nil else { throw Problem("Missing test inbox") }
+        if CommandLine.arguments.dropFirst().first == "--test-stored-reviews" {
+            do { try await checkStoredReviews() }
+            catch {
+                print("FAIL stored reviews · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--test-review-restore" {
             do { try await checkReviewRestore() }
             catch {
@@ -132,6 +140,7 @@ import Network
         try await checkRestore()
         try await checkDecisionReplay()
         try await checkReviewRestore()
+        try await checkStoredReviews()
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
         try await checkCodeup()
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""

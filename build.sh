@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.11
-build=43
+suffix=-alpha.12
+build=44
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -61,8 +61,8 @@ if [[ "${1:-}" == "--test" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/PRReviewTests.swift Tests/AcceptanceReceipt.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift Tests/TeamReceiptTests.swift Tests/PairReceiptTests.swift Tests/main.swift -o "$temp/check"
     "$temp/check"
 fi
-if [[ "${1:-}" == "--test" || "${1:-}" == "--test-restore" || "${1:-}" == "--test-decision-replay" || "${1:-}" == "--test-review-restore" || "${1:-}" == "--test-plan-blocks" || "${1:-}" == "--test-plan-restore" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" || "${1:-}" == "--test-ci-recovery" || "${1:-}" == "--observe-pr-ci" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift -D LOOPBACK_TEST Tests/InviteLoopback.swift Tests/IntakeLoopback.swift Tests/QuotaLoopback.swift Tests/CodeupLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/RestoreLoopback.swift Tests/DecisionLoopback.swift Tests/ReviewRestoreLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
+if [[ "${1:-}" == "--test" || "${1:-}" == "--test-restore" || "${1:-}" == "--test-decision-replay" || "${1:-}" == "--test-review-restore" || "${1:-}" == "--test-stored-reviews" || "${1:-}" == "--test-plan-blocks" || "${1:-}" == "--test-plan-restore" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" || "${1:-}" == "--test-ci-recovery" || "${1:-}" == "--observe-pr-ci" ]]; then
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift -D LOOPBACK_TEST Tests/InviteLoopback.swift Tests/IntakeLoopback.swift Tests/QuotaLoopback.swift Tests/CodeupLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/RestoreLoopback.swift Tests/DecisionLoopback.swift Tests/ReviewRestoreLoopback.swift Tests/StoredReviewLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check" "$@"
     exit 0
 fi
