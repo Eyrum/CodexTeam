@@ -3,8 +3,20 @@ import Foundation
 // A local view of the latest Checks and commit statuses for one head SHA.
 // Keep run IDs, not just counts: a rerun must be reviewed even if it also passed.
 struct GitHubCI: Equatable, Sendable {
-    enum State: Equatable, Sendable {
-        case missing, passed, pending, failed, inconclusive, unknown
+    // Order by review priority. Missing is used for empty snapshots and removals.
+    enum State: Int, CaseIterable, Sendable {
+        case failed, unknown, pending, missing, inconclusive, passed
+
+        var title: String {
+            switch self {
+            case .failed: "失败或取消"
+            case .unknown: "未知"
+            case .pending: "进行中"
+            case .missing: "无记录"
+            case .inconclusive: "跳过或中性"
+            case .passed: "通过"
+            }
+        }
 
         var allowsReview: Bool {
             switch self {
@@ -46,6 +58,7 @@ struct GitHubCI: Equatable, Sendable {
         let item: Item
         let previous: Item?
         var id: String { item.id }
+        var priority: Int { (kind == .removed ? State.missing : item.state).rawValue }
 
         var label: String {
             switch kind {
@@ -83,29 +96,31 @@ struct GitHubCI: Equatable, Sendable {
         for item in older.items where !current.contains(item.id) && !paired.contains(item.id) {
             changes.append(Change(kind:.removed,item:item,previous:nil))
         }
-        return changes
+        return changes.sorted { $0.priority < $1.priority }
     }
 
     let items: [Item]
 
     var state: State {
-        if items.isEmpty { return .missing }
-        for result in [State.failed, .unknown, .pending, .inconclusive] {
-            if items.contains(where:{ $0.state == result }) { return result }
+        items.lazy.map(\.state).min { $0.rawValue < $1.rawValue } ?? .missing
+    }
+
+    // Filtering is presentation-only. Keep all IDs and timestamps for the final read.
+    func reviewItems(hidePassed: Bool) -> [Item] {
+        let grouped = Dictionary(grouping:items,by:\.state)
+        return State.allCases.flatMap { state -> [Item] in
+            if state == .passed && hidePassed && grouped.count > 1 { return [] }
+            return grouped[state] ?? []
         }
-        return .passed
     }
 
     var summary: String {
-        let passed = items.filter { $0.state == .passed }.count
-        switch state {
-        case .missing: return "未找到此提交的 CI 记录"
-        case .passed: return "已读取的 \(passed) 项检查均通过"
-        case .pending: return "CI 尚未结束 · \(passed)/\(items.count) 通过"
-        case .failed: return "CI 有失败或取消 · \(passed)/\(items.count) 通过"
-        case .inconclusive: return "含跳过或中性结果 · \(passed)/\(items.count) 通过"
-        case .unknown: return "CI 返回未知状态，请到 GitHub 核实"
-        }
+        if items.isEmpty { return "未找到此提交的 CI 记录" }
+        if state == .passed { return "已读取的 \(items.count) 项检查均通过" }
+        let counts = Dictionary(grouping:items,by:\.state).mapValues(\.count)
+        return State.allCases.compactMap { state in
+            counts[state].map { "\(state.title) \($0)" }
+        }.joined(separator:" · ")
     }
 
     private struct Check: Decodable {
@@ -188,7 +203,8 @@ struct GitHubCI: Equatable, Sendable {
                 count = value.total_count
                 items = value.check_runs.map {
                     Item(id:"check-\($0.id)",name:$0.name,state:$0.outcome,
-                         detail:$0.conclusion ?? $0.status,timestamp:$0.completed_at,run:$0.run)
+                         detail:$0.status == "completed" ? ($0.conclusion ?? "unknown") : $0.status,
+                         timestamp:$0.completed_at,run:$0.run)
                 }
             } else {
                 guard let value = try? decoder.decode(Statuses.self,from:data),

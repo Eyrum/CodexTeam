@@ -27,15 +27,30 @@ struct GitHubPR: Sendable, Equatable {
         private(set) var checked: Checked?
         private(set) var changes = [GitHubCI.Change]()
         var reviewed = false
+        static let refreshLimit = 10
+        static let refreshSeconds = 30
+        private(set) var remaining = 0
+
+        var canFollow: Bool {
+            guard let state = checked?.ci.state else { return false }
+            return state == .pending || state == .failed
+        }
+
+        mutating func follow(_ enabled: Bool) {
+            remaining = enabled && canFollow ? Self.refreshLimit : 0
+        }
 
         mutating func replace(with latest: Checked) {
             reviewed = false
             if let old = checked, old.request == latest.request, old.baseSHA == latest.baseSHA {
                 changes = latest.ci.changes(since:old.ci)
+                if remaining > 0 { remaining -= 1 }
             } else {
                 changes = []
+                remaining = 0
             }
             checked = latest
+            if !canFollow { remaining = 0 }
         }
     }
 

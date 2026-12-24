@@ -55,6 +55,17 @@ func testGitHubCI() async throws {
     let red = try statuses([status(101,"failure")],state:"failure",count:101)
     let all = try await fetch(many,contexts,nextRuns:last,nextStatuses:red)
     try check(all.state == .failed && all.items.count == 202)
+    try check(all.reviewItems(hidePassed:true).map(\.id) == ["status-101"])
+    try check(all.reviewItems(hidePassed:false).first?.id == "status-101")
+    try check(both.reviewItems(hidePassed:true) == both.items)
+    let mixed = try await fetch(runs([run(1,"success"),run(2,"neutral"),run(3,"future"),run(4,nil,status:"queued")]),
+                                statuses([status(5,"failure"),status(6,"pending")],state:"failure"))
+    let priority: [GitHubCI.State] = [.failed,.unknown,.pending,.pending,.inconclusive,.passed]
+    try check(mixed.reviewItems(hidePassed:false).map(\.state) == priority)
+    try check(mixed.reviewItems(hidePassed:true).map(\.state) == Array(priority.dropLast()))
+    try check(mixed.changes(since:missing).map(\.item.state) == priority)
+    try check(mixed.summary == "失败或取消 1 · 未知 1 · 进行中 2 · 跳过或中性 1 · 通过 1")
+    try check(mixed.state == .failed && !mixed.state.allowsReview)
     let reverse = try runs((1...100).reversed().map { run($0,"success") },count:101)
     try check(try await fetch(reverse,contexts,nextRuns:last,nextStatuses:red) == all)
 
@@ -100,11 +111,46 @@ func testGitHubCI() async throws {
                  job(2,"success",app:98),job(2,"success",name:"Other test"),external] {
         let unrelated = try await fetch(runs([item]),green)
         let separate = unrelated.changes(since:first)
-        try check(separate.map(\.kind) == [.added,.removed])
+        try check(separate.map(\.kind) == [.removed,.added])
     }
     let duplicate = try await fetch(runs([job(2,"success"),job(3,"success")]),green)
     try check(!duplicate.changes(since:first).contains { $0.kind == .rerun })
     try check(!first.changes(since:duplicate).contains { $0.kind == .rerun })
+    // Two failures start together. The retries start and finish separately.
+    func replay(_ ids: [String], override: [String:Any] = [:]) throws -> GitHubCIReplay {
+        try GitHubCIReplay.load(["org/project",sha] + ids) { path,_ in
+            guard let id = Int(path.split(separator:"/").last ?? ""), (1...4).contains(id) else {
+                throw Problem("unexpected test job")
+            }
+            let failed = id.isMultiple(of:2) == false
+            let times = [("00","03"),("04","06"),("00","03"),("05","07")][id-1]
+            var record = job(id,failed ? "failure" : "success",name:id <= 2 ? "Swift" : "Python")
+            record["run_id"] = 77
+            record["run_attempt"] = failed ? 1 : 2
+            record["started_at"] = "2026-01-01T00:00:\(times.0)Z"
+            record["completed_at"] = "2026-01-01T00:00:\(times.1)Z"
+            if id == 4 { record.merge(override) { _,new in new } }
+            return try JSONSerialization.data(withJSONObject:record)
+        }
+    }
+    let ids = ["1","2","3","4"]
+    let batch = try replay(ids)
+    try check(batch.initialFrames.count == 1 && batch.retryFrames.count == 3)
+    try check(try await fetch(batch.initialFrames[0],emptyStatuses).items.map(\.state) == [.pending,.pending])
+    try check(try await fetch(batch.retryFrames[0],emptyStatuses).items.map(\.state) == [.pending,.failed])
+    try check(try await fetch(batch.retryFrames[1],emptyStatuses).items.map(\.state) == [.pending,.pending])
+    try check(try await fetch(batch.retryFrames[2],emptyStatuses).items.map(\.state) == [.passed,.pending])
+    let recovered = try await fetch(batch.recovered,emptyStatuses)
+    let failures = try await fetch(batch.failed,emptyStatuses)
+    try check(recovered.changes(since:failures).map(\.kind) == [.rerun,.rerun])
+    try check(try replay(["1","2"]).count == 1)
+    for invalid in [[],["1"],["1","1"],["2","1"],["1","4"],["1","2","3"],ids + ids + ids] {
+        try check((try? replay(invalid)) == nil)
+    }
+    let invalidFields: [[String:Any]] = [["run_attempt":3],["run_id":88],["app_id":100],["head_sha":"bad"],
+                                         ["started_at":"2026-01-01T00:00:02Z"],["completed_at":"2026-01-01T00:00:01Z"]]
+    for override in invalidFields { try check((try? replay(ids,override:override)) == nil) }
+    print("CI batch: review priority, pagination, filters, staggered retries and invalid groups passed")
     print("CI changes: recovery, same outcome, missing, duplicates, context and workflow isolation passed")
     print("GitHub CI: outcomes, contexts, SHA, pagination, duplicates and partial responses passed")
 }

@@ -3,6 +3,7 @@ import SwiftUI
 struct GitHubCISummary: View {
     let ci: GitHubCI
     let changes: [GitHubCI.Change]
+    @State private var hidePassed = true
 
     @ViewBuilder private func icon(_ state: GitHubCI.State) -> some View {
         switch state {
@@ -14,12 +15,21 @@ struct GitHubCISummary: View {
     }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:5) {
-            Label { Text(verbatim:ci.summary).fontWeight(.medium) } icon: { icon(ci.state) }
+        let visible = ci.reviewItems(hidePassed:hidePassed)
+        let mixed = ci.state != .passed && ci.items.contains { $0.state == .passed }
+        return VStack(alignment:.leading,spacing:5) {
+            Label {
+                Text(verbatim:ci.summary).fontWeight(.medium).fixedSize(horizontal:false,vertical:true)
+            } icon: { icon(ci.state) }
             if !changes.isEmpty {
-                Text("与上次核对相比 · \(changes.count) 项变化").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text("与上次核对相比 · \(changes.count) 项变化").foregroundStyle(.secondary)
+                    if changes.contains(where:{ $0.kind == .removed }) {
+                        Text("有检查不再返回，请核实原因").foregroundStyle(.orange)
+                    }
+                }.font(.caption)
                 ScrollView {
-                    LazyVStack(alignment:.leading,spacing:5) {
+                    LazyVStack(alignment:.leading,spacing:0) {
                         ForEach(changes) { change in
                             HStack {
                                 if change.kind == .removed {
@@ -29,26 +39,32 @@ struct GitHubCISummary: View {
                                 }
                                 Text(verbatim:change.item.name).lineLimit(1).truncationMode(.middle)
                                 Spacer()
-                                Text(verbatim:change.label).font(.caption).lineLimit(1)
-                            }.help(change.item.name + " · " + change.label)
+                                Text(verbatim:change.label).font(.caption).lineLimit(1).layoutPriority(1)
+                            }.frame(height:22).help(change.item.name + " · " + change.label)
                         }
                     }
                 }.frame(height:min(66,CGFloat(changes.count)*22))
             }
             if !ci.items.isEmpty {
-                DisclosureGroup("查看检查与提交状态") {
+                DisclosureGroup {
                     ScrollView {
-                        LazyVStack(alignment:.leading,spacing:6) {
-                            ForEach(ci.items) { item in
+                        LazyVStack(alignment:.leading,spacing:0) {
+                            ForEach(visible) { item in
                                 HStack {
                                     icon(item.state)
                                     Text(verbatim:item.name).lineLimit(1).truncationMode(.middle)
                                     Spacer()
-                                    Text(verbatim:item.detail).font(.caption.monospaced()).lineLimit(1)
-                                }.help(item.name)
+                                    Text(verbatim:item.detail).font(.caption.monospaced()).lineLimit(1).layoutPriority(1)
+                                }.frame(height:24).help(item.name + " · " + item.detail)
                             }
                         }
-                    }.frame(height:min(96,CGFloat(ci.items.count)*24))
+                    }.frame(height:min(96,CGFloat(visible.count)*24))
+                } label: {
+                    Text("查看检查与提交状态（\(visible.count)/\(ci.items.count)）")
+                    Spacer()
+                    if mixed {
+                        Toggle("隐藏已通过",isOn:$hidePassed).toggleStyle(.checkbox)
+                    }
                 }.font(.callout)
             }
             if !ci.state.allowsReview {
@@ -137,6 +153,25 @@ struct PRAcceptancePanel: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    // The sheet owns the delay. Leaving it, changing scope, or starting any
+    // read cancels that delay. A follow-up read can never request acceptance.
+    private var followControl: some View {
+        let seconds = GitHubPR.Review.refreshSeconds
+        let limit = GitHubPR.Review.refreshLimit
+        let following = review.remaining > 0
+        let next = stale || operation != nil ? 0 : review.remaining
+        let title = following ? "停止定时核对（剩 \(review.remaining) 次）" : "每 \(seconds) 秒核对（最多 \(limit) 次）"
+        return Button(title) { review.follow(!following) }
+            .controlSize(.small)
+            .help("仅在此窗口只读核对。不会启动工作流或自动验收。")
+            .task(id:next) {
+                guard next > 0 else { return }
+                do { try await Task.sleep(for:.seconds(seconds)) } catch { return }
+                guard !Task.isCancelled, review.remaining == next, review.canFollow else { return }
+                verify(accept:false)
+            }
+    }
+
     private var details: some View {
         VStack(alignment:.leading,spacing:6) {
             Text(verbatim:job.prURL ?? "").fontWeight(.medium)
@@ -185,6 +220,7 @@ struct PRAcceptancePanel: View {
                     HStack {
                         Text("元数据匹配 · 基准 \(checked.baseSHA.prefix(12))").font(.callout)
                         Spacer()
+                        if review.canFollow { followControl }
                         Button("重新核对") { verify(accept:false) }.controlSize(.small)
                     }
                     GitHubCISummary(ci:checked.ci,changes:review.changes)
@@ -238,7 +274,7 @@ struct PRAcceptancePanel: View {
                     }.buttonStyle(.borderedProminent).disabled(working || stale || !ready || !review.reviewed)
                 }
             }
-        }.onDisappear { operation?.cancel() }
+        }.onDisappear { review.follow(false); operation?.cancel() }
             .textFieldStyle(.roundedBorder).textSelection(.enabled).padding(20).frame(width:580)
     }
 }

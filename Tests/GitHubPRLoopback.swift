@@ -76,6 +76,27 @@ extension InviteLoopback {
             if let replay, resource == .checks(1) { return replay.failed }
             return try await read(order,resource)
         }
+        let forbidden: GitHubPR.Reader = { _,_ in preconditionFailure("invalid results must not access GitHub") }
+        func assertBlocked(_ result: GitHubPR.Checked) async throws {
+            let prior = a.jobs[0]
+            do {
+                try await a.acceptPR(result,read:forbidden)
+                throw Problem("未拦截未通过的 CI")
+            } catch let issue as Problem where issue.localizedDescription.contains("请先处理 CI") {}
+            guard a.jobs[0] == prior, prior.accepted == nil, b.jobs[0].accepted == nil,
+                  a.pendingSync.isEmpty, b.pendingSync.isEmpty else { throw Problem("CI 拦截后发生了写入") }
+        }
+        func checkRunning(_ pages: [Data]) async throws {
+            for page in pages {
+                let current = try await a.checkPR(request(),read:{ order,resource in
+                    if resource == .checks(1) { return page }
+                    return try await offline(order,resource)
+                })
+                guard current.ci.items.contains(where:{ $0.state == .pending }) else { throw Problem("缺少进行中作业") }
+                try await assertBlocked(current)
+                print("PR CI 本机时间推演 · \(current.ci.summary) · 已拦截")
+            }
+        }
         try await connect()
         do {
             _ = try await a.checkPR(request(),read:read)
@@ -90,7 +111,9 @@ extension InviteLoopback {
         let fix = DevPRReply(reviewId:review.reviewId,text:"仅测试核对流程",delivery:.init(headSHA:head,tests:"隔离测试，不代表 CI"))
         try b.reviewPR(.respond(fix,reviewedSHA:old),job:b.jobs[0],binding:b.lifecycleBinding!)
         try await wait("fix delivered") { a.jobs[0].headSHA == head && b.pendingSync.isEmpty }
+        if let replay { try await checkRunning(replay.initialFrames) }
         let before = try await a.checkPR(request(),read:failedRead)
+        if replay != nil { try await assertBlocked(before) }
         let saved = a.jobs[0]
         precondition(saved.accepted == nil && saved.originalDelivery?.headSHA == old)
         a.stop()
@@ -98,7 +121,6 @@ extension InviteLoopback {
         a = Peer(store:left,historyURL:storeA)
         try await connect()
         precondition(a.jobs[0] == saved)
-        let forbidden: GitHubPR.Reader = { _,_ in preconditionFailure("invalid results must not access GitHub") }
         do { try await a.acceptPR(before,read:forbidden); preconditionFailure("expired binding") } catch {}
         if live == nil && replay == nil {
             let checked = try await a.checkPR(request(),read:read)
@@ -145,6 +167,73 @@ extension InviteLoopback {
             } catch {}
             precondition(a.jobs[0] == saved && a.pendingSync.isEmpty)
             print("PR CI: rerun, failure, cancellation, pending, unknown and API error rejected")
+            // The same number of successes does not authorize a different set
+            // of checks. Change a check and a commit status in the final read.
+            func batch(_ id: Int, check: String, status: String) -> GitHubPR.Reader {
+                let runs = Data("""
+                {"total_count":2,"check_runs":[
+                  {"id":1,"name":"unit","head_sha":"\(head)","status":"completed","conclusion":"success"},
+                  {"id":\(id),"name":"integration","head_sha":"\(head)","status":"completed","conclusion":"\(check)",
+                   "app_id":7,"details_url":"https://github.com/org/project/actions/runs/33/job/\(id)"}]}
+                """.utf8)
+                let contexts = Data("""
+                {"total_count":1,"sha":"\(head)","state":"\(status)","statuses":[{"id":\(id),"context":"lint","state":"\(status)"}]}
+                """.utf8)
+                return { _,resource in
+                    switch resource {
+                    case .metadata: data
+                    case .checks(1): runs
+                    case .statuses(1): contexts
+                    default: preconditionFailure("unexpected batch page")
+                    }
+                }
+            }
+            let prior = try await a.checkPR(request(),read:batch(10,check:"success",status:"success"))
+            for (result,status,state) in [("success","success",GitHubCI.State.passed),
+                                          ("failure","pending",.failed),("success","pending",.pending)] {
+                let latest = batch(11,check:result,status:status)
+                var review = GitHubPR.Review()
+                review.replace(with:prior)
+                review.reviewed = true
+                do { try await a.acceptPR(prior,read:latest); preconditionFailure("batch change accepted") }
+                catch let change as GitHubPR.CIChanged {
+                    review.replace(with:change.latest)
+                    precondition(!review.reviewed && change.latest.ci.state == state && review.changes.count == 2)
+                    precondition(review.changes.contains { $0.kind == .rerun && $0.item.id == "check-11" })
+                    precondition(review.changes.contains { $0.kind == .updated && $0.item.id == "status-11" })
+                    if state == .passed { precondition(change.latest.ci.summary == prior.ci.summary) }
+                    else { try await assertBlocked(change.latest) }
+                }
+                precondition(a.jobs[0] == saved && b.jobs[0].accepted == nil && a.pendingSync.isEmpty && b.pendingSync.isEmpty)
+            }
+            print("PR CI batch: simultaneous checks and statuses, unchanged counts and partial recovery rejected")
+            var follow = GitHubPR.Review()
+            follow.replace(with:pending)
+            precondition(follow.canFollow && follow.remaining == 0)
+            follow.follow(true)
+            for left in (0..<GitHubPR.Review.refreshLimit).reversed() {
+                follow.replace(with:pending)
+                precondition(follow.remaining == left && !follow.reviewed)
+            }
+            follow.follow(true)
+            follow.follow(false)
+            precondition(follow.remaining == 0)
+            follow.follow(true)
+            let failed = try await a.checkPR(request(),read:batch(12,check:"failure",status:"pending"))
+            follow.replace(with:failed)
+            precondition(follow.remaining == GitHubPR.Review.refreshLimit - 1 && follow.canFollow)
+            follow.replace(with:prior)
+            follow.follow(true)
+            precondition(follow.remaining == 0 && !follow.canFollow && !follow.reviewed)
+            follow.replace(with:pending)
+            follow.follow(true)
+            follow.replace(with:.init(request:pending.request,baseSHA:old,ci:pending.ci))
+            precondition(follow.remaining == 0 && follow.changes.isEmpty)
+            follow.follow(true)
+            follow.replace(with:.init(request:before.request,baseSHA:old,ci:pending.ci))
+            precondition(follow.remaining == 0 && follow.changes.isEmpty)
+            precondition(a.jobs[0] == saved && b.jobs[0].accepted == nil && a.pendingSync.isEmpty)
+            print("PR CI follow: opt-in, limit, stop, recovery, base and binding changes passed")
             let invalid: [[String:Any]] = [
                 ["number":8],["draft":true],["state":"closed"],["user":["login":"other"]],
                 ["body":"\(id.uuidString)0"],["body":NSNull()],["head":["repo":NSNull(),"ref":"fix","sha":head]],
@@ -193,26 +282,24 @@ extension InviteLoopback {
             print("PR check: metadata, base and head changes, transport failure, cancellation and rebind passed")
         }
         var reviewState = GitHubPR.Review()
-        if replay != nil {
+        if let replay {
             let failure = try await a.checkPR(request(),read:failedRead)
-            guard failure.ci.state == .failed, failure.ci == before.ci else { throw Problem("失败状态没有恢复") }
+            guard failure.ci.items.count == replay.count, failure.ci.items.allSatisfy({ $0.state == .failed }),
+                  failure.ci == before.ci else { throw Problem("失败状态没有恢复") }
             reviewState.replace(with:failure)
-            do {
-                try await a.acceptPR(failure,read:forbidden)
-                throw Problem("未拦截失败的 CI")
-            } catch let issue as Problem where issue.localizedDescription.contains("请先处理 CI") {}
-            guard a.jobs[0] == saved, a.pendingSync.isEmpty, b.jobs[0].accepted == nil else {
-                throw Problem("失败检查触发了验收写入")
-            }
+            try await assertBlocked(failure)
+            print("PR CI 历史记录 · \(failure.ci.summary) · 重启前后均拦截")
+            try await checkRunning(replay.retryFrames)
         }
         let checked = try await a.checkPR(request(),read:read)
         reviewState.replace(with:checked)
-        if replay != nil {
-            guard checked.ci.state == .passed, !reviewState.reviewed, reviewState.changes.count == 1,
-                  let change = reviewState.changes.first, change.kind == .rerun,
-                  change.previous?.state == .failed, change.item.state == .passed,
-                  a.jobs[0].accepted == nil else { throw Problem("未匹配同一作业的重跑，或重跑后发生自动验收") }
-            print("PR CI recovery · \(change.label) · 失败时拒绝，成功后仍待确认")
+        if let replay {
+            guard checked.ci.state == .passed, !reviewState.reviewed, reviewState.changes.count == replay.count,
+                  reviewState.changes.allSatisfy({ $0.kind == .rerun && $0.previous?.state == .failed && $0.item.state == .passed }),
+                  a.jobs[0] == saved, b.jobs[0].accepted == nil, a.pendingSync.isEmpty else {
+                throw Problem("未匹配同一作业的重跑，或重跑后发生自动验收")
+            }
+            print("PR CI recovery · \(replay.count) 项重跑 · failure → success · 成功后仍待确认")
         }
         print("PR CI · \(head.prefix(12)) · \(checked.ci.summary)")
         try await a.acceptPR(checked,read:read)
