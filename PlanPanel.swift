@@ -12,8 +12,19 @@ import SwiftUI
     @State private var creating = false
     @State private var confirmArchive = false
     @State private var handoff: Handoff?
+    @State private var opened: OpenJob?
+    @State private var query = ""
+    @State private var filter = Filter.all
+    @State private var expanded = Set<UUID>()
     @State private var problem = ""
     @State private var notice = ""
+
+    private enum Filter { case all, attention, handoffs }
+    private struct OpenJob: Identifiable {
+        let id: UUID
+        let target: DevPlan.Target
+        let peer: Peer
+    }
 
     private struct Handoff: Identifiable {
         let id = UUID()
@@ -42,6 +53,7 @@ import SwiftUI
             let current = try store.children(of:selected)
             children = current
             targets = members.compactMap(\.planTarget)
+            if let opened, opened.peer.planTarget != opened.target { self.opened = nil }
             conflicts = Set(current.compactMap { child in
                 guard let peer = members.first(where:{ child.matches($0.planTarget) }),
                       peer.syncConflicts.contains(child.id) else { return nil }
@@ -131,8 +143,16 @@ import SwiftUI
             Text("父任务和分工表仅保存在本机。成员仅收到各自的开发单，须分别批准和验收。")
                 .foregroundStyle(.secondary)
         }
-        .padding(22).frame(width:740,height:630)
+        .padding(22).frame(width:740,height:650)
         .onAppear { loadPlans() }
+        .onChange(of:selected) { _,_ in
+            query = ""
+            filter = .all
+            expanded.removeAll()
+        }
+        .sheet(item:$opened) { item in
+            DevelopmentPanel(peer:item.peer,topic:item.target.topic,initialTask:item.id)
+        }
         .sheet(isPresented:$creating) {
             NewPlanPanel(topic:members.compactMap { $0.planTarget?.topic }.first) { plan in
                 guard let store else { throw Problem("无法读取本机历史") }
@@ -171,42 +191,97 @@ import SwiftUI
         }
     }
 
+    private func reminder(_ child: DevPlan.Child, _ progress: DevPlan.Progress) -> DevPlan.Reminder? {
+        progress.reminder(for:child,connected:targets.contains { child.matches($0) },archived:selected?.archived == true)
+    }
+
+    @ViewBuilder private func record(_ child: DevPlan.Child, _ progress: DevPlan.Progress) -> some View {
+        let connected = targets.first { child.matches($0) }
+        HStack {
+            Text(connected?.label ?? "成员 \(child.member)").bold().lineLimit(1)
+            Text(child.id.uuidString.prefix(8)).font(.caption.monospaced()).help(child.id.uuidString)
+            if connected != nil { Text(verbatim:child.job.repository).lineLimit(1) }
+            else { Text("原连接未就绪 · 上次记录").foregroundStyle(.secondary).lineLimit(1) }
+            Spacer()
+            if child.successor != nil { Text(child.job.state.label).foregroundStyle(.secondary) }
+            else if child.job.closed == true { Text("已关闭").foregroundStyle(.secondary) }
+            let stage = progress.stage(child)
+            Text(stage == .delivery && child.previous != nil ? "交接待送达" : stage.rawValue).bold()
+            if let connected {
+                Button("查看单据") {
+                    guard let peer = members.first(where:{ $0.planTarget == connected }),
+                          peer.jobs.contains(where:{ $0.id == child.id }) else {
+                        notice = "原连接或开发单已变化，请重新核对。"
+                        refresh()
+                        return
+                    }
+                    opened = OpenJob(id:child.id,target:connected,peer:peer)
+                }.controlSize(.small)
+            }
+            handoffMenu(child)
+        }
+        if connected != nil {
+            Text(verbatim:child.job.text).lineLimit(2)
+            if child.job.state == .claimed, let last = child.job.progress {
+                Text(verbatim:"最近进度 · " + last.message).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+    }
+
     @ViewBuilder private func summary(_ progress: DevPlan.Progress) -> some View {
+        let attention = progress.chains.filter { reminder($0.current,progress) != nil }
+        let transfers = progress.chains.filter { !$0.history.isEmpty }
+        let rows = filter == .attention ? attention : (filter == .handoffs ? transfers : progress.chains)
+        let visible = rows.filter { $0.matches(query) }
         HStack {
             Text("已验收 \(progress.accepted) / \(progress.total)").font(.headline)
             ProgressView(value:Double(progress.accepted),total:Double(max(1,progress.total))).tint(.teal)
             Text("待验收 \(progress.awaitingReview)　异常 \(progress.exceptions)").monospacedDigit()
         }
+        if !children.isEmpty {
+            HStack {
+                Picker("范围",selection:$filter) {
+                    Text("全部 \(progress.total)").tag(Filter.all)
+                    Text("待处理 \(attention.count)").tag(Filter.attention)
+                    Text("有交接 \(transfers.count)").tag(Filter.handoffs)
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                TextField("原单或接续单号前缀",text:$query).textFieldStyle(.roundedBorder)
+                    .onChange(of:query) { _,text in
+                        let prefix = text.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
+                        expanded = Set(transfers.filter { $0.matchesHistory(prefix) }.map(\.id))
+                    }
+                if !query.isEmpty { Button("清除") { query = "" } }
+            }
+        }
         ScrollView {
-            VStack(alignment:.leading,spacing:10) {
+            LazyVStack(alignment:.leading,spacing:10) {
                 if children.isEmpty {
                     Text(selected?.archived == true ? "归档时没有子任务。" : "选择已绑定同一可信主题的成员，点「分派」添加子任务。")
                         .foregroundStyle(.secondary).padding(.vertical,20)
+                } else if visible.isEmpty {
+                    Text(query.isEmpty && filter == .attention ? "当前没有待处理事项。" : "没有符合条件的子任务。")
+                        .foregroundStyle(.secondary).padding(.vertical,20)
                 }
-                ForEach(children) { child in
-                    let connected = targets.first { child.matches($0) }
+                ForEach(visible) { chain in
                     VStack(alignment:.leading,spacing:5) {
-                        HStack {
-                            Text(connected?.label ?? "成员 \(child.member)").bold().lineLimit(1)
-                            Text(child.id.uuidString.prefix(8)).font(.caption.monospaced())
-                            if connected != nil { Text(verbatim:child.job.repository).lineLimit(1) }
-                            else { Text("原连接未就绪 · 上次记录").foregroundStyle(.secondary) }
-                            Spacer()
-                            if child.job.closed == true { Text("已关闭").foregroundStyle(.secondary) }
-                            Text(progress.stage(child).rawValue).bold()
-                            handoffMenu(child)
+                        record(chain.current,progress)
+                        if let action = reminder(chain.current,progress) {
+                            Label(action.hint,systemImage:"bell").font(.callout).foregroundStyle(Color.accentColor)
                         }
-                        if let previous = child.previous {
-                            Text("接续 \(previous.uuidString.prefix(8))").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let successor = child.successor {
-                            Text("转交至 \(successor.uuidString.prefix(8)) · 原单保留，不重复计数").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if connected != nil {
-                            Text(verbatim:child.job.text).lineLimit(2)
-                            if child.job.state == .claimed, let last = child.job.progress {
-                                Text(verbatim:"最近进度 · " + last.message).foregroundStyle(.secondary).lineLimit(2)
-                            }
+                        if !chain.history.isEmpty {
+                            DisclosureGroup("交接历史 · \(chain.history.count) 次 · 从原单到当前单",
+                                            isExpanded:Binding(get:{ expanded.contains(chain.id) },set:{ open in
+                                if open { expanded.insert(chain.id) } else { expanded.remove(chain.id) }
+                            })) {
+                                ForEach(chain.history) { prior in
+                                    VStack(alignment:.leading,spacing:4) {
+                                        record(prior,progress)
+                                        if let next = prior.successor {
+                                            Text("转交至 \(next.uuidString.prefix(8))").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }.padding(.vertical,4).frame(maxWidth:.infinity,alignment:.leading)
+                                }
+                            }.font(.callout)
                         }
                     }.textSelection(.enabled)
                     Divider()

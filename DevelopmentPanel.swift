@@ -11,6 +11,12 @@ struct DevelopmentPanel: View {
     @State private var filter = DevInboxItem.Filter.all
     @State private var search = ""
 
+    init(peer: Peer, topic: Topic, initialTask: UUID? = nil) {
+        self.peer = peer
+        self.topic = topic
+        _search = State(initialValue:initialTask?.uuidString ?? "")
+    }
+
     @State private var inspecting: UUID?
     @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
     @State private var wakePlan: ProjectWake?

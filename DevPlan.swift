@@ -58,15 +58,71 @@ struct DevPlan: Codable, Equatable, Identifiable {
         }
     }
 
+    struct Chain: Identifiable {
+        let id: UUID
+        fileprivate(set) var history: [Child] = []
+        fileprivate(set) var current: Child
+
+        func matches(_ query: String) -> Bool {
+            let prefix = query.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
+            return prefix.isEmpty || current.id.uuidString.hasPrefix(prefix) || matchesHistory(prefix)
+        }
+
+        func matchesHistory(_ prefix: String) -> Bool {
+            !prefix.isEmpty && history.contains { $0.id.uuidString.hasPrefix(prefix) }
+        }
+    }
+
+    enum Reminder: Equatable {
+        case inbox(DevInboxItem.Attention), reconnect, handoff
+
+        var hint: String {
+            switch self {
+            case .inbox(let attention): attention.hint
+            case .reconnect: "恢复原可信连接和主题后，核对上次记录。"
+            case .handoff: "本项未交付，可交接给其他成员，或保留结果后归档。"
+            }
+        }
+    }
+
     struct Progress {
         let children: [Child]
         let conflicts: Set<UUID>
         private let awaitingDelivery: Set<UUID>
+        let chains: [Chain]
 
         init(children: [Child], conflicts: Set<UUID>) {
             self.children = children
             self.conflicts = conflicts
             awaitingDelivery = Set(children.compactMap { $0.job.state == .sending ? $0.previous : nil })
+            // HistoryStore validates insertion order. Independent assignments can
+            // interleave even when they go to the same member.
+            var groups = [Chain](), positions = [UUID:Int]()
+            for child in children {
+                if let previous = child.previous, let index = positions.removeValue(forKey:previous) {
+                    let prior = groups[index].current
+                    groups[index].history.append(prior)
+                    groups[index].current = child
+                    positions[child.id] = index
+                } else {
+                    positions[child.id] = groups.count
+                    groups.append(Chain(id:child.id,current:child))
+                }
+            }
+            chains = groups
+        }
+
+        // Hints never grant permission to act. The member's development panel
+        // still checks the live binding and job before making any change.
+        func reminder(for child: Child, connected: Bool, archived: Bool) -> Reminder? {
+            guard !archived, child.successor == nil else { return nil }
+            if conflicts.contains(child.id) { return .inbox(.conflict) }
+            if child.canHandOff { return .handoff }
+            if child.job.closed == true && !child.pending { return nil }
+            if !connected { return .reconnect }
+            guard !child.pending else { return nil }
+            let item = DevInboxItem(job:child.job,sync:nil,execution:nil,waking:false,lifecycleReady:true)
+            return item.attention.map(Reminder.inbox)
         }
 
         enum Stage: String {
@@ -96,7 +152,7 @@ struct DevPlan: Codable, Equatable, Identifiable {
         }
 
         // Each handoff keeps the terminal record but replaces its share of the work.
-        var total: Int { children.filter { $0.successor == nil }.count }
+        var total: Int { chains.count }
         var accepted: Int { children.filter { stage($0) == .accepted }.count }
         var awaitingReview: Int { children.filter { stage($0) == .review }.count }
         var exceptions: Int {

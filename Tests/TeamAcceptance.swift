@@ -1,0 +1,245 @@
+import CryptoKit
+import Foundation
+
+// One coordinator process shares a temporary history across its connections.
+// Each member process has one connection, one key and a separate database.
+@MainActor final class TeamAcceptance {
+    private let peers: [Peer]
+    private let coordinator: Bool
+    private let mode: String
+    private let folder: URL
+    private let historyURL: URL
+    private let topic: Topic
+    private let repository = "fixture/team"
+    private let count: Int
+    private let slot: Int
+    private var role: String { coordinator ? "协调者" : "成员 \(slot)" }
+    private var address: URL { folder.appendingPathComponent("listener-\(slot)") }
+
+    // Both ends derive the fixture locally. No job ID or sibling data is sent
+    // over the test channel.
+    private struct Step {
+        let member: Int
+        let round: Int
+        var reject: Bool { round == 1 || (round == 0 && member == 1) }
+        var text: String { "验收样例 M\(member)-\(round)" }
+    }
+    private var steps: [Step] {
+        (1...count).map { Step(member:$0,round:0) }
+            + [Step(member:2,round:1),Step(member:count > 2 ? 3 : 1,round:2)]
+    }
+
+    init() throws {
+        let args = CommandLine.arguments
+        guard args.count == 6, ["local","bonjour","lan"].contains(args[2]),
+              let n = Int(args[4]), (2...4).contains(n), let index = Int(args[5]),
+              args[1] == "coordinator" ? index == 0 : (1...n).contains(index) else {
+            throw Problem("多人验收参数无效")
+        }
+        coordinator = args[1] == "coordinator"
+        mode = args[2]
+        folder = URL(fileURLWithPath:args[3],isDirectory:true)
+        topic = try Topic("CodexTeam","team-" + AppVersion.build)
+        count = n
+        slot = index
+        historyURL = folder.appendingPathComponent(UUID().uuidString + ".sqlite")
+        var connections = [Peer](), keys = Set<Data>()
+        for i in 1...(coordinator ? count : 1) {
+            guard let line = readLine(), let key = Data(base64Encoded:line), key.count == 32,
+                  keys.insert(key).inserted else { throw Problem("验收码无效或重复") }
+            let peer = Peer(member:i,store:SessionKey(data:key),historyURL:historyURL)
+            peer.testing = mode == "local"
+            peer.remaining = 0
+            connections.append(peer)
+        }
+        peers = connections
+    }
+
+    private func log(_ text: String) {
+        print("[\(role)] \(text)")
+        fflush(nil)
+    }
+
+    private func wait(_ label: String, connecting: Bool = false, until condition: () -> Bool) async throws {
+        let timeout: Double = connecting && mode == "lan" ? 180 : 30
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !condition() {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw Problem("等待超时 · " + label) }
+            for peer in peers {
+                guard peer.syncConflicts.isEmpty else { throw Problem("同步冲突 · " + label) }
+                peer.tick()
+            }
+            try await Task.sleep(for:.milliseconds(40))
+        }
+    }
+
+    private func connect() async throws {
+        log("\(RuntimeInfo.local.label) · \(mode) · 等待连接")
+        if coordinator {
+            for peer in peers {
+                try await peer.hostTrusted(mode == "local" ? "127.0.0.1" : "0.0.0.0")
+                try await wait("启动监听") { !peer.trustedAddress.isEmpty }
+                if mode == "local" {
+                    let file = folder.appendingPathComponent("listener-\(peer.member)")
+                    try Data(peer.trustedAddress.utf8).write(to:file,options:.atomic)
+                }
+            }
+        } else if mode == "local" {
+            try await wait("本机地址") { FileManager.default.fileExists(atPath:address.path) }
+            try await peers[0].joinTrusted(String(contentsOf:address,encoding:.utf8))
+        } else {
+            try await peers[0].findTrusted()
+        }
+        try await wait("全部连接",connecting:true) { peers.allSatisfy(\.online) }
+        for peer in peers { try peer.bind(topic) }
+        try await wait("绑定测试主题",connecting:true) { peers.allSatisfy { $0.planTarget != nil } }
+        guard peers.allSatisfy({ $0.trustedMode && $0.remoteInfo == RuntimeInfo.local &&
+            $0.jobs.isEmpty && !$0.allow && (mode != "lan" || ($0.usesLAN && PairAcceptance.native)) })
+        else { throw Problem("构建、测试主题或物理局域网条件不符") }
+        // Use one random per-run nonce for the comparison only. Pairwise
+        // transport keys remain independent, including for two guests on one Mac.
+        if coordinator {
+            let nonce = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+            let local = try PairAcceptance.bootTag(key:nonce)
+            for peer in peers { peer.checkpoint("run",value:nonce.base64EncodedString()) }
+            try await wait("核对所有成员") { peers.allSatisfy { $0.checkpoints["boot"] != nil } }
+            var systems: Set<String> = [local]
+            for peer in peers {
+                guard let tag = peer.checkpoints["boot"], Data(base64Encoded:tag)?.count == 32,
+                      peer.checkpoints["slot"] == "\(count)-\(peer.member)" else { throw Problem("成员编号或系统核对错误") }
+                systems.insert(tag)
+            }
+            guard systems.count == (mode == "lan" ? count + 1 : 1) else { throw Problem("启动会话数量不符，不能判为多机通过") }
+        } else {
+            let peer = peers[0]
+            try await wait("核对启动会话") { peer.checkpoints["run"] != nil }
+            guard let nonce = Data(base64Encoded:peer.checkpoints["run"] ?? ""), nonce.count == 32
+            else { throw Problem("缺少本次核对值") }
+            peer.allow = true
+            peer.checkpoint("slot",value:"\(count)-\(slot)")
+            peer.checkpoint("boot",value:try PairAcceptance.bootTag(key:nonce))
+        }
+    }
+
+    private func decide(_ action: DevLifecycle.Action, on peer: Peer) throws {
+        guard let binding = peer.lifecycleBinding, let job = peer.jobs.first else { throw Problem("原单或绑定失效") }
+        try peer.confirmLifecycle(action,job:job,binding:binding,note:"样例核对完成")
+    }
+
+    private func memberRun(_ peer: Peer) async throws {
+        let mine = steps.filter { $0.member == slot }
+        for (index,step) in mine.enumerated() {
+            try await wait("等待本人第 \(index+1) 单") { peer.jobs.count > index && peer.pendingSync.isEmpty }
+            guard peer.jobs.count == index+1, let job = peer.jobs.first, job.incoming,
+                  job.text == step.text, job.repository == repository, job.state == .pending,
+                  peer.inbox.first?.attention == .reviewRequest else { throw Problem("任务内容或审批状态不符") }
+            try peer.decide(job,approve:!step.reject)
+            if !step.reject {
+                let data = try JSONEncoder().encode(["taskId":job.id.uuidString,"repository":repository])
+                let msg = Packet(id:UUID(),kind:"dev_claim",text:String(decoding:data,as:UTF8.self),topic:topic)
+                let ok = await withCheckedContinuation { c in peer.submit(msg) { ok,_ in c.resume(returning:ok) } }
+                guard ok else { throw Problem("领取失败") }
+                try decide(.complete,on:peer)
+            }
+            try await wait("关闭回执") { peer.jobs.first?.closed == true && peer.pendingSync.isEmpty }
+            guard let closed = peer.jobs.first, closed.id == job.id, (closed.accepted == true) == !step.reject,
+                  closed.state == (step.reject ? .rejected : .completed) else { throw Problem("关闭结果不符") }
+            peer.checkpoint("closed-\(step.round)",value:"ok")
+            log("\(job.id.uuidString.prefix(8)) · \(closed.state.label) · 已关闭")
+        }
+        peer.allow = false
+        guard try peer.historyStore().plans().isEmpty, peer.memberAlias.isEmpty,
+              peer.jobs.map(\.text) == mine.reversed().map(\.text),
+              peer.inbox.allSatisfy({ $0.attention == nil && $0.sync == nil }) else { throw Problem("成员隔离或待办核对失败") }
+        peer.checkpoint("digest",value:try PairAcceptance.digest(peer.jobs))
+        try await wait("汇总确认") { peer.checkpoints["summary"] == "ok" }
+        peer.checkpoint("done",value:"ok")
+        try await wait("协调者结束") { !peer.online && !peer.trustedMode }
+        log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · 本人 \(mine.count) 单 · 待办 0 · 待同步 0")
+    }
+
+    private func coordinatorRun() async throws {
+        let db = try peers[0].historyStore()
+        let plan = try DevPlan(title:"仅协调者可见",topic:topic)
+        try db.createPlan(plan)
+        func progress() throws -> DevPlan.Progress {
+            .init(children:try db.children(of:plan),conflicts:[])
+        }
+        for peer in peers {
+            guard let target = peer.planTarget else { throw Problem("连接失效") }
+            try peer.renameMember("本机备注 \(peer.member)",target:target)
+        }
+        guard Set(peers.compactMap { $0.planTarget?.scope }).count == count else { throw Problem("成员未隔离") }
+        for round in 0...2 {
+            let batch = steps.filter { $0.round == round }
+            let source = try round == 0 ? nil : progress().chains[0].current
+            var delivered = [Int:Bool]()
+            for step in batch {
+                let peer = peers[step.member-1]
+                guard let target = peer.planTarget else { throw Problem("可信成员已变化") }
+                try peer.assign(to:target,plan:plan,repository:repository,text:step.text,replacing:source) { ok,_ in
+                    delivered[step.member] = ok
+                }
+            }
+            try await wait("第 \(round) 轮送达") { delivered.count == batch.count }
+            guard delivered.values.allSatisfy({ $0 }) else { throw Problem("开发单未送达") }
+            try await wait("接收拒绝或交付") {
+                batch.allSatisfy { step in
+                    peers[step.member-1].jobs.first?.state == (step.reject ? .rejected : .completed)
+                }
+            }
+            let ready = try progress()
+            guard ready.total == count, ready.awaitingReview == batch.filter({ !$0.reject }).count,
+                  ready.chains[0].history.count == round else { throw Problem("交接进度错误") }
+            for step in batch {
+                let peer = peers[step.member-1]
+                guard let current = ready.chains.first(where:{ $0.current.id == peer.jobs.first?.id })?.current,
+                      ready.reminder(for:current,connected:true,archived:false) == .inbox(step.reject ? .close : .reviewDelivery)
+                else { throw Problem("当前单提醒错误") }
+                if !step.reject { try decide(.accept,on:peer) }
+            }
+            guard try progress().accepted == ready.accepted else { throw Problem("回执到达前误计验收") }
+            try await wait("验收回执") { peers.allSatisfy { $0.pendingSync.isEmpty } }
+            for step in batch { try decide(.close,on:peers[step.member-1]) }
+            try await wait("双方关闭") {
+                batch.allSatisfy { step in
+                    let peer = peers[step.member-1]
+                    return peer.pendingSync.isEmpty && peer.checkpoints["closed-\(round)"] == "ok"
+                }
+            }
+            let saved = try progress()
+            let reminders = saved.chains.compactMap { saved.reminder(for:$0.current,connected:true,archived:false) }
+            guard saved.accepted == (round == 2 ? count : count-1), saved.children.count == count+round,
+                  reminders == (round == 2 ? [] : [.handoff]) else { throw Problem("回执、待办或交接份额不符") }
+            log("交接 \(round) 次 · 已验收 \(saved.accepted)/\(count) · 历史 \(saved.children.count) · 待处理 \(reminders.count)")
+        }
+        let archived = try db.setArchived(true,plan:plan)
+        let reopened = try HistoryStore(url:historyURL)
+        let saved = DevPlan.Progress(children:try reopened.children(of:archived),conflicts:[])
+        let chain = saved.chains[0]
+        let ids = (chain.history + [chain.current]).map(\.id)
+        guard try reopened.plans() == [archived], archived.archived, saved.accepted == count, saved.total == count,
+              chain.history.map(\.member) == [1,2], chain.current.member == steps.last?.member,
+              ids.allSatisfy({ chain.matches($0.uuidString.lowercased()) }) else { throw Problem("归档或历史查询失败") }
+        try await wait("成员摘要") { peers.allSatisfy { $0.checkpoints["digest"] != nil } }
+        for peer in peers {
+            guard try PairAcceptance.digest(peer.jobs) == peer.checkpoints["digest"],
+                  peer.inbox.allSatisfy({ $0.attention == nil && $0.sync == nil }) else { throw Problem("成员原单不一致") }
+        }
+        log("原单及接续单 · " + ids.map { String($0.uuidString.prefix(8)) }.joined(separator:" → "))
+        for peer in peers { peer.checkpoint("summary",value:"ok") }
+        try await wait("所有成员确认") { peers.allSatisfy { $0.checkpoints["done"] == "ok" } }
+        for peer in peers { peer.stop() }
+        try await Task.sleep(for:.seconds(1))
+        log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · \(mode) · \(count) 名成员 · 已验收 \(count)/\(count) · 交接 2 次 · 历史 \(count+2) · 已归档")
+    }
+
+    func run() async throws {
+        defer { for peer in peers { peer.stop() } }
+        do {
+            try await connect()
+            if coordinator { try await coordinatorRun() }
+            else { try await memberRun(peers[0]) }
+        } catch { throw Problem("[\(role)] \(error.localizedDescription)") }
+    }
+}

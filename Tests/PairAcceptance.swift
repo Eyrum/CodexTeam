@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 // This executable uses a separate, temporary trust domain. No application keychain or MCP inbox.
-private struct SessionKey: DeviceKeyStore {
+struct SessionKey: DeviceKeyStore {
     let data: Data
     func load() async throws -> Data { data }
     func save(_ key: Data) async throws { throw Problem("验收禁止保存设备密钥") }
@@ -27,6 +27,10 @@ private struct SessionKey: DeviceKeyStore {
 
     static func main() async {
         do {
+            if let role = CommandLine.arguments.dropFirst().first, ["coordinator","member"].contains(role) {
+                try await TeamAcceptance().run()
+                return
+            }
             let runner = try PairAcceptance()
             defer { runner.peer.stop() }
             do { try await runner.run() }
@@ -51,14 +55,24 @@ private struct SessionKey: DeviceKeyStore {
         peer = Peer(store:SessionKey(data:key),historyURL:path)
         peer.testing = mode == "local"
         peer.remaining = 0
+        bootTag = try Self.bootTag(key:key)
+    }
+
+    static func bootTag(key: Data) throws -> String {
         // A boot-scoped, per-run comparison only. Do not share network addresses or hardware IDs.
         var boot = [CChar](repeating:0,count:128)
         var length = boot.count
         guard sysctlbyname("kern.bootsessionuuid",&boot,&length,nil,0) == 0,
               let uuid = UUID(uuidString:String(decoding:boot.prefix(while: { $0 != 0 }).map { UInt8(bitPattern:$0) },as:UTF8.self))
         else { throw Problem("无法区分两端系统启动会话") }
-        bootTag = Data(HMAC<SHA256>.authenticationCode(for:Data(uuid.uuidString.utf8),
-                                                     using:SymmetricKey(data:key))).base64EncodedString()
+        return Data(HMAC<SHA256>.authenticationCode(for:Data(uuid.uuidString.utf8),
+                                                    using:SymmetricKey(data:key))).base64EncodedString()
+    }
+
+    static var native: Bool {
+        var virtual: Int32 = -1
+        var size = MemoryLayout.size(ofValue:virtual)
+        return sysctlbyname("kern.hv_vmm_present",&virtual,&size,nil,0) == 0 && virtual == 0
     }
 
     private func log(_ message: String) {
@@ -94,10 +108,7 @@ private struct SessionKey: DeviceKeyStore {
         }
         let other = try await exchange(label,bootTag)
         guard Data(base64Encoded:other)?.count == 32 else { throw Problem("无法核对对端系统") }
-        var virtual: Int32 = -1
-        var size = MemoryLayout.size(ofValue:virtual)
-        let native = sysctlbyname("kern.hv_vmm_present",&virtual,&size,nil,0) == 0 && virtual == 0
-        let distinctLAN = other != bootTag && native && peer.usesLAN
+        let distinctLAN = other != bootTag && Self.native && peer.usesLAN
         if mode == "lan" {
             guard distinctLAN else { throw Problem("双机验收要求不同的启动会话、非虚拟机和非回环的局域网连接") }
         } else {
@@ -164,8 +175,8 @@ private struct SessionKey: DeviceKeyStore {
     }
 
     // Match every stored field, including the progress timestamp, except the local direction.
-    private func digest() throws -> String {
-        let normalized = try peer.jobs.map { job -> [String:Any] in
+    static func digest(_ jobs: [DevJob]) throws -> String {
+        let normalized = try jobs.map { job -> [String:Any] in
             guard var fields = try JSONSerialization.jsonObject(with:JSONEncoder().encode(job)) as? [String:Any]
             else { throw Problem("无法比较原单") }
             fields.removeValue(forKey:"incoming")
@@ -223,7 +234,7 @@ private struct SessionKey: DeviceKeyStore {
               attention == (expected == nil ? [] : Array(all.prefix(1))), sync.isEmpty,
               archived.compactMap({ $0["taskId"] }) == closedIDs.reversed().map(\.uuidString)
         else { throw Problem("待办、执行状态或筛选结果不一致") }
-        let value = try digest()
+        let value = try Self.digest(peer.jobs)
         guard try await exchange(label,value) == value else { throw Problem("两端完整结果不一致") }
         log("\(label) · \(job.id.uuidString.prefix(8)) · \(state.rawValue) · 待办 \(expected ?? "-") · 已关闭 \(archived.count)")
     }

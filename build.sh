@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.7.0
-suffix=-alpha.2
-build=26
+suffix=-alpha.3
+build=27
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -23,13 +23,17 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
 fi
 flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
 flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift DevPlan.swift GitHubCI.swift GitHubPR.swift)
-if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--pair-kit" ]]; then
+if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" ]]; then
     compile_pair_test() {
-        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/PairAcceptance.swift -o "$2"
+        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift -o "$2"
     }
-    if [[ "$1" == "--test-pair" ]]; then
+    if [[ "$1" == "--test-pair" || "$1" == "--test-team" ]]; then
         compile_pair_test "$(uname -m)" "$temp/check"
-        bash Tests/run_pair.sh "$temp/check" "${2:-local}"
+        if [[ "$1" == "--test-team" ]]; then
+            bash Tests/run_team.sh "$temp/check" "${2:-local}" "${3:-2}"
+        else
+            bash Tests/run_pair.sh "$temp/check" "${2:-local}"
+        fi
         exit 0
     fi
     name="CodexTeam-Pair-$build"
@@ -41,6 +45,7 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--pair-kit" ]]; then
     codesign --force --sign - "$kit/CodexTeamPair"
     codesign --verify --strict --all-architectures "$kit/CodexTeamPair"
     install -m 755 Tests/run_pair.sh "$kit/双机验收.command"
+    install -m 755 Tests/run_team.sh "$kit/多人验收.command"
     mkdir -p dist
     ditto -c -k --keepParent "$kit" "dist/$name.zip"
     echo "dist/$name.zip"

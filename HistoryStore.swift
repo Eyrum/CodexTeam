@@ -144,10 +144,16 @@ final class HistoryStore {
             """, [plan.id.uuidString], DevPlan.Child.self)
         guard result.allSatisfy({ $0.job.id == $0.id && !$0.job.incoming && DevPlan.members.contains($0.member) })
         else { throw Problem("子任务与原开发单不匹配") }
-        let ids = Set(result.map(\.id))
-        guard result.allSatisfy({ child in
-            (child.successor.map(ids.contains) ?? true) && (child.previous.map(ids.contains) ?? true)
-        }) else { throw Problem("交接记录与父任务不匹配") }
+        // Every successor was inserted after its predecessor. A backwards edge
+        // or a detached cycle must not make a task disappear from the summary.
+        var expected = [UUID:UUID]()
+        for child in result {
+            guard expected.removeValue(forKey:child.id) == child.previous else {
+                throw Problem("交接顺序与父任务不匹配")
+            }
+            if let next = child.successor { expected[next] = child.id }
+        }
+        guard expected.isEmpty else { throw Problem("交接记录与父任务不匹配") }
         return result
     }
 

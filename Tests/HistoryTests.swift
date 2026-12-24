@@ -94,5 +94,60 @@ func testHistoryStore() throws {
     try check(HistoryStore(url:old).alias(for:"device-A") == "后端" && upgraded.alias(for:"device-B").isEmpty,"备注随设备保留")
     try upgraded.setAlias(" ",for:"device-A")
     try check(upgraded.alias(for:"device-A").isEmpty,"清除原备注")
+    try testPlanHistory(dir.appendingPathComponent("chains.sqlite"))
     print("HistoryStore 测试通过")
+}
+
+private func testPlanHistory(_ url: URL) throws {
+    let db = try HistoryStore(url:url)
+    let plan = try DevPlan(title:"release",topic:Topic("test","history"))
+    try db.createPlan(plan)
+    func snapshot() throws -> DevPlan.Progress {
+        .init(children:try HistoryStore(url:url).children(of:plan),conflicts:[])
+    }
+    func assign(_ member: Int, after previous: DevPlan.Child? = nil) throws -> DevJob {
+        let target = DevPlan.Target(member:member,topic:plan.topic,scope:"member-\(member)",binding:UUID())
+        let job = try DevJob(request:["repository":"org/test","text":"same body"])
+        try db.addChild(job,to:plan,target:target,replacing:previous)
+        return job
+    }
+    func rejected(_ job: DevJob, member: Int) throws -> DevPlan.Child {
+        let end = try job.mirroring(job.received().changing("reject")).applying(.close)
+        try db.saveJob(end,replacing:job,in:"member-\(member)")
+        return try snapshot().children.first { $0.id == job.id }!
+    }
+    let first = try rejected(assign(1),member:1)
+    let independent = try rejected(assign(1),member:1)
+    let second = try rejected(assign(2,after:first),member:2)
+    let last = try assign(1,after:second)
+    let before = try snapshot()
+    let chain = before.chains[0]
+    precondition(before.total == 2 && before.children.count == 4 && before.exceptions == 1)
+    precondition(chain.history.map(\.id) == [first.id,second.id] && chain.current.id == last.id)
+    precondition(before.chains[1].current == independent && before.chains[1].history.isEmpty)
+    for id in [first.id,second.id,last.id] {
+        precondition(chain.matches(" " + id.uuidString.prefix(10).lowercased() + "\n"))
+    }
+    precondition(!chain.matches("same body") && !chain.matches(independent.id.uuidString))
+    precondition(before.stage(chain.history[0]) == .replaced && before.stage(chain.history[1]) == .replacing)
+    precondition(chain.history.allSatisfy { before.reminder(for:$0,connected:false,archived:false) == nil })
+    precondition(before.reminder(for:chain.current,connected:true,archived:false) == .inbox(.checkDelivery))
+    precondition(before.reminder(for:chain.current,connected:false,archived:false) == .reconnect)
+    precondition(before.reminder(for:independent,connected:false,archived:false) == .handoff)
+    precondition(before.reminder(for:independent,connected:true,archived:true) == nil)
+    let conflict = DevPlan.Progress(children:before.children,conflicts:[independent.id])
+    precondition(conflict.reminder(for:independent,connected:true,archived:false) == .inbox(.conflict))
+    let claimed = try last.received().changing("approve").changing("dev_claim",["repository":last.repository])
+    let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"question")
+    let asking = try last.mirroring(question,supportsLifecycle:true,supportsClarification:true)
+    try db.saveJob(asking,replacing:last,in:"member-1")
+    let during = try snapshot()
+    precondition(during.reminder(for:during.chains[0].current,connected:true,archived:false) == .inbox(.answerQuestion))
+    // A cycle must fail the read instead of silently dropping a task from progress.
+    var handle: OpaquePointer?
+    guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("无法打开测试库") }
+    defer { sqlite3_close(handle) }
+    let sql = "INSERT INTO dev_handoff VALUES('\(last.id.uuidString)','\(first.id.uuidString)')"
+    guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK, (try? snapshot()) == nil else { throw Problem("未发现循环交接") }
+    print("PASS plan history · two handoffs, lookup, reminders, restart and cycle detection")
 }
