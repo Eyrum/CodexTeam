@@ -398,6 +398,19 @@ struct RuntimeInfo: Encodable, Equatable {
         send(Packet(id: UUID(), kind: "trust_saved", text: code))
     }
 
+    // The loaded jobs describe one trusted topic only. An invitation, an unbound
+    // connection or a disconnected peer cannot supply a zero-work guarantee.
+    struct RemovalImpact: Equatable {
+        let open: Int
+        let unsynced: Int
+    }
+
+    var removalImpact: RemovalImpact? {
+        guard online, trustedMode, topic != nil, scope != nil else { return nil }
+        return RemovalImpact(open:jobs.filter { $0.closed != true }.count,
+                             unsynced:Set(pendingSync.keys).union(syncConflicts).count)
+    }
+
     func revokeTrust() async throws {
         guard !accessingKeychain else { throw Problem("钥匙串正在使用") }
         accessingKeychain = true

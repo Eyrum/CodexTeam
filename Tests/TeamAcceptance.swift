@@ -5,6 +5,7 @@ import Foundation
 // Each member process has one connection, one key and a separate database.
 @MainActor final class TeamAcceptance {
     private let peers: [Peer]
+    private let stores: [TestKeyStore]
     private let coordinator: Bool
     private let mode: String
     private let folder: URL
@@ -44,16 +45,19 @@ import Foundation
         count = n
         slot = index
         historyURL = folder.appendingPathComponent(UUID().uuidString + ".sqlite")
-        var connections = [Peer](), keys = Set<Data>()
+        var connections = [Peer](), keys = Set<Data>(), memory = [TestKeyStore]()
         for i in 1...(coordinator ? count : 1) {
             guard let line = readLine(), let key = Data(base64Encoded:line), key.count == 32,
                   keys.insert(key).inserted else { throw Problem("验收码无效或重复") }
-            let peer = Peer(member:i,store:SessionKey(data:key),historyURL:historyURL)
+            let store = TestKeyStore(key:key)
+            memory.append(store)
+            let peer = Peer(member:i,store:store,historyURL:historyURL)
             peer.testing = mode == "local"
             peer.remaining = 0
             connections.append(peer)
         }
         peers = connections
+        stores = memory
     }
 
     private func log(_ text: String) {
@@ -207,11 +211,78 @@ import Foundation
         guard try peer.historyStore().plans().isEmpty, peer.memberAlias.isEmpty,
               peer.jobs.map(\.text) == mine.reversed().map(\.text),
               peer.inbox.allSatisfy({ $0.attention == nil && $0.sync == nil }) else { throw Problem("成员隔离或待办核对失败") }
-        peer.checkpoint("digest",value:try PairAcceptance.digest(peer.jobs))
+        guard let target = peer.planTarget else { throw Problem("核对摘要前已断开") }
+        let digest = try PairAcceptance.digest(peer.jobs)
+        peer.checkpoint("digest",value:digest)
         try await wait("汇总确认") { peer.checkpoints["summary"] == "ok" }
         peer.checkpoint("done",value:"ok")
+        if slot != count {
+            try await wait("其他成员退出后复核") { peer.checkpoints["remaining"] == "check" }
+            guard peer.planTarget == target, try PairAcceptance.digest(peer.jobs) == digest else {
+                throw Problem("其他成员退出影响本机绑定或单据")
+            }
+            peer.checkpoint("retained",value:digest)
+        }
         try await wait("协调者结束") { !peer.online && !peer.trustedMode }
+        if slot == count {
+            try await peer.revokeTrust()
+            let old = try HistoryStore(url:historyURL).jobs(in:target.scope)
+            guard (try? await stores[0].load()) == nil, peer.removalImpact == nil,
+                  peer.jobs.isEmpty, try PairAcceptance.digest(old) == digest else {
+                throw Problem("退出后临时信任或历史核对失败")
+            }
+            log("已撤销本机临时信任 · 原分区保留 \(old.count) 单")
+        }
         log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · 本人 \(mine.count) 单 · 待办 0 · 待同步 0")
+    }
+
+    private func checkExit(plan: DevPlan, history: [DevPlan.Child]) async throws {
+        let leaving = peers[count-1], store = stores[count-1]
+        let remaining = peers.dropLast()
+        let bindings = remaining.compactMap(\.planTarget)
+        guard bindings.count == count-1, let old = leaving.planTarget,
+              leaving.removalImpact == .init(open:0,unsynced:0) else { throw Problem("退出前仍有待处理的开发单") }
+        try await leaving.revokeTrust()
+        guard (try? await store.load()) == nil, !leaving.online, !leaving.trustedMode, leaving.planTarget == nil,
+              leaving.jobs.isEmpty, leaving.memberAlias.isEmpty else { throw Problem("退出后原连接或信任残留") }
+
+        // Exercise a different device entirely on loopback, even in a LAN run.
+        // No new credential or member data is passed to any of the participants.
+        let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+        try await store.save(key)
+        let replacement = Peer(store:SessionKey(data:key),historyURL:folder.appendingPathComponent("replacement.sqlite"))
+        replacement.remaining = 0
+        replacement.testing = true
+        leaving.testing = true
+        defer { replacement.stop(); leaving.stop() }
+        try await leaving.hostTrusted("127.0.0.1")
+        try await wait("本机替代节点监听") { !leaving.trustedAddress.isEmpty }
+        try await replacement.joinTrusted(leaving.trustedAddress)
+        try await wait("本机替代节点连接") { leaving.online && replacement.online }
+        guard leaving.topic == nil, replacement.topic == nil else { throw Problem("替代节点继承旧主题") }
+        try leaving.bind(topic)
+        try replacement.bind(topic)
+        try await wait("替代节点绑定同名主题") { leaving.planTarget != nil && replacement.planTarget != nil }
+        guard let target = leaving.planTarget, target.scope != old.scope, target.alias.isEmpty,
+              leaving.jobs.isEmpty, replacement.jobs.isEmpty, try replacement.historyStore().plans().isEmpty,
+              !history.contains(where:{ $0.matches(target) }) else { throw Problem("替代节点继承原成员记录") }
+        let db = try HistoryStore(url:historyURL)
+        // Restore first so an archived-plan refusal cannot hide an ownership bug.
+        let restored = try db.setArchived(false,plan:plan)
+        do {
+            try db.checkAssignment(restored,target:target,replacing:nil)
+            throw Problem("旧父任务允许分派给替代节点")
+        } catch let error as Problem where error.localizedDescription == "原成员的可信设备已变化，请核对分工" {}
+        let archived = try db.setArchived(true,plan:restored)
+        guard try db.children(of:archived) == history else { throw Problem("退出后交接历史变化") }
+        try await leaving.revokeTrust()
+        for peer in remaining { peer.checkpoint("remaining",value:"check") }
+        try await wait("退出后其余成员回执") { remaining.allSatisfy { $0.checkpoints["retained"] != nil } }
+        guard remaining.compactMap(\.planTarget) == bindings,
+              try remaining.allSatisfy({ try PairAcceptance.digest($0.jobs) == $0.checkpoints["retained"] }) else {
+            throw Problem("退出影响其他连接或单据")
+        }
+        log("成员 \(count) 退出 · 其余 \(bindings.count) 条连接复核通过 · 本机模拟替换设备隔离 · 历史 \(history.count) 条")
     }
 
     private func coordinatorRun() async throws {
@@ -333,6 +404,7 @@ import Foundation
         log("原单及接续单 · " + ids.map { String($0.uuidString.prefix(8)) }.joined(separator:" → "))
         for peer in peers { peer.checkpoint("summary",value:"ok") }
         try await wait("所有成员确认") { peers.allSatisfy { $0.checkpoints["done"] == "ok" } }
+        try await checkExit(plan:archived,history:saved.children)
         for peer in peers { peer.stop() }
         try await Task.sleep(for:.seconds(1))
         log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · \(mode) · \(count) 名成员 · 已验收 \(count)/\(count) · 交接 2 次 · 历史 \(count+2) · 已归档")

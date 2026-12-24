@@ -536,14 +536,26 @@ private struct DeviceTrustPanel: View {
             Text("每个成员位置仅保存一台可信 Mac。撤销只影响当前位置。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
                 .foregroundStyle(.secondary)
             Button("撤销本机信任…", role: .destructive) { confirmRemoval = true }
-                .confirmationDialog("将断开连接、请求停止唤醒的会话并删除本机保存的设备密钥。对端副本和历史保留。",
+                .confirmationDialog("断开成员 \(peer.member) 并删除本机保存的设备密钥？",
                                     isPresented: $confirmRemoval, titleVisibility: .visible) {
                     Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust() } }
                     Button("取消", role: .cancel) {}
+                } message: {
+                    Text(removalWarning)
                 }
             if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
         }
         .padding(24).frame(width: 490).textFieldStyle(.roundedBorder)
         .disabled(peer.accessingKeychain).interactiveDismissDisabled(peer.accessingKeychain)
+    }
+
+    private var removalWarning: String {
+        let scope: String
+        if let impact = peer.removalImpact, let topic = peer.topic {
+            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。其他主题未检查。"
+        } else {
+            scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单和待同步记录。"
+        }
+        return scope + "\n将请求停止已唤醒的会话。历史和对端副本会保留，但删除密钥后本机无法再通过原连接补发记录。其他成员的连接不受影响。"
     }
 }

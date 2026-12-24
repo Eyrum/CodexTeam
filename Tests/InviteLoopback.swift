@@ -2,19 +2,6 @@ import Foundation
 import CryptoKit
 import Network
 
-actor TestKeyStore: DeviceKeyStore {
-    var key: Data?
-    func load() throws -> Data {
-        guard let key else { throw Problem("missing") }
-        return key
-    }
-    func save(_ value: Data) throws {
-        guard key == nil else { throw Problem("duplicate") }
-        key = value
-    }
-    func remove() { key = nil }
-}
-
 @main @MainActor enum InviteLoopback {
     static func wait(_ label: String, seconds: Int = 5, until ready: () -> Bool) async throws {
         for _ in 0..<(seconds * 50) {
@@ -184,6 +171,7 @@ actor TestKeyStore: DeviceKeyStore {
         try await wait("retry") { b.invites.incoming != nil }
         b.respond(to: b.invites.incoming!.id, accept: true)
         try await wait("accept") { a.topic == topic && b.topic == topic }
+        precondition(a.removalImpact == nil && b.removalImpact == nil, "邀请下的主题不能代表已保存的设备")
         try a.bind(nil)
         try a.invite(other)
         try await wait("conflict") { !a.invites.pending }

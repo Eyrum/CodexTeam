@@ -100,6 +100,7 @@ extension InviteLoopback {
         try await wait("four deliveries") { receipts.count == 4 }
         precondition(receipts == [0:true,1:true,2:false,3:true])
         let initial = try snapshot()
+        precondition(owners.allSatisfy { $0.removalImpact == .init(open:1,unsynced:0) })
         let ids = initial.children.map(\.id)
         precondition(Set(ids).count == 4 && initial.accepted == 0 && initial.stage(initial.children[2]) == .delivery)
         workers[2].allow = true
@@ -133,6 +134,7 @@ extension InviteLoopback {
         try check(db.jobs(in:"changed").isEmpty && db.jobs(in:targets[1].scope).count == 1)
 
         owners[0].connectionLost("fixture")
+        precondition(owners[0].removalImpact == nil)
         try await wait("one member offline") { !workers[0].online }
         precondition(owners[0].memberAlias.isEmpty)
         try stale(owners[0],targets[0],plan)
@@ -147,6 +149,7 @@ extension InviteLoopback {
         try check(snapshot().accepted == 0)
         try await settle(1)
         try act(owners[1],.close)
+        precondition(owners[1].removalImpact == .init(open:0,unsynced:1))
         try act(owners[2],.close)
         try await call(workers[3],"dev_block",["taskId":ids[3].uuidString,"text":"blocked"])
         for index in 1...3 { try await settle(index) }
@@ -260,6 +263,7 @@ extension InviteLoopback {
         try act(owners[1],.close)
         try await settle(1)
         let closed = try snapshot()
+        precondition(owners.allSatisfy { $0.removalImpact == .init(open:0,unsynced:0) })
         precondition(closed.total == 4 && closed.accepted == 2 && closed.children[2].job == source.job)
         let archived = try db.setArchived(true,plan:plan)
         try check(reopened.plans().contains(archived) && archived.archived)
@@ -273,6 +277,7 @@ extension InviteLoopback {
         // Change only the fourth saved device. Identical topic names never transfer ownership.
         let fourth = owners[3]
         try await fourth.revokeTrust()
+        precondition(fourth.removalImpact == nil)
         try await wait("revoke one") { !workers[3].online }
         precondition(owners.prefix(3).allSatisfy { $0.planTarget != nil })
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }

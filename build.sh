@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.7.0
-suffix=-alpha.4
-build=28
+suffix=-alpha.5
+build=29
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -25,7 +25,7 @@ flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam
 flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift DevPlan.swift GitHubCI.swift GitHubPR.swift)
 if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" ]]; then
     compile_pair_test() {
-        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift -o "$2"
+        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift -o "$2"
     }
     if [[ "$1" == "--test-pair" || "$1" == "--test-team" ]]; then
         compile_pair_test "$(uname -m)" "$temp/check"
@@ -62,7 +62,7 @@ if [[ "${1:-}" == "--test" ]]; then
     "$temp/check"
 fi
 if [[ "${1:-}" == "--test" || "${1:-}" == "--test-plan-blocks" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" || "${1:-}" == "--test-ci-recovery" || "${1:-}" == "--observe-pr-ci" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/InviteLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/InviteLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check" "$@"
     exit 0
 fi

@@ -121,6 +121,7 @@ extension InviteLoopback {
         try await Task.sleep(for:.milliseconds(150))
         precondition(b.pendingSync[second] != nil && a.jobs.isEmpty)
         try a.bind(nil)
+        precondition(a.removalImpact == nil)
         try a.bind(topic)
         try await recover()
         precondition(a.jobs.first { $0.id == second }?.state == .blocked && a.jobs.count == 2)
@@ -161,6 +162,10 @@ extension InviteLoopback {
             precondition(row?.attention == .conflict && row?.sync == .conflict)
         }
         precondition(b.inbox.first { $0.id == unknown.id }?.attention == .conflict)
+        // A conflict may also have a pending revision. Count its task only once.
+        precondition(a.removalImpact == .init(open:2,unsynced:1))
+        precondition(b.removalImpact == .init(open:3,unsynced:2))
+        print("PASS trust removal: conflict and pending counts deduplicated")
         try a.bind(topic)
         try b.bind(topic)
         a.stop()
