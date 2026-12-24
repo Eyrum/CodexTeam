@@ -1129,21 +1129,27 @@ extension Peer {
 
     // The first read is for inspection only. A second, uncached read is required
     // for the GitHub acceptance button, even if the first response was recent.
-    func checkPR(_ request: GitHubPR, read: GitHubPR.Reader = GitHubPR.read) async throws -> GitHubPR.Checked {
+    func checkPR(_ request: GitHubPR, read: @escaping GitHubPR.Reader = GitHubPR.read) async throws -> GitHubPR.Checked {
         try Task.checkCancellation()
         try validateDecision(request.job,binding:request.binding)
-        let data = try await read(request)
+        let checked = try await request.inspect(final:false,read:read)
         try Task.checkCancellation()
         try validateDecision(request.job,binding:request.binding)
-        return try request.check(data)
+        return checked
     }
 
-    func acceptPR(_ checked: GitHubPR.Checked, read: GitHubPR.Reader = GitHubPR.read) async throws {
-        let latest = try await checkPR(checked.request,read:read)
+    func acceptPR(_ checked: GitHubPR.Checked, read: @escaping GitHubPR.Reader = GitHubPR.read) async throws {
+        try Task.checkCancellation()
+        try validateDecision(checked.request.job,binding:checked.request.binding)
+        guard checked.ci.state.allowsReview else { throw Problem("请先处理 CI 状态并重新核对。") }
+        let latest = try await checked.request.inspect(final:true,read:read)
+        try Task.checkCancellation()
         guard latest.baseSHA == checked.baseSHA else {
             throw Problem("目标分支的基准提交已变化，请重新核对差异和测试。")
         }
-        try Task.checkCancellation()
+        guard latest.ci == checked.ci else {
+            throw Problem("CI 结果已变化，\(latest.ci.summary)。请重新核对。")
+        }
         try confirmLifecycle(.accept,job:checked.request.job,binding:checked.request.binding)
     }
 

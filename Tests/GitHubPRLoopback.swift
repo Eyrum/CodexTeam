@@ -52,7 +52,20 @@ extension InviteLoopback {
             return try JSONSerialization.data(withJSONObject:fields.merging(changes) { _,new in new })
         }
         let data = try response()
-        let offline: GitHubPR.Reader = { _ in data }
+        let checks = Data("""
+        {"total_count":1,"check_runs":[{"id":7,"name":"macOS","head_sha":"\(head)","status":"completed","conclusion":"success"}]}
+        """.utf8)
+        let statuses = Data("""
+        {"total_count":0,"sha":"\(head)","state":"pending","statuses":[]}
+        """.utf8)
+        let offline: GitHubPR.Reader = { _,resource in
+            switch resource {
+            case .metadata: data
+            case .checks(1): checks
+            case .statuses(1): statuses
+            default: preconditionFailure("unexpected page")
+            }
+        }
         let read = live == nil ? offline : GitHubPR.read
         try await connect()
         do {
@@ -76,10 +89,47 @@ extension InviteLoopback {
         a = Peer(store:left,historyURL:storeA)
         try await connect()
         precondition(a.jobs[0] == saved)
-        let forbidden: GitHubPR.Reader = { _ in preconditionFailure("expired bindings must not access GitHub") }
+        let forbidden: GitHubPR.Reader = { _,_ in preconditionFailure("invalid results must not access GitHub") }
         do { try await a.acceptPR(before,read:forbidden); preconditionFailure("expired binding") } catch {}
         if live == nil {
             let checked = try await a.checkPR(request(),read:read)
+            precondition(checked.ci.state == .passed)
+            for (run,conclusion) in [(8,"success"),(7,"failure"),(7,"cancelled"),(7,"unknown")] {
+                let replacement = Data("""
+                {"total_count":1,"check_runs":[{"id":\(run),"name":"macOS","head_sha":"\(head)","status":"completed","conclusion":"\(conclusion)"}]}
+                """.utf8)
+                let changed: GitHubPR.Reader = { order,resource in
+                    if resource == .checks(1) { return replacement }
+                    return try await offline(order,resource)
+                }
+                do { try await a.acceptPR(checked,read:changed); preconditionFailure("changed CI") }
+                catch let error as Problem where error.localizedDescription.contains("CI 结果已变化") {}
+                if conclusion != "success" {
+                    let blocked = try await a.checkPR(request(),read:changed)
+                    do { try await a.acceptPR(blocked,read:forbidden); preconditionFailure("bad CI") } catch {}
+                }
+                precondition(a.jobs[0] == saved && a.pendingSync.isEmpty)
+            }
+            let waiting: GitHubPR.Reader = { order,resource in
+                if resource == .statuses(1) {
+                    return Data("""
+                    {"total_count":1,"sha":"\(head)","state":"pending","statuses":[{"id":44,"context":"tests","state":"pending"}]}
+                    """.utf8)
+                }
+                return try await offline(order,resource)
+            }
+            let pending = try await a.checkPR(request(),read:waiting)
+            precondition(pending.ci.state == .pending)
+            do { try await a.acceptPR(pending,read:forbidden); preconditionFailure("CI pending") } catch {}
+            do {
+                try await a.acceptPR(checked,read:{ order,resource in
+                    if resource == .statuses(1) { throw Problem("no status access") }
+                    return try await offline(order,resource)
+                })
+                preconditionFailure("missing status permission")
+            } catch {}
+            precondition(a.jobs[0] == saved && a.pendingSync.isEmpty)
+            print("PR CI: rerun, failure, cancellation, pending, unknown and API error rejected")
             let invalid: [[String:Any]] = [
                 ["number":8],["draft":true],["state":"closed"],["user":["login":"other"]],
                 ["body":"\(id.uuidString)0"],["body":NSNull()],["head":["repo":NSNull(),"ref":"fix","sha":head]],
@@ -92,14 +142,21 @@ extension InviteLoopback {
             ]
             for change in invalid {
                 let rejected = try response(change)
-                do { try await a.acceptPR(checked,read:{ _ in rejected }); preconditionFailure("invalid PR accepted") } catch {}
+                do {
+                    try await a.acceptPR(checked,read:{ order,resource in
+                        if resource == .metadata { return rejected }
+                        return try await offline(order,resource)
+                    })
+                    preconditionFailure("invalid PR accepted")
+                } catch {}
                 precondition(a.jobs[0] == saved && a.pendingSync.isEmpty)
             }
-            do { try await a.acceptPR(checked,read:{ _ in throw Problem("network") }); preconditionFailure("offline") } catch {}
-            do { try await a.acceptPR(checked,read:{ _ in Data() }); preconditionFailure("empty response") } catch {}
+            do { try await a.acceptPR(checked,read:{ _,_ in throw Problem("network") }); preconditionFailure("offline") } catch {}
+            do { try await a.acceptPR(checked,read:{ _,_ in Data() }); preconditionFailure("empty response") } catch {}
             let ownerPeer = a
             let cancelled = Task {
-                try await ownerPeer.acceptPR(checked,read:{ _ in
+                try await ownerPeer.acceptPR(checked,read:{ order,resource in
+                    if resource != .metadata { return try await offline(order,resource) }
                     withUnsafeCurrentTask { $0?.cancel() }
                     return data
                 })
@@ -107,7 +164,8 @@ extension InviteLoopback {
             do { try await cancelled.value; preconditionFailure("cancelled") } catch is CancellationError {}
             precondition(a.jobs[0] == saved && a.pendingSync.isEmpty)
             do {
-                try await a.acceptPR(checked,read:{ _ in
+                try await a.acceptPR(checked,read:{ order,resource in
+                    if resource != .metadata { return try await offline(order,resource) }
                     try await ownerPeer.bind(nil)
                     return data
                 })
@@ -120,6 +178,7 @@ extension InviteLoopback {
             print("PR check: metadata, base and head changes, transport failure, cancellation and rebind passed")
         }
         let checked = try await a.checkPR(request(),read:read)
+        print("PR CI · \(head.prefix(12)) · \(checked.ci.summary)")
         try await a.acceptPR(checked,read:read)
         try await wait("acceptance delivered") { b.jobs[0].accepted == true && a.pendingSync.isEmpty }
         try a.confirmLifecycle(.close,job:a.jobs[0],binding:a.lifecycleBinding!)

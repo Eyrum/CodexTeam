@@ -1,5 +1,43 @@
 import SwiftUI
 
+struct GitHubCISummary: View {
+    let ci: GitHubCI
+
+    @ViewBuilder private func icon(_ state: GitHubCI.State) -> some View {
+        switch state {
+        case .passed: Image(systemName:"checkmark.circle.fill").foregroundStyle(.green)
+        case .failed: Image(systemName:"xmark.circle.fill").foregroundStyle(.red)
+        case .pending: Image(systemName:"clock").foregroundStyle(.secondary)
+        case .missing,.inconclusive,.unknown: Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:5) {
+            Label { Text(verbatim:ci.summary).fontWeight(.medium) } icon: { icon(ci.state) }
+            if !ci.items.isEmpty {
+                DisclosureGroup("查看检查与提交状态") {
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:6) {
+                            ForEach(ci.items) { item in
+                                HStack {
+                                    icon(item.state)
+                                    Text(verbatim:item.name).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    Text(verbatim:item.detail).font(.caption.monospaced()).lineLimit(1)
+                                }.help(item.name)
+                            }
+                        }
+                    }.frame(height:min(96,CGFloat(ci.items.count)*24))
+                }.font(.callout)
+            }
+            if !ci.state.allowsReview {
+                Text("请在 GitHub 查看原因，处理后重新核对。").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 // All verification state belongs to this presentation. It expires on dismissal
 // and is never saved with the development order or sent to the other device.
 struct PRAcceptancePanel: View {
@@ -30,6 +68,14 @@ struct PRAcceptancePanel: View {
 
     private var manualMatch: Bool {
         DevJob.validSHA(manualSHA) && manualSHA.lowercased() == job.headSHA?.lowercased()
+    }
+
+    private var acknowledgement: String {
+        switch checked?.ci.state {
+        case .missing: return "我已审查差异和测试结果，了解此提交没有可见的 CI 记录"
+        case .inconclusive: return "我已审查差异和测试结果，并核实跳过或中性结果的原因"
+        default: return "我已审查当前差异、测试结果和 CI 情况"
+        }
     }
 
     private func reset() {
@@ -94,7 +140,7 @@ struct PRAcceptancePanel: View {
                 Text("提交与原单不符，请重新核对。").foregroundStyle(.orange)
             }
         } else {
-            Text("填入事先约定的来源。使用本机 gh 只读查询此 PR，确认验收时会再次查询。")
+            Text("填写事先约定的来源。通过本机 gh 只读查询 PR 和当前提交的 CI，验收时再次核对。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             HStack(alignment:.top,spacing:10) {
                 VStack(alignment:.leading) {
@@ -111,8 +157,14 @@ struct PRAcceptancePanel: View {
                 }.frame(width:125)
             }.onChange(of:[fork,author,base]) { reset() }
             if let checked {
-                Label("元数据匹配 · 基准提交 \(checked.baseSHA.prefix(12))",systemImage:"checkmark.circle.fill")
-                    .foregroundStyle(.green)
+                VStack(alignment:.leading,spacing:6) {
+                    HStack {
+                        Text("元数据匹配 · 基准 \(checked.baseSHA.prefix(12))").font(.callout)
+                        Spacer()
+                        Button("重新核对") { verify(accept:false) }.controlSize(.small)
+                    }
+                    GitHubCISummary(ci:checked.ci)
+                }.padding(10).background(.background,in:RoundedRectangle(cornerRadius:8))
             } else if operation == nil {
                 if !fork.isEmpty && !author.isEmpty && request == nil {
                     Text("请核对来源 fork、作者和目标分支格式。").foregroundStyle(.orange)
@@ -123,7 +175,7 @@ struct PRAcceptancePanel: View {
 
     var body: some View {
         let working = operation != nil
-        let ready = manual ? manualMatch : checked != nil
+        let ready = manual ? manualMatch : checked?.ci.state.allowsReview == true
         return VStack(alignment:.leading,spacing:12) {
             Text("验收 PR").font(.title2.bold())
             Text(verbatim:topic.projectId + " / " + topic.conversationId + " · " + job.id.uuidString)
@@ -135,7 +187,7 @@ struct PRAcceptancePanel: View {
                     Text("本人独立核对").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().onChange(of:manual) { reset(); manualSHA = "" }
                 verification
-                Toggle("我已审查当前差异、测试结果和 CI 情况",isOn:$reviewed)
+                Toggle(acknowledgement,isOn:$reviewed)
                     .disabled(!ready)
             }.disabled(stale || working)
             if stale {
@@ -147,7 +199,7 @@ struct PRAcceptancePanel: View {
             HStack {
                 if working {
                     ProgressView().controlSize(.small)
-                    Text(checked == nil ? "正在读取 GitHub…" : "正在复核最新提交…")
+                    Text(checked == nil ? "正在读取 PR 与 CI…" : "正在复核提交和 CI…")
                 } else {
                     Text("验收不可撤销，不会合并 PR。").foregroundStyle(.secondary)
                 }

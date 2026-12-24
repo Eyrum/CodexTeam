@@ -1,6 +1,6 @@
 import Foundation
 
-// Only the repository and PR number go to GitHub. The expected identity, task,
+// Only the repository, PR number and commit SHA go to GitHub. The expected identity, task,
 // credentials and response body are never added to the job or its sync packets.
 struct GitHubPR: Sendable, Equatable {
     let job: DevJob
@@ -13,10 +13,7 @@ struct GitHubPR: Sendable, Equatable {
     struct Checked: Sendable {
         let request: GitHubPR
         let baseSHA: String
-        fileprivate init(request: GitHubPR, baseSHA: String) {
-            self.request = request
-            self.baseSHA = baseSHA
-        }
+        let ci: GitHubCI
     }
 
     init(job: DevJob, binding: UUID, fork: String, author: String, base: String) throws {
@@ -53,7 +50,7 @@ struct GitHubPR: Sendable, Equatable {
         let body: String?
     }
 
-    func check(_ data: Data) throws -> Checked {
+    private func check(_ data: Data) throws -> String {
         guard let pr = try? JSONDecoder().decode(Pull.self,from:data) else {
             throw Problem("GitHub 返回的 PR 信息不完整，请重试。")
         }
@@ -76,18 +73,35 @@ struct GitHubPR: Sendable, Equatable {
         guard pr.body?.range(of:pattern,options:.regularExpression) != nil else {
             throw Problem("PR 正文缺少本单的完整 UUID。")
         }
-        return Checked(request:self,baseSHA:pr.base.sha.lowercased())
+        return pr.base.sha.lowercased()
     }
 
-    typealias Reader = @Sendable (GitHubPR) async throws -> Data
+    enum Resource: Equatable, Sendable {
+        case metadata, checks(Int), statuses(Int)
+    }
+    typealias Reader = @Sendable (GitHubPR, Resource) async throws -> Data
+
+    // On initial inspection, validate the PR before querying its commit. At
+    // confirmation, read the PR last so a push during the CI query is caught.
+    func inspect(final: Bool, read: @escaping Reader) async throws -> Checked {
+        guard let head = job.headSHA else { throw Problem("缺少交付提交号。") }
+        let initial = final ? nil : try await check(read(self,.metadata))
+        let ci = try await GitHubCI.fetch(sha:head) { resource in try await read(self,resource) }
+        try Task.checkCancellation()
+        let baseline: String
+        if let initial { baseline = initial }
+        else { baseline = try await check(read(self,.metadata)) }
+        return Checked(request:self,baseSHA:baseline,ci:ci)
+    }
 
     // Call gh directly, outside any project. No shell, stdin, cached responses or raw
     // diagnostics. Read the pipe off the main actor and limit both wait and output.
-    static let read: Reader = { request in
-        try await Task.detached(priority:.userInitiated) { try request.fetch() }.value
+    static let read: Reader = { request,resource in
+        try Task.checkCancellation()
+        return try await Task.detached(priority:.userInitiated) { try request.fetch(resource) }.value
     }
 
-    private func fetch() throws -> Data {
+    private func fetch(_ resource: Resource) throws -> Data {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", home.appendingPathComponent(".local/bin/gh").path]
@@ -98,7 +112,20 @@ struct GitHubPR: Sendable, Equatable {
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath:gh)
         process.currentDirectoryURL = home
-        process.arguments = ["api","--hostname","github.com","--method","GET","repos/\(job.repository)/pulls/\(number)"]
+        var arguments = ["api","--hostname","github.com","--method","GET"]
+        let root = "repos/\(job.repository)"
+        let commit = root + "/commits/" + (job.headSHA ?? "")
+        switch resource {
+        case .metadata:
+            arguments.append("\(root)/pulls/\(number)")
+        case .checks(let page):
+            arguments += ["\(commit)/check-runs?filter=latest&per_page=100&page=\(page)",
+                          "--jq","{total_count,check_runs:[.check_runs[] | {id,name,head_sha,status,conclusion,completed_at}]}"]
+        case .statuses(let page):
+            arguments += ["\(commit)/status?per_page=100&page=\(page)",
+                          "--jq","{total_count,sha,state,statuses:[.statuses[] | {id,context,state,updated_at}]}"]
+        }
+        process.arguments = arguments
         var environment = try Codex.network().env
         environment["GH_PROMPT_DISABLED"] = "1"
         environment["GH_NO_UPDATE_NOTIFIER"] = "1"

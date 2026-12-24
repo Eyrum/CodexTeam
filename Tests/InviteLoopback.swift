@@ -90,6 +90,7 @@ private actor TestKeyStore: DeviceKeyStore {
             }
             return
         }
+        try await testGitHubCI()
         try await checkGitHub(TestKeyStore(), TestKeyStore())
         try await checkSync(TestKeyStore(), TestKeyStore())
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
