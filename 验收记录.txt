@@ -1,3 +1,17 @@
+Codex Team 0.6.0-alpha.4 (19) 验收前复核 GitHub PR / 2026-12-24
+
+基线 c918fd7（PR #25）。发单人可在验收窗口使用本机 gh 读取 GitHub，在人工核对差异与测试后再次检查 head 和 base 提交。独立人工模式只比对本人输入的完整提交号。在线核对结果不进入开发单和同步队列。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. ./build.sh --test 通过。固定响应覆盖作者、来源 fork、上游、PR 编号、草稿、关闭、缺失或错误 UUID、两次查询之间的 head 和 base 变化、无响应、取消及查询中解除绑定。失效结果不写入验收记录。临时节点重启后需重新核对。
+2. ./build.sh --test-pr 只读访问 Eyrum/CodexTeam#25，使用正文标明的测试单 9765ED15-CA07-4037-98B1-E05E7E1ACAFB、来源 wenmeimty-sys/CodexTeam、作者 wenmeimty-sys 和目标 main。模拟的过期交付被拒绝，在隔离单回传实际 head c918fd79f70b8f11a87fc9ba04ac8c569a1ba8ab。重启前的结果失效，重新查询、确认、关闭后输出 PASS GitHub GET。仅本机隔离单关闭，未改变 GitHub 上的 PR。
+3. python3 -B -m unittest discover -s Tests -v 两项通过。verify_pr.py 核对真实 PR #25 时，--base-sha c81078d37c9a07a4e450c7da66b58362531f731c 通过，填入另一提交号被拒绝。实查该 head 的 GitHub check runs 和 commit statuses 均为 0，未判为 CI 通过。
+4. ./build.sh、应用严格签名校验和 python3 -B verify.py 通过。用临时 SwiftUI 程序离屏检查了带评审记录的 PR 验收窗口，长记录折叠后默认显示交付、测试摘要与核对操作。
+5. ./build.sh --pair-kit 生成 dist/CodexTeam-Pair-19.zip，SHA-256 为 84aac891521b11465555711ff7a6760de453999d997d897ea8ab99717e038684。解压后 arm64、x86_64 签名校验通过。实跑 arm64，菜单选项 3 的任务前缀为 75492BBE、87694236、3956E65A、D6EC949F，Bonjour 同机测试为 8857C2AD、2CB56125、D4341CA4、8BBC4BDC。两种模式各 14 步通过，双方最终全部 4、待办 0、待同步 0、关闭 4。
+
+范围
+只有一台物理 Mac。未验证跨机网络、真实断网、Intel 实机、双机窗口操作和人工核对模式的实际点击。真实 PR 元数据只读，修复回传和查询间的远端变更由隔离测试模拟。未在联调中实际推送修复、运行远端 CI 或调用模型。构建 19 未推送，日常应用未重启。
+
 Codex Team 0.6.0-alpha.3 (18) 原单 PR 评审与修复回传 / 2026-12-24
 
 基线 5628b2b（PR #24）。发单人针对已交付 PR 的当前提交发起评审，接单人可仅回复说明或回传同一 PR 的新 SHA 和测试摘要。保留原交付和各轮记录，待回应期间不能验收。评审最多 3 轮，不占用澄清和求助次数。
