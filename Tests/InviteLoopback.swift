@@ -99,6 +99,7 @@ import Network
         try await checkPlans()
         try await checkSync(TestKeyStore(), TestKeyStore())
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
+        try await checkCodeup()
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""
             {"id":"\(UUID())","kind":"hello","text":"1","capabilities":["sharedHistoryV1","future"]}
             """.utf8))
@@ -119,6 +120,7 @@ import Network
             precondition(!RuntimeInfo(hello:message).capabilities.contains("devClarificationV1"))
             precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
             precondition(!RuntimeInfo(hello:message).capabilities.contains("devPRReviewV1"))
+            precondition(!RuntimeInfo(hello:message).capabilities.contains("codeupMRV1"))
         }
         message.capabilities = RuntimeInfo.supported.filter { $0 != "devClarificationV1" }
         precondition(RuntimeInfo(hello:message).capabilities.contains("devLifecycleV1"))

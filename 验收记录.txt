@@ -1,3 +1,17 @@
+Codex Team 0.8.0-alpha.1 (30) Codeup MR 回报、评审与人工验收 / 2026-12-24
+
+基线 432448b（PR #36）。双方协商 codeupMRV1 并绑定同一可信主题后，允许手动领取 Codeup 开发单，沿用 prURL 回报 MR。仓库和链接按目标路径逐字匹配。应用不访问 Codeup、不代发 MR、不自动启动 Codeup 项目。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. ./build.sh --test 通过。PASS Codeup identity 覆盖嵌套仓库、错误路径和域名、非法编号、跨平台链接、自动唤醒限制和人工核对提交。PASS Codeup trusted delivery 使用两个隔离节点和虚构 MR，验证缺少能力时发单与分派不留记录，离线重复回报后连接旧能力对端仍保留待发，恢复能力后只同步一张单。经原单评审、修复，旧提交不匹配、旧连接确认被拒，重新确认后双方已验收且关闭。
+2. 分工 observe 与 ./build.sh --test-plan-blocks 的 enforce 各 11 个负例通过。两项 Python 单测、应用构建、严格签名及 python3 -B verify.py 通过。另用 TEAM_V070 指向留存的构建 29 可执行文件运行 verify.py。普通邀请和混合版本均拒绝 Codeup 且列表为空，混合版本 GitHub 开发单成功送达。
+3. dist/CodexTeam-Pair-30.zip 的 SHA-256 为 44ec4e0f812bd5e434d36e54b07997b29287bdd7b4cc91b55a1f33082142e6a1。解压后 arm64、x86_64 严格签名通过，运行 arm64。双端回环、同机 Bonjour 各 14 步通过，两端均为全部 4、待办 0、待同步 0、关闭 4。
+4. 同机回环 2、3、4 名成员依次验收 2/2、3/3、4/4。四名成员回环的交接为 71A1B151 → 657BDA55 → 92304E29，同机 Bonjour 为 9D88B639 → 324C299C → AF09B4CD，均在成员 4 退出后复核其余三条连接，隔离替换设备，保留六条历史。
+5. ./build.sh --test-pr 只读核对 Eyrum/CodexTeam#36，提交 432448b8faed488b4ce37a5ae01b70c18b9d7f74，隔离单 982D25A3-50B3-429A-934A-6444D176E8A4。PR reconnect 与 PASS GitHub GET 通过，未找到此提交的可见 CI 记录。
+
+待验
+Codeup 仅做本机模拟。真实 MR、作者及分支、提交和 CI 需获准的测试仓库、发布和独立核对账号。未操作实际窗口或日常配对。物理多机、真实断网、钥匙串升级与回退、Intel 实机和团队项目交付仍待现场验收。
+
 Codex Team 0.7.0-alpha.5 (29) 成员退出前核对与替换设备隔离 / 2026-12-24
 
 基线 707dee2（PR #35）。撤销确认框显示成员位置以及当前可信主题的未关闭单数和待同步或冲突单数。多人验收在归档后撤销最后一组临时信任，原成员退出，协调者核对其余连接并用本机回环节点模拟设备替换。

@@ -64,6 +64,33 @@ struct DevPRReply: Codable, Equatable, Sendable {
     let delivery: DevPRDelivery?
 }
 
+// The provider is part of the immutable repository string. Old clients that
+// only understand owner/repo cannot mistake a new order for a GitHub order.
+struct CodeupRepository: Equatable, Sendable {
+    static let prefix = "codeup:"
+    let path: String
+
+    init?(_ repository: String) {
+        guard repository.hasPrefix(Self.prefix), repository.utf8.count <= 512 else { return nil }
+        let path = String(repository.dropFirst(Self.prefix.count))
+        let parts = path.split(separator:"/",omittingEmptySubsequences:false)
+        guard parts.count >= 2, !path.lowercased().hasSuffix(".git"),
+              parts.allSatisfy({ $0.range(of:#"\A[A-Za-z0-9][A-Za-z0-9_.-]*\z"#,options:.regularExpression) != nil })
+        else { return nil }
+        self.path = path
+    }
+
+    // localId is scoped to the target repository. Match the whole path and
+    // canonical decimal ID without resolving aliases, redirects or escapes.
+    func localID(_ url: String) -> Int? {
+        let prefix = "https://codeup.aliyun.com/\(path)/change/"
+        guard url.utf8.starts(with:prefix.utf8), url.utf8.count <= prefix.utf8.count + 19,
+              let value = Int(url.dropFirst(prefix.count)), value > 0,
+              url.utf8.elementsEqual((prefix + String(value)).utf8) else { return nil }
+        return value
+    }
+}
+
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
     enum State: String, Codable, Sendable {
         case sending, pending, approved, claimed, rejected, submitted, blocked, completed, cancelled
@@ -86,6 +113,10 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     let taskId: UUID
     var id: UUID { taskId }
     let repository: String
+    var isCodeup: Bool { repository.hasPrefix(CodeupRepository.prefix) }
+    var deliveryName: String { isCodeup ? "MR" : "PR" }
+    var provider: String { isCodeup ? "Codeup" : "GitHub" }
+    var stateLabel: String { state == .submitted ? "已回报 " + deliveryName : state.label }
     let text: String
     private(set) var incoming = false
     private(set) var state = State.sending
@@ -110,7 +141,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     var requiresHelp: Bool {
         questions?.contains { $0.kind != nil } == true || answers?.contains { $0.kind != nil } == true
     }
-    var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview || requiresClarification || requiresPRReview }
+    var requiresLifecycle: Bool { isCodeup || state == .completed || state == .cancelled || hasReview || requiresClarification || requiresPRReview }
 
     func permits(_ action: DevLifecycle.Action, executing: Bool = false) -> Bool {
         pendingPRReview == nil && DevLifecycle.permits(action, incoming:incoming, state:state.rawValue, requested:cancelRequest != nil,
@@ -155,7 +186,8 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     }
 
     func receivingReview(_ update: Self, supportsClarification: Bool = false, supportsHelp: Bool = false,
-                         supportsPRReview: Bool = false) throws -> Self {
+                         supportsPRReview: Bool = false, supportsCodeup: Bool = false) throws -> Self {
+        guard supportsCodeup || (!isCodeup && !update.isCodeup) else { throw Problem("未协商 Codeup MR") }
         guard incoming, !update.incoming, update.hasReview, update.accepted != false, update.closed != false,
               cancelRequest == nil || cancelRequest == update.cancelRequest,
               accepted == nil || update.accepted == true, closed == nil || update.closed == true,
@@ -191,9 +223,22 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 6000
     }
 
+    // GitHub-only validator, also used before building gh API paths.
     static func validRepository(_ repo: String) -> Bool {
         repo.range(of: #"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\z"#, options:.regularExpression) != nil
             && !repo.hasSuffix("/.") && !repo.hasSuffix("/..")
+    }
+
+    func matchesDelivery(_ url: String) -> Bool {
+        if isCodeup { return CodeupRepository(repository)?.localID(url) != nil }
+        let prefix = "https://github.com/\(repository)/pull/"
+        return Self.validRepository(repository) && url.utf8.starts(with:prefix.utf8)
+            && String(url.dropFirst(prefix.count)).range(of:#"\A[1-9][0-9]{0,18}\z"#,options:.regularExpression) != nil
+    }
+
+    func matchesManualReview(_ sha: String) -> Bool {
+        state == .submitted && prURL.map(matchesDelivery) == true &&
+            Self.validSHA(sha) && sha.lowercased() == headSHA?.lowercased()
     }
 
     init(request: [String:String]) throws {
@@ -201,9 +246,9 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             guard let uuid = UUID(uuidString: raw) else { throw Problem("开发单 taskId 须为 UUID") }
             taskId = uuid
         } else { taskId = UUID() }
-        guard let repo = request["repository"], Self.validRepository(repo),
+        guard let repo = request["repository"], Self.validRepository(repo) || CodeupRepository(repo) != nil,
               let description = request["text"], Self.valid(description) else {
-            throw Problem("请提供 GitHub 上游 owner/repo 和 1–6000 字节的开发要求")
+            throw Problem("请提供 GitHub 上游 owner/repo 或 Codeup 上游 codeup:组织/仓库，以及 1–6000 字节的开发要求")
         }
         repository = repo
         text = description
@@ -246,24 +291,23 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             job.state = .blocked
             job.reason = value
         case (.claimed,"dev_report"):
-            let prefix = "https://github.com/\(repository)/pull/"
             guard let url = fields["prURL"], let sha = fields["headSHA"], let summary = fields["tests"],
-                  url.hasPrefix(prefix),
-                  String(url.dropFirst(prefix.count)).range(of:#"\A[1-9][0-9]{0,18}\z"#, options:.regularExpression) != nil,
+                  matchesDelivery(url),
                   Self.validSHA(sha), Self.valid(summary) else {
-                throw Problem("需要对应上游的 GitHub PR 链接、40 位 headSHA 和测试摘要")
+                throw Problem("需要对应上游的 \(provider) \(deliveryName) 链接、40 位 headSHA 和测试摘要")
             }
             job.state = .submitted
             job.prURL = url
             job.headSHA = sha
             job.tests = summary
-        default: throw Problem("开发单当前为「\(state.label)」，不允许此操作")
+        default: throw Problem("开发单当前为「\(stateLabel)」，不允许此操作")
         }
         return job
     }
 
     func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false, supportsClarification: Bool = false,
-                  supportsHelp: Bool = false, supportsPRReview: Bool = false) throws -> String {
+                  supportsHelp: Bool = false, supportsPRReview: Bool = false, supportsCodeup: Bool = false) throws -> String {
+        guard supportsCodeup || !isCodeup else { throw Problem("未协商 Codeup MR") }
         guard supportsPRReview || !requiresPRReview else { throw Problem("对端不支持 PR 评审") }
         guard supportsHelp || !requiresHelp else { throw Problem("对端不支持原单求助") }
         guard supportsClarification || !requiresClarification else { throw Problem("对端不支持开发单澄清") }
@@ -274,7 +318,9 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     }
 
     func mirroring(_ snapshot: Self, supportsProgress: Bool = true, supportsLifecycle: Bool = false,
-                   supportsClarification: Bool = false, supportsHelp: Bool = false, supportsPRReview: Bool = false) throws -> Self {
+                   supportsClarification: Bool = false, supportsHelp: Bool = false, supportsPRReview: Bool = false,
+                   supportsCodeup: Bool = false) throws -> Self {
+        guard supportsCodeup || (!isCodeup && !snapshot.isCodeup) else { throw Problem("未协商 Codeup MR") }
         guard !snapshot.hasReview, supportsLifecycle || (!snapshot.requiresLifecycle && !requiresLifecycle)
         else { throw Problem("未协商生命周期或收到越权的发单端决定") }
         guard supportsClarification || (!requiresClarification && !snapshot.requiresClarification),
@@ -285,7 +331,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         // outstanding review. Replay the one permitted change and compare all fields.
         if snapshot.prReplies != prReplies || snapshot.originalDelivery != originalDelivery {
             guard !incoming, let review = pendingPRReview, let reply = snapshot.prReplies?.last else {
-                throw Problem("收到未经评审的 PR 变更")
+                throw Problem("收到未经评审的 \(deliveryName) 变更")
             }
             var worker = self
             worker.incoming = true
@@ -450,7 +496,7 @@ extension DevJob {
         guard !incoming, state == .submitted, accepted == nil, closed == nil,
               Self.validSHA(review.reviewedSHA), review.reviewedSHA.lowercased() == headSHA?.lowercased(),
               DevLifecycle.validText(review.text) else {
-            throw Problem("请核对待验收 PR 的当前提交及评审内容，单行限 600 UTF-8 字节")
+            throw Problem("请核对待验收 \(deliveryName) 的当前提交及评审内容，单行限 600 UTF-8 字节")
         }
         if pendingPRReview == review { return self }
         guard canRequestReview, prReviews?.contains(where:{ $0.reviewId == review.reviewId }) != true else {
@@ -476,7 +522,7 @@ extension DevJob {
             let sha = delivery.headSHA.lowercased()
             guard Self.validSHA(delivery.headSHA), DevLifecycle.validText(delivery.tests),
                   !((prReviews ?? []).contains { $0.reviewedSHA.lowercased() == sha }) else {
-                throw Problem("修复需使用同一 PR 的新 40 位提交 SHA 和单行测试摘要，不能回退到已评审的提交")
+                throw Problem("修复需使用同一 \(deliveryName) 的新 40 位提交 SHA 和单行测试摘要，不能回退到已评审的提交")
             }
             job.originalDelivery = originalDelivery ?? DevPRDelivery(headSHA:headSHA,tests:tests)
             job.headSHA = delivery.headSHA

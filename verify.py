@@ -149,6 +149,9 @@ with tempfile.TemporaryDirectory() as temp:
         assert result(scoped("b","conversation_history",topic="pay"))=="[]"
         close_pair()
         a,b=connect("login")
+        refused = scoped("a","dev_submit","普通邀请不应发送 MR",repository="codeup:demo/group/project")
+        assert refused["isError"] and "codeupMRV1" in refused["content"][0]["text"]
+        assert json.loads(result(scoped("a","dev_list")))==json.loads(result(scoped("b","dev_list")))==[]
         assert call("a","task_delegate","缺少主题")["isError"]
         assert scoped("a","context_publish","不应发送",topic="other")["isError"]
         assert scoped("a","team_ask","不应执行",reviewId="00000000-0000-4000-8000-000000000000")["isError"]
@@ -270,6 +273,15 @@ with tempfile.TemporaryDirectory() as temp:
             a,b=connect("login")
             project_check(task)
             assert job("a","dev_status",taskId=task)["state"]=="blocked"
+        if os.environ.get("TEAM_V070"):
+            close_pair()
+            a,b=connect("compat",legacy=str(Path(os.environ["TEAM_V070"]).resolve()))
+            assert "codeupMRV1" not in status("a")["remote"]["capabilities"]
+            assert scoped("a","dev_submit","禁止降级",topic="compat",repository="codeup:demo/group/project")["isError"]
+            assert job("a","dev_list",topic="compat")==job("b","dev_list",topic="compat")==[]
+            legacy_job = job("a","dev_submit",text="兼容检查",topic="compat",repository="org/project")
+            assert job("b","dev_list",topic="compat")[0]["taskId"] == legacy_job["taskId"]
+            print("PASS legacy 0.7: no Codeup downgrade, GitHub order delivered", flush=True)
         if os.environ.get("TEAM_V020"):
             close_pair()
             a,b=connect("login",legacy=str(Path(os.environ["TEAM_V020"]).resolve()))

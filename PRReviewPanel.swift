@@ -126,13 +126,13 @@ struct PRReviewEditor: View {
                     Text("仅回复说明").tag(false)
                 }.pickerStyle(.segmented).labelsHidden()
                 if repair {
-                    TextField("同一 PR 已推送的新提交 SHA，40 位",text:$sha).textFieldStyle(.roundedBorder)
+                    TextField("同一 \(job.deliveryName) 已推送的新提交 SHA，40 位",text:$sha).textFieldStyle(.roundedBorder)
                     input("实际运行的测试和结果",$tests)
                 }
             }
             input(job.incoming ? "回应说明" : "评审意见与复验条件",$note)
             Text(needsFix ? "仅回报经本人授权推送并核实的修复。本操作不会推送代码。" :
-                 "请先核对 GitHub 当前提交。内容仅在原单同步，不会向 GitHub 发评论或自动验收。")
+                 "请先核对 \(job.provider) 当前提交。内容仅在原单同步，不会向平台发评论或自动验收。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if stale { Text("原单或连接已变化，请返回重新核对。").foregroundStyle(.orange) }
             else if !error.isEmpty { Text(verbatim:error).foregroundStyle(.orange) }

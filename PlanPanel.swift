@@ -203,7 +203,7 @@ import SwiftUI
             if connected != nil { Text(verbatim:child.job.repository).lineLimit(1) }
             else { Text("原连接未就绪 · 上次记录").foregroundStyle(.secondary).lineLimit(1) }
             Spacer()
-            if child.successor != nil { Text(child.job.state.label).foregroundStyle(.secondary) }
+            if child.successor != nil { Text(child.job.stateLabel).foregroundStyle(.secondary) }
             else if child.job.closed == true { Text("已关闭").foregroundStyle(.secondary) }
             let stage = progress.stage(child)
             Text(stage == .delivery && child.previous != nil ? "交接待送达" : stage.rawValue).bold()
@@ -432,12 +432,12 @@ struct AssignmentPanel: View {
             Text((source == nil ? "分派给" : "交接给") + target.label).font(.title2.bold())
             Text(verbatim:"\(plan.title) · \(target.topic.projectId) / \(target.topic.conversationId)")
             if let source {
-                Text("原单 · 成员 \(source.member) · \(source.id.uuidString.prefix(8)) · \(source.job.state.label)")
+                Text("原单 · 成员 \(source.member) · \(source.id.uuidString.prefix(8)) · \(source.job.stateLabel)")
                     .textSelection(.enabled)
                 Text("请重新填写可分享的内容。原单和历史仍留在原连接，新成员需重新批准。新单接替原单的进度份额。")
                     .fixedSize(horizontal:false,vertical:true)
             }
-            TextField("GitHub 上游，如 owner/repo",text:$repository)
+            TextField("GitHub owner/repo 或 codeup:组织/仓库",text:$repository)
             TextField("仅填写该成员可见的开发目标、限制和验收要求",text:$request,axis:.vertical).lineLimit(4...9)
             Text("只发送仓库和本张开发单。未确认送达时，在该成员的「开发单」里刷新或按原 ID 重试。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)

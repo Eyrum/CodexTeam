@@ -9,7 +9,7 @@ struct PRRecheckBanner: View {
         HStack(spacing:10) {
             Image(systemName:"arrow.clockwise.circle").font(.title2).foregroundStyle(Color.accentColor)
             VStack(alignment:.leading,spacing:3) {
-                Text("已重连 · 上次 PR 核对中断").fontWeight(.medium)
+                Text("已重连 · 上次 \(job.deliveryName) 核对中断").fontWeight(.medium)
                 Text(verbatim:"\(job.repository) · \(job.id.uuidString.prefix(8)) · \(job.headSHA?.prefix(12) ?? "")")
                     .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
@@ -149,7 +149,8 @@ struct PRAcceptancePanel: View {
     @State private var fork = ""
     @State private var author = ""
     @State private var base = "main"
-    @State private var manual = false
+    @State private var manualGitHub = false
+    private var manual: Bool { job.isCodeup || manualGitHub }
     @State private var manualSHA = ""
     @State private var review = GitHubPR.Review()
     private var checked: GitHubPR.Checked? { review.checked }
@@ -166,7 +167,7 @@ struct PRAcceptancePanel: View {
     }
 
     private var manualMatch: Bool {
-        DevJob.validSHA(manualSHA) && manualSHA.lowercased() == job.headSHA?.lowercased()
+        job.matchesManualReview(manualSHA)
     }
 
     private var acknowledgement: String {
@@ -254,9 +255,11 @@ struct PRAcceptancePanel: View {
 
     @ViewBuilder private var verification: some View {
         if manual {
-            Text("应用不会访问 GitHub。请独立确认 PR 开放且非草稿，核对任务编号、仓库、作者、来源 fork 与目标分支。")
+            Text(job.isCodeup
+                 ? "请在 Codeup 独立确认 MR 已开启且不在开发中，核对任务编号、作者、来源和目标仓库、分支以及最新源提交。应用不访问 Codeup。"
+                 : "应用不会访问 GitHub。请独立确认 PR 开放且非草稿，核对任务编号、仓库、作者、来源 fork 与目标分支。")
                 .fixedSize(horizontal:false,vertical:true)
-            TextField("粘贴刚从 GitHub 核对的完整 head SHA",text:$manualSHA)
+            TextField("粘贴刚从 \(job.provider) 核对的完整 head SHA",text:$manualSHA)
                 .onChange(of:manualSHA) { reset() }
             if !manualSHA.isEmpty && !manualMatch {
                 Text("提交与原单不符，请重新核对。").foregroundStyle(.orange)
@@ -300,15 +303,17 @@ struct PRAcceptancePanel: View {
         let working = operation != nil
         let ready = manual ? manualMatch : checked?.ci.state.allowsReview == true
         return VStack(alignment:.leading,spacing:12) {
-            Text("验收 PR").font(.title2.bold())
+            Text("验收 \(job.deliveryName)").font(.title2.bold())
             Text(verbatim:topic.projectId + " / " + topic.conversationId + " · " + job.id.uuidString)
                 .font(.caption).foregroundStyle(.secondary)
             details
             VStack(alignment:.leading,spacing:10) {
-                Picker("核对方式",selection:$manual) {
-                    Text("GitHub 在线核对").tag(false)
-                    Text("本人独立核对").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().onChange(of:manual) { reset(); manualSHA = "" }
+                if !job.isCodeup {
+                    Picker("核对方式",selection:$manualGitHub) {
+                        Text("GitHub 在线核对").tag(false)
+                        Text("本人独立核对").tag(true)
+                    }.pickerStyle(.segmented).labelsHidden().onChange(of:manual) { reset(); manualSHA = "" }
+                }
                 verification
                 Toggle(acknowledgement,isOn:$review.reviewed)
                     .disabled(!ready)
@@ -324,7 +329,7 @@ struct PRAcceptancePanel: View {
                     ProgressView().controlSize(.small)
                     Text(checked == nil ? "正在读取 PR 与 CI…" : "正在复核提交和 CI…")
                 } else {
-                    Text("验收不可撤销，不会合并 PR。").foregroundStyle(.secondary)
+                    Text("验收不可撤销，不会合并 \(job.deliveryName)。").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("返回") { operation?.cancel(); finish("") }.keyboardShortcut(.cancelAction)

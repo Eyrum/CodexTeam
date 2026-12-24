@@ -32,7 +32,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1", "devPRReviewV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1", "devPRReviewV1", "codeupMRV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -49,8 +49,8 @@ struct RuntimeInfo: Encodable, Equatable {
         let offered = Set(hello.capabilities ?? [])
         let stages = ["devSyncV1","devLifecycleV1","devClarificationV1","devHelpV1"]
         capabilities = Self.supported.filter { name in
-            // PR review depends on lifecycle sync, independently of questions or help.
-            let prerequisite = name == "devPRReviewV1" ? "devLifecycleV1" : name
+            // Delivery and review both depend on lifecycle sync, independently of questions or help.
+            let prerequisite = ["devPRReviewV1","codeupMRV1"].contains(name) ? "devLifecycleV1" : name
             if let stage = stages.firstIndex(of:prerequisite) {
                 return offered.contains(name) && offered.isSuperset(of:stages[...stage]) &&
                     offered.isSuperset(of:["deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
@@ -97,8 +97,14 @@ struct RuntimeInfo: Encodable, Equatable {
     var supportsClarification: Bool { supportsLifecycle && remoteInfo?.capabilities.contains("devClarificationV1") == true }
     var supportsHelp: Bool { supportsClarification && remoteInfo?.capabilities.contains("devHelpV1") == true }
     var supportsPRReview: Bool { supportsLifecycle && remoteInfo?.capabilities.contains("devPRReviewV1") == true }
+    var supportsCodeup: Bool { supportsLifecycle && remoteInfo?.capabilities.contains("codeupMRV1") == true }
+    private func checkProvider(_ job: DevJob) throws {
+        guard !job.isCodeup || (supportsCodeup && lifecycleBinding != nil) else {
+            throw Problem("Codeup 开发单需要双方支持 codeupMRV1 并绑定同一可信主题")
+        }
+    }
     func supports(_ job: DevJob) -> Bool {
-        (!job.requiresLifecycle || supportsLifecycle) && (!job.requiresClarification || supportsClarification)
+        (!job.isCodeup || supportsCodeup) && (!job.requiresLifecycle || supportsLifecycle) && (!job.requiresClarification || supportsClarification)
             && (!job.requiresHelp || supportsHelp) && (!job.requiresPRReview || supportsPRReview)
     }
     @Published private(set) var lifecycleBinding: UUID?
@@ -128,6 +134,9 @@ struct RuntimeInfo: Encodable, Equatable {
     private var db: HistoryStore?
     private var scope: String?
     var testing = false
+#if LOOPBACK_TEST
+    var omitCodeupCapability = false
+#endif
     private var listener: NWListener?
     private var link: NWConnection?
     private var retryTarget: NWEndpoint?
@@ -675,6 +684,9 @@ struct RuntimeInfo: Encodable, Equatable {
             self.sender = key(host)
             self.receiver = key(!host)
             var hello = Packet.hello
+#if LOOPBACK_TEST
+            if self.omitCodeupCapability { hello.capabilities?.removeAll { $0 == "codeupMRV1" } }
+#endif
             if self.trustedMode {
                 hello.trustResume = true
                 self.sessionSalt = salt
@@ -1022,14 +1034,17 @@ extension Peer {
             guard !review || supportsLifecycle, msg.topic == topic, msg.syncBinding == bindingID, let remoteBinding,
                   let revision = msg.syncRevision,
                   let snapshot = try? JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8)),
+                  !snapshot.isCodeup || supportsCodeup,
                   snapshot.incoming != review else { return }
             var response = Packet(id:msg.id,kind:"dev_sync_ack",text:snapshot.id.uuidString,topic:topic,
                                   syncBinding:remoteBinding,syncRevision:revision)
             guard let current = try? job(snapshot.id), current.incoming == review,
+                  !current.isCodeup || supportsCodeup,
                   let updated = try? (review ? current.receivingReview(snapshot, supportsClarification:supportsClarification,
-                                                                      supportsHelp:supportsHelp, supportsPRReview:supportsPRReview)
+                                                                      supportsHelp:supportsHelp, supportsPRReview:supportsPRReview, supportsCodeup:supportsCodeup)
                                               : current.mirroring(snapshot, supportsLifecycle:supportsLifecycle,
-                                                                  supportsClarification:supportsClarification, supportsHelp:supportsHelp, supportsPRReview:supportsPRReview)) else {
+                                                                  supportsClarification:supportsClarification, supportsHelp:supportsHelp,
+                                                                  supportsPRReview:supportsPRReview, supportsCodeup:supportsCodeup)) else {
                 if jobs.contains(where: { $0.id == snapshot.id && $0.incoming == review }) { syncConflicts.insert(snapshot.id) }
                 response.kind = "dev_sync_conflict"
                 send(response)
@@ -1247,6 +1262,7 @@ extension Peer {
     }
 
     private func updateLocal(_ item: DevJob) throws {
+        try checkProvider(item)
         guard supports(item) else { throw Problem("此单需双方升级并使用可信连接") }
         try save(item, enqueue:true)
         if supportsSync { flushSync() }
@@ -1279,6 +1295,7 @@ extension Peer {
         }
         guard pending.isEmpty else { throw Problem("请等待该成员的上次回执") }
         let item = try DevJob(request:["repository":repository,"text":text])
+        try checkProvider(item)
         try db.addChild(item,to:plan,target:target,replacing:source)
         jobs.insert(item,at:0)
         try sendDevelopment(item,offer:true,id:UUID(),topic:target.topic,reply:reply)
@@ -1298,6 +1315,7 @@ extension Peer {
         let item: DevJob
         if msg.kind == "dev_submit" {
             item = try DevJob(request:fields)
+            try checkProvider(item)
             if let existing = jobs.first(where: { $0.id == item.id }) {
                 guard !existing.incoming, existing.repository == item.repository, existing.text == item.text else {
                     throw Problem("开发单 ID 冲突")
@@ -1310,6 +1328,7 @@ extension Peer {
         } else {
             guard let id = UUID(uuidString:fields["taskId"] ?? "") else { throw Problem("缺少有效 taskId") }
             item = try job(id)
+            try checkProvider(item)
             if msg.kind == "dev_request_changes" || msg.kind == "dev_respond_review" {
                 guard let binding = lifecycleBinding, supportsPRReview else { throw Problem("PR 评审需双方升级并确认同一可信主题") }
                 guard let reviewId = UUID(uuidString:fields["reviewId"] ?? ""),
@@ -1375,10 +1394,12 @@ extension Peer {
                 return
             }
             do {
+                try self.checkProvider(item)
                 let remote = try JSONDecoder().decode(DevJob.self,from:Data(text.utf8))
                 let updated = try self.job(item.id).mirroring(remote, supportsProgress:self.supportsProgress,
                                                             supportsLifecycle:self.supportsLifecycle, supportsClarification:self.supportsClarification,
-                                                            supportsHelp:self.supportsHelp, supportsPRReview:self.supportsPRReview)
+                                                            supportsHelp:self.supportsHelp, supportsPRReview:self.supportsPRReview,
+                                                            supportsCodeup:self.supportsCodeup)
                 try self.save(updated)
                 reply(true,try self.pendingSync[updated.id] == nil ? updated.json() : updated.queuedJSON())
             } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
@@ -1403,9 +1424,11 @@ extension Peer {
             case "dev_query":
                 guard let id = UUID(uuidString:msg.text), try job(id).incoming else { throw Problem("没有该接单记录") }
                 item = try job(id)
+                try checkProvider(item)
             case "dev_offer":
                 guard !invites.pending else { throw Problem("对端正在确认主题") }
                 let offer = try JSONDecoder().decode(DevJob.self,from:Data(msg.text.utf8)).received()
+                try checkProvider(offer)
                 if let existing = jobs.first(where: { $0.id == offer.id }) {
                     guard existing.incoming, existing.repository == offer.repository, existing.text == offer.text else {
                         throw Problem("开发单 ID 冲突")
@@ -1423,7 +1446,8 @@ extension Peer {
             default: return
             }
             let payload = try item.wireJSON(supportsProgress:supportsProgress, supportsLifecycle:supportsLifecycle,
-                                            supportsClarification:supportsClarification, supportsHelp:supportsHelp, supportsPRReview:supportsPRReview)
+                                            supportsClarification:supportsClarification, supportsHelp:supportsHelp,
+                                            supportsPRReview:supportsPRReview, supportsCodeup:supportsCodeup)
             send(Packet(id:msg.id,kind:"ok",text:payload,topic:topic))
         } catch {
             if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }
