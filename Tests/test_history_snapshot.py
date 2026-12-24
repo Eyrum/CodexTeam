@@ -24,7 +24,8 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("PRAGMA user_version=1")
         for table, columns in snapshot.TABLES.items():
             self.db.execute(f"CREATE TABLE {table} ({','.join(columns)})")
-        self.db.execute("INSERT INTO development VALUES('scope','task','private-payload')")
+        self.db.execute("INSERT INTO development VALUES('scope','task',?)",
+                        (json.dumps(dict(taskId="task", text="private-payload")),))
         self.db.execute("INSERT INTO development_pending VALUES('scope','task','revision')")
         self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
@@ -110,6 +111,91 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("DROP TABLE dev_child")
         with self.assertRaisesRegex(ValueError, "表结构"):
             snapshot.backup(self.source, self.destination)
+
+    @staticmethod
+    def reviewed_job():
+        reviews = ["00000000-0000-4000-8000-00000000000" + str(n) for n in range(3)]
+        return dict(taskId="task", state="submitted", incoming=True, repository="fixture/mobile",
+                    prURL="https://github.com/fixture/mobile/pull/12", headSHA="c"*40, tests="third",
+                    originalDelivery=dict(headSHA="a"*40, tests="private-payload\nfirst"),
+                    prReviews=[dict(reviewId=r, reviewedSHA=sha*40, text="request")
+                               for r, sha in zip(reviews, "ABB")],
+                    prReplies=[dict(reviewId=reviews[0], text="fix", delivery=dict(headSHA="b"*40, tests="second")),
+                               dict(reviewId=reviews[1], text="explanation"),
+                               dict(reviewId=reviews[2], text="fix", delivery=dict(headSHA="c"*40, tests="third"))])
+
+    def test_inconsistent_review_stops_restore(self):
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        db_file = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(db_file)) as db:
+            db.execute("UPDATE development SET j=json_set(j,'$.tests','private-payload')")
+            db.commit()
+        # A previous build could seal a structurally sound SQLite file even
+        # when the current summary differed from the last repair.
+        saved["sha256"] = snapshot.digest(db_file)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "评审"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(self.destination.exists())
+        with self.assertRaises(SystemExit) as error:
+            snapshot.main(["verify", str(self.copy)])
+        self.assertNotIn("private-payload", str(error.exception))
+
+    def test_review_pending_explanation_and_fixes(self):
+        job = self.reviewed_job()
+        pending = dict(job, prReviews=job["prReviews"][:1], headSHA="a"*40, tests="initial")
+        del pending["originalDelivery"], pending["prReplies"]
+        explanation = dict(pending, prReplies=[dict(reviewId=pending["prReviews"][0]["reviewId"], text="answer")])
+        codeup = dict(job, incoming=False, repository="codeup:demo/product/mobile",
+                      prURL="https://codeup.aliyun.com/demo/product/mobile/change/12", accepted=True, closed=True)
+        for n, row in enumerate([pending, explanation, job, codeup]):
+            self.db.execute("UPDATE development SET j=?", (json.dumps(row),))
+            self.db.commit()
+            path = self.root / str(n)
+            self.assertEqual(snapshot.backup(self.source, path), snapshot.verify(path))
+
+    def test_ambiguous_job_and_wrong_task_id(self):
+        for n, raw in enumerate(['{"taskId":"other"}', '{"taskId":"task","taskId":"task"}',
+                                 'private-payload', '[]']):
+            with self.subTest(n=n):
+                self.db.execute("UPDATE development SET j=?", (raw,))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "开发单"):
+                    snapshot.backup(self.source, self.root / str(n))
+
+    def test_broken_review_chain_stops_backup(self):
+        changes = [
+            "json_remove(j,'$.originalDelivery')",
+            "json_set(j,'$.originalDelivery.headSHA','bad')",
+            "json_set(j,'$.prReviews[1].reviewedSHA',json_extract(j,'$.originalDelivery.headSHA'))",
+            "json_set(j,'$.prReplies[1].reviewId',json_extract(j,'$.prReviews[0].reviewId'))",
+            "json_set(j,'$.prReviews[2].reviewId',json_extract(j,'$.prReviews[1].reviewId'),"
+            "'$.prReplies[2].reviewId',json_extract(j,'$.prReviews[1].reviewId'))",
+            "json_set(j,'$.prReplies[2].delivery.headSHA',json_extract(j,'$.originalDelivery.headSHA'),"
+            "'$.headSHA',json_extract(j,'$.originalDelivery.headSHA'))",
+            "json_set(j,'$.prReplies[2].delivery.tests','wrong')",
+            "json_set(j,'$.prReplies',json('{}'))",
+            "json_set(j,'$.prReviews[1]',json('null'))",
+            "json_set(j,'$.prReplies[2].delivery',json('false'))",
+            "json_set(j,'$.state','claimed')",
+            "json_set(j,'$.prURL','https://github.com/other/mobile/pull/12')",
+            "json_set(j,'$.repository','codeup:demo/product/mobile')",
+            "json_set(j,'$.closed',json('true'))",
+            "json_set(j,'$.accepted',1)",
+            "json_set(json_remove(j,'$.prReplies[2]'),'$.accepted',json('true'),"
+            "'$.headSHA',json_extract(j,'$.prReplies[0].delivery.headSHA'),'$.tests','second')",
+        ]
+        for n, expression in enumerate(changes):
+            with self.subTest(expression=expression):
+                self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
+                self.db.execute("UPDATE development SET j=" + expression)
+                self.db.commit()
+                path = self.root / str(n)
+                with self.assertRaisesRegex(ValueError, "评审"):
+                    snapshot.backup(self.source, path)
+                self.assertFalse((path / snapshot.DATABASE).exists())
 
     def add_handoff(self):
         for plan in ("work", "other"):

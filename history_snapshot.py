@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -88,6 +89,91 @@ def check_plans(db):
         raise ValueError("交接记录与原单或接续单不匹配")
 
 
+def check_review(job):
+    # Follow DevJob.requestingReview / respondingToReview in order. An
+    # explanation leaves the commit unchanged. A repair advances it.
+    def require(condition):
+        if not condition:
+            raise ValueError("评审、回应与修复交付记录不一致")
+
+    def sha(value):
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value))
+        return value.lower()
+
+    def delivery(item):
+        require(isinstance(item, dict))
+        tests = item.get("tests")
+        require(isinstance(tests, str) and tests.strip())
+        return sha(item.get("headSHA")), tests
+
+    def review_id(item):
+        require(isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip())
+        value = item.get("reviewId")
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value))
+        return value.lower()
+
+    reviews = job.get("prReviews")
+    replies = job.get("prReplies", [])
+    original = job.get("originalDelivery")
+    repo, url = job.get("repository"), job.get("prURL")
+    require(isinstance(repo, str) and isinstance(url, str))
+    is_codeup = repo.startswith("codeup:")
+    if is_codeup:
+        path = repo[len("codeup:"):]
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)+", path)
+                and len(repo) <= 512 and not path.lower().endswith(".git"))
+        prefix = f"https://codeup.aliyun.com/{path}/change/"
+    else:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo)
+                and not repo.endswith(("/.", "/..", ".git")))
+        prefix = f"https://github.com/{repo}/pull/"
+    require(url.startswith(prefix) and re.fullmatch(r"[1-9][0-9]{0,18}", url[len(prefix):]))
+    if is_codeup:
+        require(int(url[len(prefix):]) <= 2**63 - 1)
+    require(job.get("state") == "submitted" and isinstance(reviews, list) and 1 <= len(reviews) <= 3)
+    require(isinstance(replies, list) and len(reviews) - len(replies) in (0, 1))
+    for field in ("accepted", "closed"):
+        require(job.get(field) is None or job[field] is True)
+    if len(reviews) != len(replies):
+        require(not job.get("accepted") and not job.get("closed"))
+    require(not job.get("closed") or job.get("accepted") is True)
+    current = delivery(job)
+    expected = current if original is None else delivery(original)
+    seen_ids, reviewed = set(), set()
+    repaired = False
+    for index, request in enumerate(reviews):
+        key = review_id(request)
+        require(key not in seen_ids and sha(request.get("reviewedSHA")) == expected[0])
+        seen_ids.add(key)
+        reviewed.add(expected[0])
+        if index < len(replies):
+            reply = replies[index]
+            require(review_id(reply) == key)
+            if reply.get("delivery") is not None:
+                expected = delivery(reply["delivery"])
+                require(expected[0] not in reviewed)
+                repaired = True
+    require(repaired == (original is not None) and current == expected)
+
+
+def check_jobs(db):
+    def unique_fields(pairs):
+        item = dict(pairs)
+        if len(item) != len(pairs):
+            raise ValueError("重复字段")
+        return item
+
+    for task, raw in db.execute("SELECT i,j FROM development"):
+        try:
+            job = json.loads(raw, object_pairs_hook=unique_fields)
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError("开发单记录格式无效或字段重复") from None
+        if not isinstance(job, dict) or job.get("taskId") != task:
+            raise ValueError("开发单编号与原记录不匹配")
+        if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
+            check_review(job)
+
+
 def describe(path):
     # Only sealed, single-file copies are opened immutable. A source may have
     # committed transactions in WAL and must always use SQLite's normal reader.
@@ -99,6 +185,7 @@ def describe(path):
                          LEFT JOIN development d ON p.s=d.s AND p.i=d.i
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
             raise ValueError("待同步记录缺少原单")
+        check_jobs(db)
         check_plans(db)
         if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
                                               LEFT JOIN development d ON d.s=c.s AND d.i=c.i
