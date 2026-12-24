@@ -81,10 +81,13 @@ private actor TestKeyStore: DeviceKeyStore {
             try await checkBonjour()
             return
         }
-        if let mode = CommandLine.arguments.dropFirst().first, ["--test-pr","--test-ci-recovery"].contains(mode) {
+        if let mode = CommandLine.arguments.dropFirst().first, ["--test-pr","--test-ci-recovery","--observe-pr-ci"].contains(mode) {
             do {
                 let args = Array(CommandLine.arguments.dropFirst(2))
-                if mode == "--test-ci-recovery" {
+                if mode == "--observe-pr-ci" {
+                    let entries = try await GitHubCIObservation.run(args)
+                    print("观察结束 · \(entries.count) 次读取 · 仅观察 CI，未验收开发单")
+                } else if mode == "--test-ci-recovery" {
                     let replay = try GitHubCIReplay.load(args)
                     try await checkGitHub(TestKeyStore(), TestKeyStore(), replay:replay)
                 } else {

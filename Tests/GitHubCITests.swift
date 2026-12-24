@@ -143,6 +143,20 @@ func testGitHubCI() async throws {
     let recovered = try await fetch(batch.recovered,emptyStatuses)
     let failures = try await fetch(batch.failed,emptyStatuses)
     try check(recovered.changes(since:failures).map(\.kind) == [.rerun,.rerun])
+    var history = GitHubCI.History()
+    let instant = Date(timeIntervalSince1970:1_700_000_000)
+    history.record(failures,source:.manual,at:instant)
+    history.record(recovered,source:.confirmation,at:instant)
+    try check(history.entries.map(\.id) == [1,2] && history.entries.allSatisfy { $0.time == instant })
+    try check(history.entries.last?.alreadyFinished == 2 && history.entries.last?.source == .confirmation)
+    history.record(recovered,source:.manual)
+    try check(history.entries.last?.changes == 0 && history.entries[1].alreadyFinished == 2)
+    history.record(missing,source:.manual)
+    try check(history.entries.last?.removed == 2 && history.entries.last?.alreadyFinished == 0)
+    for _ in 0..<GitHubCI.History.limit { history.record(missing,source:.manual) }
+    try check(history.entries.count == GitHubCI.History.limit && history.entries.first?.id == 5)
+    try check(history.entries.last?.id == GitHubCI.History.limit + 4)
+    try await testCIObservation(sha:sha,batch:batch,emptyStatuses:emptyStatuses)
     try check(try replay(["1","2"]).count == 1)
     for invalid in [[],["1"],["1","1"],["2","1"],["1","4"],["1","2","3"],ids + ids + ids] {
         try check((try? replay(invalid)) == nil)
@@ -153,4 +167,59 @@ func testGitHubCI() async throws {
     print("CI batch: review priority, pagination, filters, staggered retries and invalid groups passed")
     print("CI changes: recovery, same outcome, missing, duplicates, context and workflow isolation passed")
     print("GitHub CI: outcomes, contexts, SHA, pagination, duplicates and partial responses passed")
+}
+
+private func testCIObservation(sha: String, batch: GitHubCIReplay, emptyStatuses: Data) async throws {
+    actor Pages {
+        var metadata: [Data]
+        var checks: [Data]
+        let statuses: Data
+        init(_ metadata: [Data], _ checks: [Data], _ statuses: Data) {
+            self.metadata = metadata
+            self.checks = checks
+            self.statuses = statuses
+        }
+        func read(_ resource: GitHubPR.Resource) throws -> Data {
+            switch resource {
+            case .metadata where !metadata.isEmpty: return metadata.removeFirst()
+            case .checks(1) where !checks.isEmpty: return checks.removeFirst()
+            case .statuses(1): return statuses
+            default: throw Problem("unexpected observation read")
+            }
+        }
+    }
+    let base = String(repeating:"c",count:40)
+    func pr(_ head: String, branch: String = "main", baseline: String? = nil, state: String = "open") -> Data {
+        Data("""
+        {"number":7,"user":{"login":"alice"},"state":"\(state)","draft":false,
+         "head":{"sha":"\(head)","ref":"change"},
+         "base":{"ref":"\(branch)","sha":"\(baseline ?? base)","repo":{"full_name":"org/project","fork":false}}}
+        """.utf8)
+    }
+    let args = ["org/project","7",sha]
+    let valid = pr(sha)
+    let full = Pages(Array(repeating:valid,count:8),
+                     [batch.initialFrames[0],batch.failed,batch.retryFrames[1],batch.recovered],emptyStatuses)
+    let entries = try await GitHubCIObservation.run(args + ["10"],fixture:{ try await full.read($0) },pause:{})
+    precondition(entries.map(\.state) == [.pending,.failed,.pending,.passed])
+    precondition(entries.map(\.source) == [.manual,.scheduled,.scheduled,.scheduled])
+    precondition(entries.map(\.reruns) == [0,0,2,0] && entries.allSatisfy { $0.alreadyFinished == 0 })
+    let short = Pages([valid,valid],[batch.failed],emptyStatuses)
+    let one = try await GitHubCIObservation.run(args + ["0"],fixture:{ try await short.read($0) },pause:{ preconditionFailure() })
+    precondition(one.count == 1 && one.first?.state == .failed)
+    for bad in [args + ["-1"],args + ["11"],["org/..","7",sha],["org/project","0",sha],["org/project","7","bad"]] {
+        let result = try? await GitHubCIObservation.run(bad,fixture:{ _ in preconditionFailure("invalid arguments") })
+        precondition(result == nil)
+    }
+    for changed in [pr(base),pr(sha,branch:"release"),pr(sha,baseline:sha),pr(sha,state:"closed"),Data()] {
+        let moved = Pages([valid,changed],[batch.recovered],emptyStatuses)
+        let result = try? await GitHubCIObservation.run(args,fixture:{ try await moved.read($0) },pause:{})
+        precondition(result == nil)
+    }
+    let cancelled = Pages([valid,valid],[batch.failed],emptyStatuses)
+    do {
+        _ = try await GitHubCIObservation.run(args,fixture:{ try await cancelled.read($0) },pause:{ throw CancellationError() })
+        preconditionFailure("cancelled observation")
+    } catch is CancellationError {}
+    print("CI observation: history, gaps, pinned head/base, stop, cancellation and recovery passed")
 }

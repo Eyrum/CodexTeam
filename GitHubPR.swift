@@ -25,30 +25,28 @@ struct GitHubPR: Sendable, Equatable {
     // same delivery, base and trusted binding. Never carry over confirmation.
     struct Review {
         private(set) var checked: Checked?
-        private(set) var changes = [GitHubCI.Change]()
+        private(set) var history = GitHubCI.History()
+        var changes: [GitHubCI.Change] { history.changes }
         var reviewed = false
         static let refreshLimit = 10
         static let refreshSeconds = 30
         private(set) var remaining = 0
 
-        var canFollow: Bool {
-            guard let state = checked?.ci.state else { return false }
-            return state == .pending || state == .failed
-        }
+        var canFollow: Bool { checked?.ci.state.canFollow == true }
 
         mutating func follow(_ enabled: Bool) {
             remaining = enabled && canFollow ? Self.refreshLimit : 0
         }
 
-        mutating func replace(with latest: Checked) {
+        mutating func replace(with latest: Checked, source: GitHubCI.History.Source = .manual) {
             reviewed = false
             if let old = checked, old.request == latest.request, old.baseSHA == latest.baseSHA {
-                changes = latest.ci.changes(since:old.ci)
                 if remaining > 0 { remaining -= 1 }
             } else {
-                changes = []
+                history = GitHubCI.History()
                 remaining = 0
             }
+            history.record(latest.ci,source:source)
             checked = latest
             if !canFollow { remaining = 0 }
         }
@@ -75,7 +73,7 @@ struct GitHubPR: Sendable, Equatable {
         self.number = number
     }
 
-    private struct Pull: Decodable {
+    struct Pull: Decodable {
         struct User: Decodable { let login: String }
         struct Repo: Decodable { let full_name: String; let fork: Bool }
         struct Branch: Decodable { let repo: Repo?; let ref: String; let sha: String }
@@ -88,15 +86,21 @@ struct GitHubPR: Sendable, Equatable {
         let body: String?
     }
 
-    private func check(_ data: Data) throws -> String {
+    static func openPull(_ data: Data, repository: String, number: Int) throws -> Pull {
         guard let pr = try? JSONDecoder().decode(Pull.self,from:data) else {
             throw Problem("GitHub 返回的 PR 信息不完整，请重试。")
         }
-        guard pr.number == number, pr.base.repo?.full_name.lowercased() == job.repository.lowercased() else {
+        guard pr.number == number, pr.base.repo?.full_name.lowercased() == repository.lowercased() else {
             throw Problem("PR 编号或上游仓库不符。")
         }
         guard pr.state == "open", !pr.draft else { throw Problem("PR 已关闭、已合并或仍为草稿。") }
-        guard pr.base.ref.utf8.elementsEqual(base.utf8), DevJob.validSHA(pr.base.sha) else {
+        guard DevJob.validSHA(pr.base.sha), !pr.base.ref.isEmpty else { throw Problem("基准提交或目标分支无效。") }
+        return pr
+    }
+
+    private func check(_ data: Data) throws -> String {
+        let pr = try Self.openPull(data,repository:job.repository,number:number)
+        guard pr.base.ref.utf8.elementsEqual(base.utf8) else {
             throw Problem("目标分支或基准提交不符。")
         }
         guard let source = pr.head.repo, source.fork, source.full_name.lowercased() == fork.lowercased() else {
@@ -136,24 +140,33 @@ struct GitHubPR: Sendable, Equatable {
     // diagnostics. Read the pipe off the main actor and limit both wait and output.
     static let read: Reader = { request,resource in
         try Task.checkCancellation()
-        return try await Task.detached(priority:.userInitiated) { try request.fetch(resource) }.value
+        guard let sha = request.job.headSHA else { throw Problem("缺少交付提交号。") }
+        return try await fetch(resource,repository:request.job.repository,number:request.number,sha:sha)
     }
 
     static let checkFields = "{id,name,head_sha,status,conclusion,completed_at,details_url,app_id:.app.id}"
 
-    private func fetch(_ resource: Resource) throws -> Data {
-        let root = "repos/\(job.repository)"
-        let commit = root + "/commits/" + (job.headSHA ?? "")
+    static func fetch(_ resource: Resource, repository: String, number: Int, sha: String) async throws -> Data {
+        try Task.checkCancellation()
+        guard DevJob.validRepository(repository), number > 0, DevJob.validSHA(sha) else {
+            throw Problem("仓库、PR 编号或提交号无效。")
+        }
+        let root = "repos/\(repository)"
+        let commit = root + "/commits/" + sha
+        let path: String
+        let fields: String?
         switch resource {
         case .metadata:
-            return try Self.get("\(root)/pulls/\(number)")
+            path = "\(root)/pulls/\(number)"
+            fields = nil
         case .checks(let page):
-            return try Self.get("\(commit)/check-runs?filter=latest&per_page=100&page=\(page)",
-                                fields:"{total_count,check_runs:[.check_runs[] | \(Self.checkFields)]}")
+            path = "\(commit)/check-runs?filter=latest&per_page=100&page=\(page)"
+            fields = "{total_count,check_runs:[.check_runs[] | \(Self.checkFields)]}"
         case .statuses(let page):
-            return try Self.get("\(commit)/status?per_page=100&page=\(page)",
-                                fields:"{total_count,sha,state,statuses:[.statuses[] | {id,context,state,updated_at}]}")
+            path = "\(commit)/status?per_page=100&page=\(page)"
+            fields = "{total_count,sha,state,statuses:[.statuses[] | {id,context,state,updated_at}]}"
         }
+        return try await Task.detached(priority:.userInitiated) { try Self.get(path,fields:fields) }.value
     }
 
     static func get(_ path: String, fields: String? = nil) throws -> Data {

@@ -138,7 +138,8 @@ extension InviteLoopback {
                     var review = GitHubPR.Review()
                     review.replace(with:checked)
                     review.reviewed = true
-                    review.replace(with:change.latest)
+                    review.replace(with:change.latest,source:.confirmation)
+                    precondition(review.history.entries.last?.source == .confirmation)
                     precondition(!review.reviewed && !review.changes.isEmpty && review.checked?.ci != checked.ci)
                 }
                 if conclusion != "success" {
@@ -197,7 +198,7 @@ extension InviteLoopback {
                 review.reviewed = true
                 do { try await a.acceptPR(prior,read:latest); preconditionFailure("batch change accepted") }
                 catch let change as GitHubPR.CIChanged {
-                    review.replace(with:change.latest)
+                    review.replace(with:change.latest,source:.confirmation)
                     precondition(!review.reviewed && change.latest.ci.state == state && review.changes.count == 2)
                     precondition(review.changes.contains { $0.kind == .rerun && $0.item.id == "check-11" })
                     precondition(review.changes.contains { $0.kind == .updated && $0.item.id == "status-11" })
@@ -212,7 +213,7 @@ extension InviteLoopback {
             precondition(follow.canFollow && follow.remaining == 0)
             follow.follow(true)
             for left in (0..<GitHubPR.Review.refreshLimit).reversed() {
-                follow.replace(with:pending)
+                follow.replace(with:pending,source:.scheduled)
                 precondition(follow.remaining == left && !follow.reviewed)
             }
             follow.follow(true)
@@ -228,10 +229,10 @@ extension InviteLoopback {
             follow.replace(with:pending)
             follow.follow(true)
             follow.replace(with:.init(request:pending.request,baseSHA:old,ci:pending.ci))
-            precondition(follow.remaining == 0 && follow.changes.isEmpty)
+            precondition(follow.remaining == 0 && follow.changes.isEmpty && follow.history.entries.count == 1)
             follow.follow(true)
             follow.replace(with:.init(request:before.request,baseSHA:old,ci:pending.ci))
-            precondition(follow.remaining == 0 && follow.changes.isEmpty)
+            precondition(follow.remaining == 0 && follow.changes.isEmpty && follow.history.entries.count == 1)
             precondition(a.jobs[0] == saved && b.jobs[0].accepted == nil && a.pendingSync.isEmpty)
             print("PR CI follow: opt-in, limit, stop, recovery, base and binding changes passed")
             let invalid: [[String:Any]] = [
@@ -295,6 +296,7 @@ extension InviteLoopback {
         reviewState.replace(with:checked)
         if let replay {
             guard checked.ci.state == .passed, !reviewState.reviewed, reviewState.changes.count == replay.count,
+                  reviewState.history.entries.last?.alreadyFinished == replay.count,
                   reviewState.changes.allSatisfy({ $0.kind == .rerun && $0.previous?.state == .failed && $0.item.state == .passed }),
                   a.jobs[0] == saved, b.jobs[0].accepted == nil, a.pendingSync.isEmpty else {
                 throw Problem("未匹配同一作业的重跑，或重跑后发生自动验收")

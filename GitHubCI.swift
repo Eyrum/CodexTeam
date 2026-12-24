@@ -24,6 +24,8 @@ struct GitHubCI: Equatable, Sendable {
             case .pending, .failed, .unknown: false
             }
         }
+
+        var canFollow: Bool { self == .pending || self == .failed }
     }
 
     struct Item: Equatable, Sendable, Identifiable {
@@ -69,6 +71,54 @@ struct GitHubCI: Equatable, Sendable {
                 if previous?.detail == item.detail { return prefix + " · " + item.detail }
                 return prefix + " · " + (previous?.detail ?? "") + " → " + item.detail
             }
+        }
+    }
+
+    // Keep one full snapshot for comparison. Earlier samples contain counts
+    // and local read times only, never job names, response bodies or URLs.
+    struct History: Sendable {
+        enum Source: String, Sendable {
+            case manual = "手动", scheduled = "定时", confirmation = "复核"
+        }
+
+        struct Entry: Identifiable, Sendable {
+            let id: Int
+            let time: Date
+            let source: Source
+            let state: State
+            let summary: String
+            let changes, reruns, alreadyFinished, removed: Int
+
+            var detail: String {
+                if id == 1 { return "首次核对" }
+                if changes == 0 { return "与上次一致" }
+                var parts = [String]()
+                if changes != reruns && changes != removed { parts.append("\(changes) 项变化") }
+                if reruns > 0 { parts.append("\(reruns) 项重跑") }
+                if removed > 0 { parts.append("\(removed) 项不再返回") }
+                if alreadyFinished > 0 {
+                    parts.append(alreadyFinished == reruns ? "重跑首次读到时均已结束" : "其中 \(alreadyFinished) 项首次读到时已结束")
+                }
+                return parts.joined(separator:" · ")
+            }
+        }
+
+        // One initial read, a full follow cycle and a changed final check.
+        static let limit = GitHubPR.Review.refreshLimit + 2
+        private var latest: GitHubCI?
+        private(set) var entries = [Entry]()
+        private(set) var changes = [Change]()
+
+        mutating func record(_ ci: GitHubCI, source: Source, at time: Date = Date()) {
+            changes = latest.map { ci.changes(since:$0) } ?? []
+            let reruns = changes.filter { $0.kind == .rerun }
+            let finished = reruns.filter { [.passed,.failed,.inconclusive].contains($0.item.state) }
+            let entry = Entry(id:(entries.last?.id ?? 0) + 1,time:time,source:source,state:ci.state,
+                              summary:ci.summary,changes:changes.count,reruns:reruns.count,
+                              alreadyFinished:finished.count,removed:changes.filter { $0.kind == .removed }.count)
+            entries.append(entry)
+            if entries.count > Self.limit { entries.removeFirst() }
+            latest = ci
         }
     }
 

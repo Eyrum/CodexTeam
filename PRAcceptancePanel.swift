@@ -1,8 +1,42 @@
 import SwiftUI
 
+struct GitHubCIHistory: View {
+    let entries: [GitHubCI.History.Entry]
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text("本次窗口的核对记录").font(.headline)
+            Text("按本机读取时间倒序显示。两次查询之间的变化可能没有读到。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Divider()
+            ScrollView {
+                VStack(alignment:.leading,spacing:10) {
+                    ForEach(entries.reversed()) { entry in
+                        VStack(alignment:.leading,spacing:3) {
+                            HStack {
+                                Text("#\(entry.id) · \(entry.source.rawValue)").fontWeight(.medium)
+                                Spacer()
+                                Text(entry.time.formatted(date:.omitted,time:.standard)).monospacedDigit()
+                            }
+                            Text(verbatim:entry.summary)
+                            Text(verbatim:entry.detail).font(.callout)
+                                .foregroundStyle(entry.alreadyFinished + entry.removed > 0 ? Color.orange : Color.secondary)
+                        }.fixedSize(horizontal:false,vertical:true)
+                        if entry.id != entries.first?.id { Divider() }
+                    }
+                }.padding(.trailing,6)
+            }.frame(height:min(270,CGFloat(entries.count)*90))
+            if let first = entries.first, first.id > 1 {
+                Text("仅保留最近 \(entries.count) 次核对").font(.caption).foregroundStyle(.secondary)
+            }
+        }.padding(14).frame(width:416).textSelection(.enabled)
+    }
+}
+
 struct GitHubCISummary: View {
     let ci: GitHubCI
-    let changes: [GitHubCI.Change]
+    let history: GitHubCI.History
+    @State private var showingHistory = false
     @State private var hidePassed = true
 
     @ViewBuilder private func icon(_ state: GitHubCI.State) -> some View {
@@ -15,12 +49,19 @@ struct GitHubCISummary: View {
     }
 
     var body: some View {
+        let changes = history.changes
         let visible = ci.reviewItems(hidePassed:hidePassed)
         let mixed = ci.state != .passed && ci.items.contains { $0.state == .passed }
         return VStack(alignment:.leading,spacing:5) {
-            Label {
-                Text(verbatim:ci.summary).fontWeight(.medium).fixedSize(horizontal:false,vertical:true)
-            } icon: { icon(ci.state) }
+            HStack {
+                Label {
+                    Text(verbatim:ci.summary).fontWeight(.medium).fixedSize(horizontal:false,vertical:true)
+                } icon: { icon(ci.state) }
+                Spacer()
+                Button("核对记录（\(history.entries.last?.id ?? 0)）") { showingHistory.toggle() }
+                    .controlSize(.small).fixedSize()
+                    .popover(isPresented:$showingHistory) { GitHubCIHistory(entries:history.entries) }
+            }
             if !changes.isEmpty {
                 HStack {
                     Text("与上次核对相比 · \(changes.count) 项变化").foregroundStyle(.secondary)
@@ -119,24 +160,24 @@ struct PRAcceptancePanel: View {
         error = ""
     }
 
-    private func verify(accept: Bool) {
+    private func verify(_ source: GitHubCI.History.Source) {
         guard !stale, operation == nil, let request, !manual else { return }
         error = ""
         operation = Task { @MainActor in
             defer { operation = nil }
             do {
-                if accept {
+                if source == .confirmation {
                     guard let checked, review.reviewed, checked.request == request else { return }
                     try await peer.acceptPR(checked)
                     finish("已复核 GitHub 并验收，请核对同步状态。")
                 } else {
                     review.reviewed = false
                     let latest = try await peer.checkPR(request)
-                    review.replace(with:latest)
+                    review.replace(with:latest,source:source)
                 }
             } catch let change as GitHubPR.CIChanged {
                 guard !Task.isCancelled, !stale else { reset(); return }
-                review.replace(with:change.latest)
+                review.replace(with:change.latest,source:source)
                 error = change.localizedDescription
             } catch {
                 reset()
@@ -168,7 +209,7 @@ struct PRAcceptancePanel: View {
                 guard next > 0 else { return }
                 do { try await Task.sleep(for:.seconds(seconds)) } catch { return }
                 guard !Task.isCancelled, review.remaining == next, review.canFollow else { return }
-                verify(accept:false)
+                verify(.scheduled)
             }
     }
 
@@ -221,9 +262,9 @@ struct PRAcceptancePanel: View {
                         Text("元数据匹配 · 基准 \(checked.baseSHA.prefix(12))").font(.callout)
                         Spacer()
                         if review.canFollow { followControl }
-                        Button("重新核对") { verify(accept:false) }.controlSize(.small)
+                        Button("重新核对") { verify(.manual) }.controlSize(.small)
                     }
-                    GitHubCISummary(ci:checked.ci,changes:review.changes)
+                    GitHubCISummary(ci:checked.ci,history:review.history)
                 }.padding(10).background(.background,in:RoundedRectangle(cornerRadius:8))
             } else if operation == nil {
                 if !fork.isEmpty && !author.isEmpty && request == nil {
@@ -266,11 +307,11 @@ struct PRAcceptancePanel: View {
                 Spacer()
                 Button("返回") { operation?.cancel(); finish("") }.keyboardShortcut(.cancelAction)
                 if !manual && checked == nil {
-                    Button("核对 GitHub") { verify(accept:false) }
+                    Button("核对 GitHub") { verify(.manual) }
                         .buttonStyle(.borderedProminent).disabled(working || stale || request == nil)
                 } else {
                     Button(manual ? "确认人工验收" : "复核并验收") {
-                        if manual { acceptManually() } else { verify(accept:true) }
+                        if manual { acceptManually() } else { verify(.confirmation) }
                     }.buttonStyle(.borderedProminent).disabled(working || stale || !ready || !review.reviewed)
                 }
             }
