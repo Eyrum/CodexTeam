@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.6.0
-suffix=-alpha.2
-build=17
+suffix=-alpha.3
+build=18
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -53,7 +53,7 @@ if [[ "${1:-}" == "--test-wake" ]]; then
     exit 0
 fi
 if [[ "${1:-}" == "--test" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/main.swift -o "$temp/check"
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/PRReviewTests.swift Tests/main.swift -o "$temp/check"
     "$temp/check"
 fi
 if [[ "${1:-}" == "--test" || "${1:-}" == "--test-discovery" ]]; then
@@ -62,7 +62,7 @@ if [[ "${1:-}" == "--test" || "${1:-}" == "--test-discovery" ]]; then
     exit 0
 fi
 mkdir -p "$app/Contents/MacOS"
-swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift DevelopmentPanel.swift Team.swift -o "$app/Contents/MacOS/CodexTeam"
+swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift DevelopmentPanel.swift Team.swift -o "$app/Contents/MacOS/CodexTeam"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

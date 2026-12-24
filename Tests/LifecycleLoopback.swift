@@ -45,11 +45,11 @@ extension InviteLoopback {
             precondition(list.compactMap { $0["taskId"] } == ids.map(\.uuidString))
             precondition(list.first?["attention"] == hint)
         }
-        func claim() async throws -> UUID {
+        func claim(text: String = "read only") async throws -> UUID {
             b.allow = true
             let task = UUID()
             let fields = ["taskId":task.uuidString,"repository":repo]
-            _ = try await call(a,"dev_submit",fields.merging(["text":"read only"]){x,_ in x})
+            _ = try await call(a,"dev_submit",fields.merging(["text":text]){x,_ in x})
             try b.decide(b.jobs[0],approve:true)
             _ = try await call(b,"dev_claim",fields)
             try await settle()
@@ -162,6 +162,97 @@ extension InviteLoopback {
         try await settle()
         precondition(b.jobs[0].closed == true && b.jobs[0].state == .blocked && b.jobs[0].reason == "blocked")
         print("Lifecycle completion, cancellation, acceptance, closure and restart passed")
+
+        let reviewedTask = try await claim()
+        let report2 = report.merging(["taskId":reviewedTask.uuidString]) { _,new in new }
+        _ = try await call(b,"dev_report",report2)
+        try await settle()
+        let firstSHA = report2["headSHA"]!, fixSHA = String(repeating:"b",count:40)
+        let review = DevPRReview(reviewId:UUID(),reviewedSHA:firstSHA,text:"add retry test")
+        let baseJob = a.jobs[0], baseBinding = a.lifecycleBinding!
+        try a.reviewPR(.request(review),job:baseJob,binding:baseBinding)
+        precondition(a.pendingSync[reviewedTask] != nil)
+        a.stop()
+        try await wait("disconnect before review ACK") { !b.online }
+        a = Peer(store:left,historyURL:senderURL)
+        a.testing = true
+        try await connect()
+        try await settle()
+        try await checkList(b,"attention",[reviewedTask],hint:"respond_review")
+        try await checkList(a,"attention",[])
+        precondition((try? a.reviewPR(.request(review),job:a.jobs[0],binding:baseBinding)) == nil)
+        precondition((try? a.confirmLifecycle(.accept,job:baseJob,binding:a.lifecycleBinding!)) == nil)
+        precondition((try? act(a,.accept)) == nil)
+        let entry = ["taskId":reviewedTask.uuidString,"reviewedSHA":firstSHA,
+                     "reviewId":review.reviewId.uuidString,"text":"reconnect test added"]
+        _ = try await call(a,"dev_respond_review",entry,ok:false)
+        _ = try await call(b,"dev_request_changes",entry,ok:false)
+        _ = try await call(b,"dev_respond_review",entry.merging(["headSHA":fixSHA]) { _,new in new },ok:false)
+        let fix = entry.merging(["headSHA":fixSHA,"tests":"passed 2"]) { _,new in new }
+        let scopeFields = ["projectId":topic.projectId,"conversationId":topic.conversationId]
+        let sending = Task.detached { try Bridge.call("dev_respond_review",fix.merging(scopeFields) { x,_ in x }) }
+        try await wait("MCP fix") {
+            Bridge.drain(b)
+            return b.jobs[0].headSHA == fixSHA
+        }
+        let sent = try await sending.value
+        precondition(sent.kind == "ok" && sent.text.contains("\"syncPending\":true"))
+        try await settle()
+        try await checkList(a,"attention",[reviewedTask],hint:"review_revision")
+        _ = try await call(b,"dev_respond_review",fix)
+        _ = try await call(b,"dev_report",report2,ok:false)
+        let nextReview = ["taskId":reviewedTask.uuidString,"reviewedSHA":fixSHA,
+                          "reviewId":UUID().uuidString,"text":"explain test"]
+        let reviewing = Task.detached { try Bridge.call("dev_request_changes",nextReview.merging(scopeFields) { x,_ in x }) }
+        try await wait("MCP review") {
+            Bridge.drain(a)
+            return a.jobs[0].prReviews?.count == 2
+        }
+        let started = try await reviewing.value
+        precondition(started.kind == "ok" && started.text.contains("\"syncPending\":true"))
+        try await settle()
+        let explanation = nextReview.merging(["text":"covered by second case"]) { _,new in new }
+        _ = try await call(b,"dev_respond_review",explanation)
+        try await settle()
+        try act(a,.accept)
+        try act(a,.close)
+        try await settle()
+        for peer in [a,b] {
+            let status = try await call(peer,"dev_status",["taskId":reviewedTask.uuidString])
+            let result = try JSONDecoder().decode(DevJob.self,from:Data(status.utf8))
+            precondition(result == peer.jobs[0] && result.originalDelivery?.headSHA == firstSHA && result.headSHA == fixSHA)
+            precondition(result.prReplies?.count == 2 && result.prReplies?.last?.delivery == nil && result.closed == true)
+        }
+        print("Trusted PR review: restart before ACK, MCP repair, explanation, refresh and closure passed")
+
+        // Regression: the fully escaped closure snapshot exceeds the legacy 110 KB frame.
+        let large = String(repeating:"\u{1}",count:6000)
+        let line = String(repeating:"\\",count:600)
+        let boundary = try await claim(text:large)
+        for _ in 1...DevClarification.limit {
+            let fields = ["taskId":boundary.uuidString,"questionId":UUID().uuidString,"text":line]
+            _ = try await call(b,"dev_clarify",fields)
+            try await settle()
+            _ = try await call(a,"dev_answer",fields)
+            try await settle()
+        }
+        _ = try await call(b,"dev_report",["taskId":boundary.uuidString,"prURL":report["prURL"]!,
+                                           "headSHA":firstSHA,"tests":large])
+        try await settle()
+        for n in 1...DevPRReview.limit {
+            let fields = ["taskId":boundary.uuidString,"reviewId":UUID().uuidString,"reviewedSHA":a.jobs[0].headSHA!,"text":line]
+            _ = try await call(a,"dev_request_changes",fields)
+            try await settle()
+            let delivery = ["headSHA":String(repeating:String(n),count:40),"tests":line]
+            _ = try await call(b,"dev_respond_review",fields.merging(delivery){x,_ in x})
+            try await settle()
+        }
+        try act(a,.accept)
+        try await settle()
+        try act(a,.close)
+        try await settle()
+        precondition(a.online && b.online && b.jobs[0].closed == true && b.jobs[0].originalDelivery?.tests == large)
+        print("Escaped full review history and closure passed")
 
         let discussion = try await claim()
         let qid = UUID()

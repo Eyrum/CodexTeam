@@ -31,11 +31,17 @@ def call(name,tool,text=None,**fields):
     req=''.join(json.dumps(dict(jsonrpc='2.0',id=i+1,method=m,params=v))+'\n' for i,(m,v) in enumerate(seq))
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
-    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer","dev_request_help"}
+    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer","dev_request_help","dev_request_changes","dev_respond_review"}
     if tool in ("dev_clarify","dev_answer","dev_request_help"):
         schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
         assert set(schema["required"]) == set(schema["properties"]) == {"projectId","conversationId","taskId","questionId","text"}
         assert schema["properties"]["questionId"]["format"] == "uuid" and not schema["additionalProperties"]
+    if tool in ("dev_request_changes","dev_respond_review"):
+        schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
+        required = {"projectId","conversationId","taskId","reviewId","reviewedSHA","text"}
+        assert set(schema["required"]) == required and not schema["additionalProperties"]
+        assert set(schema["properties"]) == required | ({"headSHA","tests"} if tool == "dev_respond_review" else set())
+        assert schema["properties"]["reviewId"]["format"] == "uuid"
     if tool == "dev_list":
         schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
         assert schema["required"] == ["projectId", "conversationId"]
@@ -246,6 +252,11 @@ with tempfile.TemporaryDirectory() as temp:
         assert scoped("a","dev_report",**report)["isError"]
         assert job("b","dev_report",**report)["state"]=="submitted"
         assert job("a","dev_status",taskId=tid)["prURL"]==report["prURL"]
+        for side, tool in [("a","dev_request_changes"),("b","dev_respond_review")]:
+            assert scoped(side,tool,"review",taskId=tid,reviewId=tid)["isError"]
+            denied = scoped(side,tool,"review",taskId=tid,reviewId=tid,reviewedSHA=report["headSHA"])
+            assert denied["isError"] and "可信主题" in denied["content"][0]["text"]
+        assert "prReviews" not in job("b","dev_status",taskId=tid)
         assert "完善绑定按钮" not in result(scoped("a","conversation_history"))
         close_pair()
         a,b=connect("login")

@@ -89,7 +89,7 @@ private struct SessionKey: DeviceKeyStore {
 
     private func verifyConnection(_ label: String) async throws {
         guard peer.trustedMode, peer.remoteInfo == RuntimeInfo.local, peer.canRetry,
-              peer.lifecycleBinding != nil, peer.supportsHelp, !peer.allow, peer.waking == nil else {
+              peer.lifecycleBinding != nil, peer.supportsHelp, peer.supportsPRReview, !peer.allow, peer.waking == nil else {
             throw Problem("连接能力、构建、主题或接单状态不符")
         }
         let other = try await exchange(label,bootTag)
@@ -146,7 +146,7 @@ private struct SessionKey: DeviceKeyStore {
         stage = "发送 T\(number)"
         let incoming = number == 3 ? host : !host
         peer.allow = incoming
-        let subject = "T\(number) · Codex Team 只读验收"
+        let subject = number == 4 ? "T4 · 模拟 PR 评审，无真实提交" : "T\(number) · Codex Team 只读验收"
         guard try await exchange(stage,"ready") == "ready" else { throw Problem("对端未准备接单") }
         if !incoming {
             _ = try await call("dev_submit",["repository":repo,"text":subject])
@@ -177,13 +177,14 @@ private struct SessionKey: DeviceKeyStore {
 
     private func check(_ label: String, _ state: DevJob.State, a: String? = nil, b: String? = nil,
                        phase: String? = nil, requested: Bool = false, accepted: Bool = false,
-                       closed: Bool = false, recovered: Bool = false) async throws {
+                       closed: Bool = false, recovered: Bool = false, reviews: Int = 0, responses: Int = 0) async throws {
         stage = label
         let expected = host ? a : b
         try await wait("状态推送和回执") {
             guard let row = peer.jobs.first else { return false }
             return row.state == state && row.progress?.phase == phase && (row.cancelRequest != nil) == requested
                 && (row.questions?.count ?? 0) == requests.count && (row.answers?.count ?? 0) == replies.count
+                && (row.prReviews?.count ?? 0) == reviews && (row.prReplies?.count ?? 0) == responses
                 && (row.accepted == true) == accepted && (row.closed == true) == closed && peer.pendingSync.isEmpty
         }
         guard let job = peer.jobs.first, peer.jobs.map(\.id) == Array(ids.reversed()),
@@ -193,6 +194,15 @@ private struct SessionKey: DeviceKeyStore {
               job.completion == (state == .completed ? "已核对原单和进度" : nil),
               job.reason == (state == .cancelled ? "确认未执行" : nil) else { throw Problem("原单、进度或结果不符") }
         let all = try await list(.all)
+        if reviews > 0 {
+            guard all.first?["reviewCount"] == String(reviews),
+                  all.first?["reviewId"] == (reviews > responses ? job.prReviews?.last?.reviewId.uuidString : nil),
+                  job.prURL == "https://github.com/\(repo)/pull/1",
+                  job.headSHA == String(repeating:responses == 0 ? "a" : "b",count:40),
+                  job.tests == (responses == 0 ? "模拟初测" : "模拟复测"),
+                  responses == 0 || job.originalDelivery == DevPRDelivery(headSHA:String(repeating:"a",count:40),tests:"模拟初测")
+            else { throw Problem("评审轮数、原单交付或修复记录不符") }
+        }
         if !requests.isEmpty {
             let questions = job.questions ?? [], answers = job.answers ?? []
             let pending = host && requests.count > replies.count ? questions.last?.questionId.uuidString : nil
@@ -228,6 +238,45 @@ private struct SessionKey: DeviceKeyStore {
             peer.online && peer.topic == topic && peer.lifecycleBinding != nil && peer.lifecycleBinding != old
         }
         try await verifyConnection("自动重连")
+    }
+
+    private func checkPRReview() async throws {
+        try await begin(4)
+        try await check("11a",.pending,b:"review_request")
+        let task = ids[3].uuidString
+        let original = String(repeating:"a",count:40)
+        let fix = String(repeating:"b",count:40)
+        if !host {
+            guard let job = peer.jobs.first else { throw Problem("未找到 T4") }
+            try peer.decide(job,approve:true)
+            _ = try await call("dev_claim",["taskId":task,"repository":repo])
+            _ = try await call("dev_report",["taskId":task,"prURL":"https://github.com/\(repo)/pull/1",
+                                             "headSHA":original,"tests":"模拟初测"])
+        }
+        try await check("11b",.submitted,a:"review_delivery")
+        if host {
+            let request = ["taskId":task,"reviewId":UUID().uuidString,"reviewedSHA":original,"text":"请补充重连测试"]
+            _ = try await call("dev_request_changes",request)
+            _ = try await call("dev_request_changes",request)
+            guard (try? decide(.accept)) == nil else { throw Problem("未回应时不应验收") }
+        }
+        try await check("12",.submitted,b:"respond_review",reviews:1)
+        if !host {
+            guard let review = peer.jobs.first?.pendingPRReview else { throw Problem("未找到评审") }
+            let response = ["taskId":task,"reviewId":review.reviewId.uuidString,"reviewedSHA":original,
+                            "text":"已补充重连用例","headSHA":fix,"tests":"模拟复测"]
+            _ = try await call("dev_respond_review",response)
+            _ = try await call("dev_respond_review",response)
+        }
+        try await check("13",.submitted,a:"review_revision",reviews:1,responses:1)
+        if host {
+            _ = try await call("dev_request_changes",["taskId":task,"reviewId":UUID().uuidString,
+                                                      "reviewedSHA":original,"text":"旧提交"],expect:false)
+            try decide(.accept)
+        }
+        try await check("14a",.submitted,a:"close",accepted:true,reviews:1,responses:1)
+        if host { try decide(.close) }
+        try await check("14b",.submitted,accepted:true,closed:true,reviews:1,responses:1)
     }
 
     private func run() async throws {
@@ -311,6 +360,7 @@ private struct SessionKey: DeviceKeyStore {
         try await check("10b",.rejected,b:"close")
         if !host { try decide(.close) }
         try await check("10c",.rejected,closed:true)
+        try await checkPRReview()
 
         stage = "搜索和主题隔离"
         let saved = peer.jobs
@@ -326,7 +376,7 @@ private struct SessionKey: DeviceKeyStore {
         try peer.bind(topic)
         try await wait("原主题") { peer.lifecycleBinding != nil }
         guard peer.jobs == saved else { throw Problem("重绑后原记录变化") }
-        try await check("恢复原主题",.rejected,closed:true)
+        try await check("恢复原主题",.submitted,accepted:true,closed:true,reviews:1,responses:1)
         if host {
             try await wait("对端最终确认") { peer.checkpoints["done"] == "ok" }
             peer.stop()
@@ -337,6 +387,6 @@ private struct SessionKey: DeviceKeyStore {
         }
         let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
         let result = mode == "lan" ? "双机局域网协议" : "本机双进程（非双机）"
-        log("PASS \(result) · \(mode) · 10 步 · 全部 3 / 待办 0 / 待同步 0 / 关闭 3 · \(elapsed)s")
+        log("PASS \(result) · \(mode) · 14 步 · 全部 4 / 待办 0 / 待同步 0 / 关闭 4 · \(elapsed)s")
     }
 }

@@ -84,6 +84,10 @@ func testWake() throws {
     try check(!ProjectWake.allowed("dev_clarify",question,plan.binding))
     try check(!ProjectWake.allowed("dev_answer",question,plan.binding))
     try check(!ProjectWake.allowed("dev_request_help",question,plan.binding))
+    let review = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session",
+                  "reviewId":UUID().uuidString,"reviewedSHA":String(repeating:"a",count:40),"text":"review"]
+    try check(!ProjectWake.allowed("dev_request_changes",review,plan.binding))
+    try check(!ProjectWake.allowed("dev_respond_review",review,plan.binding))
     args["taskId"] = UUID().uuidString
     try check(!ProjectWake.allowed("dev_claim",args,plan.binding))
     args["taskId"] = job.id.uuidString

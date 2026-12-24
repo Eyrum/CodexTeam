@@ -32,7 +32,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1", "devPRReviewV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -47,10 +47,12 @@ struct RuntimeInfo: Encodable, Equatable {
         version = validated(hello.appVersion, #"\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:alpha|beta|rc)\.[0-9]{1,4})?\z"#)
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
+        let stages = ["devSyncV1","devLifecycleV1","devClarificationV1","devHelpV1"]
         capabilities = Self.supported.filter { name in
-            let stages = ["devSyncV1","devLifecycleV1","devClarificationV1","devHelpV1"]
-            if let stage = stages.firstIndex(of:name) {
-                return offered.isSuperset(of:stages[...stage]) &&
+            // PR review depends on lifecycle sync, independently of questions or help.
+            let prerequisite = name == "devPRReviewV1" ? "devLifecycleV1" : name
+            if let stage = stages.firstIndex(of:prerequisite) {
+                return offered.contains(name) && offered.isSuperset(of:stages[...stage]) &&
                     offered.isSuperset(of:["deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
             }
             if name == "discoveryV1" {
@@ -94,9 +96,10 @@ struct RuntimeInfo: Encodable, Equatable {
     var supportsLifecycle: Bool { supportsSync && remoteInfo?.capabilities.contains("devLifecycleV1") == true }
     var supportsClarification: Bool { supportsLifecycle && remoteInfo?.capabilities.contains("devClarificationV1") == true }
     var supportsHelp: Bool { supportsClarification && remoteInfo?.capabilities.contains("devHelpV1") == true }
+    var supportsPRReview: Bool { supportsLifecycle && remoteInfo?.capabilities.contains("devPRReviewV1") == true }
     func supports(_ job: DevJob) -> Bool {
         (!job.requiresLifecycle || supportsLifecycle) && (!job.requiresClarification || supportsClarification)
-            && (!job.requiresHelp || supportsHelp)
+            && (!job.requiresHelp || supportsHelp) && (!job.requiresPRReview || supportsPRReview)
     }
     @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
@@ -675,7 +678,10 @@ struct RuntimeInfo: Encodable, Equatable {
     private func readFrame(_ c: NWConnection) {
         read(c, size: 4) { [weak self] header in
             let size = header.reduce(0) { $0 * 256 + Int($1) }
-            guard (28...110000).contains(size) else { throw Problem("长度错误") }
+            // Full acceptance contains original tests, three reviews and three
+            // responses, all escaped twice in JSON. Keep the old pre-hello cap.
+            let limit = self?.supportsPRReview == true ? 160_000 : 110_000
+            guard (28...limit).contains(size) else { throw Problem("长度错误") }
             self?.read(c, size: size) { [weak self] data in
                 guard let self, let receiver = self.receiver else { return }
                 self.rx += 1
@@ -979,9 +985,9 @@ extension Peer {
                                   syncBinding:remoteBinding,syncRevision:revision)
             guard let current = try? job(snapshot.id), current.incoming == review,
                   let updated = try? (review ? current.receivingReview(snapshot, supportsClarification:supportsClarification,
-                                                                      supportsHelp:supportsHelp)
+                                                                      supportsHelp:supportsHelp, supportsPRReview:supportsPRReview)
                                               : current.mirroring(snapshot, supportsLifecycle:supportsLifecycle,
-                                                                  supportsClarification:supportsClarification, supportsHelp:supportsHelp)) else {
+                                                                  supportsClarification:supportsClarification, supportsHelp:supportsHelp, supportsPRReview:supportsPRReview)) else {
                 if jobs.contains(where: { $0.id == snapshot.id && $0.incoming == review }) { syncConflicts.insert(snapshot.id) }
                 response.kind = "dev_sync_conflict"
                 send(response)
@@ -1102,6 +1108,25 @@ extension Peer {
         flushSync()
     }
 
+    enum PRAction {
+        case request(DevPRReview)
+        case respond(DevPRReply, reviewedSHA: String)
+    }
+
+    @discardableResult
+    func reviewPR(_ action: PRAction, job item: DevJob, binding: UUID) throws -> DevJob {
+        try validateDecision(item,binding:binding)
+        guard supportsPRReview, waking != item.id else { throw Problem("请核对双方 PR 评审能力和本机会话") }
+        let updated: DevJob
+        switch action {
+        case .request(let review): updated = try item.requestingReview(review)
+        case .respond(let reply,let sha): updated = try item.respondingToReview(reply,reviewedSHA:sha)
+        }
+        try save(updated,enqueue:true)
+        flushSync()
+        return updated
+    }
+
     func confirmLifecycle(_ action: DevLifecycle.Action, job item: DevJob, binding: UUID, note: String = "") throws {
         try validateDecision(item,binding:binding)
         let updated = try item.applying(action, note:note, executing:waking == item.id)
@@ -1149,6 +1174,29 @@ extension Peer {
         } else {
             guard let id = UUID(uuidString:fields["taskId"] ?? "") else { throw Problem("缺少有效 taskId") }
             item = try job(id)
+            if msg.kind == "dev_request_changes" || msg.kind == "dev_respond_review" {
+                guard let binding = lifecycleBinding, supportsPRReview else { throw Problem("PR 评审需双方升级并确认同一可信主题") }
+                guard let reviewId = UUID(uuidString:fields["reviewId"] ?? ""),
+                      let base = fields["reviewedSHA"], let text = fields["text"] else {
+                    throw Problem("请提供评审 UUID、原提交 SHA 及说明")
+                }
+                let action: PRAction
+                if msg.kind == "dev_request_changes" {
+                    guard fields["headSHA"] == nil, fields["tests"] == nil else { throw Problem("仅接单人可回传修复") }
+                    action = .request(DevPRReview(reviewId:reviewId,reviewedSHA:base,text:text))
+                } else {
+                    let delivery: DevPRDelivery?
+                    switch (fields["headSHA"],fields["tests"]) {
+                    case (nil,nil): delivery = nil
+                    case (let sha?,let tests?): delivery = DevPRDelivery(headSHA:sha,tests:tests)
+                    default: throw Problem("修复提交和测试摘要须同时提供")
+                    }
+                    action = .respond(DevPRReply(reviewId:reviewId,text:text,delivery:delivery),reviewedSHA:base)
+                }
+                let changed = try reviewPR(action,job:item,binding:binding)
+                reply(true,try pendingSync[id] == nil ? changed.json() : changed.queuedJSON())
+                return
+            }
             if ["dev_clarify","dev_answer","dev_request_help"].contains(msg.kind) {
                 guard let binding = lifecycleBinding, supportsClarification else { throw Problem("澄清需双方升级并确认同一可信主题") }
                 guard let questionId = UUID(uuidString:fields["questionId"] ?? ""), let text = fields["text"]
@@ -1189,7 +1237,7 @@ extension Peer {
                 let remote = try JSONDecoder().decode(DevJob.self,from:Data(text.utf8))
                 let updated = try self.job(item.id).mirroring(remote, supportsProgress:self.supportsProgress,
                                                             supportsLifecycle:self.supportsLifecycle, supportsClarification:self.supportsClarification,
-                                                            supportsHelp:self.supportsHelp)
+                                                            supportsHelp:self.supportsHelp, supportsPRReview:self.supportsPRReview)
                 try self.save(updated)
                 reply(true,try self.pendingSync[updated.id] == nil ? updated.json() : updated.queuedJSON())
             } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
@@ -1234,7 +1282,7 @@ extension Peer {
             default: return
             }
             let payload = try item.wireJSON(supportsProgress:supportsProgress, supportsLifecycle:supportsLifecycle,
-                                            supportsClarification:supportsClarification, supportsHelp:supportsHelp)
+                                            supportsClarification:supportsClarification, supportsHelp:supportsHelp, supportsPRReview:supportsPRReview)
             send(Packet(id:msg.id,kind:"ok",text:payload,topic:topic))
         } catch {
             if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }

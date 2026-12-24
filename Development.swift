@@ -46,6 +46,24 @@ struct DevClarification: Codable, Equatable, Sendable {
     }
 }
 
+struct DevPRReview: Codable, Equatable, Sendable {
+    static let limit = 3
+    let reviewId: UUID
+    let reviewedSHA: String
+    let text: String
+}
+
+struct DevPRDelivery: Codable, Equatable, Sendable {
+    let headSHA: String
+    let tests: String
+}
+
+struct DevPRReply: Codable, Equatable, Sendable {
+    let reviewId: UUID
+    let text: String
+    let delivery: DevPRDelivery?
+}
+
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
     enum State: String, Codable, Sendable {
         case sending, pending, approved, claimed, rejected, submitted, blocked, completed, cancelled
@@ -82,16 +100,20 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     private(set) var closed: Bool?
     private(set) var questions: [DevClarification]?
     private(set) var answers: [DevClarification]?
+    private(set) var prReviews: [DevPRReview]?
+    private(set) var prReplies: [DevPRReply]?
+    private(set) var originalDelivery: DevPRDelivery?
 
-    var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil || answers != nil }
+    var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil || answers != nil || prReviews != nil }
+    var requiresPRReview: Bool { prReviews != nil || prReplies != nil || originalDelivery != nil }
     var requiresClarification: Bool { questions != nil || answers != nil || progress?.answeredThrough != nil }
     var requiresHelp: Bool {
         questions?.contains { $0.kind != nil } == true || answers?.contains { $0.kind != nil } == true
     }
-    var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview || requiresClarification }
+    var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview || requiresClarification || requiresPRReview }
 
     func permits(_ action: DevLifecycle.Action, executing: Bool = false) -> Bool {
-        DevLifecycle.permits(action, incoming:incoming, state:state.rawValue, requested:cancelRequest != nil,
+        pendingPRReview == nil && DevLifecycle.permits(action, incoming:incoming, state:state.rawValue, requested:cancelRequest != nil,
                              accepted:accepted == true, closed:closed == true, executing:executing)
     }
 
@@ -117,6 +139,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         value.accepted = nil
         value.closed = nil
         value.answers = nil
+        value.prReviews = nil
         return value
     }
 
@@ -127,10 +150,12 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         var request = try Self(request:["taskId":id.uuidString,"repository":repository,"text":text])
         request.cancelRequest = cancelRequest
         request.answers = answers
+        request.prReviews = prReviews
         return request
     }
 
-    func receivingReview(_ update: Self, supportsClarification: Bool = false, supportsHelp: Bool = false) throws -> Self {
+    func receivingReview(_ update: Self, supportsClarification: Bool = false, supportsHelp: Bool = false,
+                         supportsPRReview: Bool = false) throws -> Self {
         guard incoming, !update.incoming, update.hasReview, update.accepted != false, update.closed != false,
               cancelRequest == nil || cancelRequest == update.cancelRequest,
               accepted == nil || update.accepted == true, closed == nil || update.closed == true,
@@ -141,7 +166,16 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
               supportsHelp || (!requiresHelp && !update.requiresHelp),
               (closed == nil && accepted == nil && cancelRequest == nil) || answers == update.answers,
               (update.answers ?? []).starts(with:answers ?? []) else { throw Problem("澄清回复冲突或对端版本不支持") }
+        guard supportsPRReview || (!requiresPRReview && !update.requiresPRReview) else { throw Problem("未协商 PR 评审") }
         var merged = self
+        if update.prReviews != prReviews {
+            guard let review = update.prReviews?.last else { throw Problem("评审记录丢失") }
+            var owner = self
+            owner.incoming = false
+            merged.prReviews = try owner.requestingReview(review).prReviews
+        }
+        guard merged.pendingPRReview == nil || (update.accepted == nil && update.closed == nil)
+        else { throw Problem("还有待回应的评审，不能验收或关闭") }
         merged.answers = update.answers
         try merged.validateClarifications()
         merged.cancelRequest = update.cancelRequest
@@ -213,7 +247,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             guard let url = fields["prURL"], let sha = fields["headSHA"], let summary = fields["tests"],
                   url.hasPrefix(prefix),
                   String(url.dropFirst(prefix.count)).range(of:#"\A[1-9][0-9]{0,18}\z"#, options:.regularExpression) != nil,
-                  sha.range(of:#"\A[0-9a-fA-F]{40}\z"#, options:.regularExpression) != nil, Self.valid(summary) else {
+                  Self.validSHA(sha), Self.valid(summary) else {
                 throw Problem("需要对应上游的 GitHub PR 链接、40 位 headSHA 和测试摘要")
             }
             job.state = .submitted
@@ -226,7 +260,8 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     }
 
     func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false, supportsClarification: Bool = false,
-                  supportsHelp: Bool = false) throws -> String {
+                  supportsHelp: Bool = false, supportsPRReview: Bool = false) throws -> String {
+        guard supportsPRReview || !requiresPRReview else { throw Problem("对端不支持 PR 评审") }
         guard supportsHelp || !requiresHelp else { throw Problem("对端不支持原单求助") }
         guard supportsClarification || !requiresClarification else { throw Problem("对端不支持开发单澄清") }
         guard supportsLifecycle || !requiresLifecycle else { throw Problem("此单需双方升级并使用可信连接才能同步") }
@@ -236,13 +271,28 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     }
 
     func mirroring(_ snapshot: Self, supportsProgress: Bool = true, supportsLifecycle: Bool = false,
-                   supportsClarification: Bool = false, supportsHelp: Bool = false) throws -> Self {
+                   supportsClarification: Bool = false, supportsHelp: Bool = false, supportsPRReview: Bool = false) throws -> Self {
         guard !snapshot.hasReview, supportsLifecycle || (!snapshot.requiresLifecycle && !requiresLifecycle)
         else { throw Problem("未协商生命周期或收到越权的发单端决定") }
         guard supportsClarification || (!requiresClarification && !snapshot.requiresClarification),
               supportsHelp || (!requiresHelp && !snapshot.requiresHelp),
               (snapshot.questions ?? []).starts(with:questions ?? []) else { throw Problem("澄清问题冲突或对端版本不支持") }
+        guard supportsPRReview || (!requiresPRReview && !snapshot.requiresPRReview) else { throw Problem("未协商 PR 评审") }
+        // A submitted result is immutable except for an exact response to our
+        // outstanding review. Replay the one permitted change and compare all fields.
+        if snapshot.prReplies != prReplies || snapshot.originalDelivery != originalDelivery {
+            guard !incoming, let review = pendingPRReview, let reply = snapshot.prReplies?.last else {
+                throw Problem("收到未经评审的 PR 变更")
+            }
+            var worker = self
+            worker.incoming = true
+            var updated = try worker.respondingToReview(reply,reviewedSHA:review.reviewedSHA)
+            guard updated.executionOnly == snapshot else { throw Problem("评审回应与原单或交付历史不符") }
+            updated.incoming = false
+            return updated
+        }
         var merged = try executionOnly.mirroringExecution(snapshot, supportsProgress:supportsProgress)
+        merged.prReviews = prReviews
         merged.answers = answers
         try merged.validateClarifications()
         merged.cancelRequest = cancelRequest
@@ -375,5 +425,61 @@ extension DevJob {
         if let id = progress?.answeredThrough, !replies.contains(where:{ $0.questionId == id }) {
             throw Problem("进度引用了未知的澄清回复")
         }
+    }
+}
+
+extension DevJob {
+    static func validSHA(_ value: String) -> Bool {
+        value.range(of:#"\A[0-9a-fA-F]{40}\z"#, options:.regularExpression) != nil
+    }
+
+    var pendingPRReview: DevPRReview? {
+        guard let last = prReviews?.last, last.reviewId != prReplies?.last?.reviewId else { return nil }
+        return last
+    }
+
+    var canRequestReview: Bool {
+        !incoming && state == .submitted && accepted == nil && closed == nil &&
+            pendingPRReview == nil && (prReviews?.count ?? 0) < DevPRReview.limit
+    }
+
+    func requestingReview(_ review: DevPRReview) throws -> Self {
+        guard !incoming, state == .submitted, accepted == nil, closed == nil,
+              Self.validSHA(review.reviewedSHA), review.reviewedSHA.lowercased() == headSHA?.lowercased(),
+              DevLifecycle.validText(review.text) else {
+            throw Problem("请核对待验收 PR 的当前提交及评审内容，单行限 600 UTF-8 字节")
+        }
+        if pendingPRReview == review { return self }
+        guard canRequestReview, prReviews?.contains(where:{ $0.reviewId == review.reviewId }) != true else {
+            throw Problem("请使用新的评审 ID，每次只处理一轮，最多 \(DevPRReview.limit) 轮")
+        }
+        var job = self
+        job.prReviews = (prReviews ?? []) + [review]
+        return job
+    }
+
+    func respondingToReview(_ reply: DevPRReply, reviewedSHA: String) throws -> Self {
+        guard incoming, state == .submitted, accepted == nil, closed == nil,
+              let review = prReviews?.last, review.reviewId == reply.reviewId,
+              Self.validSHA(reviewedSHA), reviewedSHA.lowercased() == review.reviewedSHA.lowercased(),
+              DevLifecycle.validText(reply.text) else {
+            throw Problem("请核对待回应的评审 ID、原提交和单行说明，最多 600 UTF-8 字节")
+        }
+        if prReplies?.last == reply { return self }
+        guard pendingPRReview == review, let headSHA, let tests,
+              headSHA.lowercased() == reviewedSHA.lowercased() else { throw Problem("评审已回应或原提交已变化") }
+        var job = self
+        if let delivery = reply.delivery {
+            let sha = delivery.headSHA.lowercased()
+            guard Self.validSHA(delivery.headSHA), DevLifecycle.validText(delivery.tests),
+                  !((prReviews ?? []).contains { $0.reviewedSHA.lowercased() == sha }) else {
+                throw Problem("修复需使用同一 PR 的新 40 位提交 SHA 和单行测试摘要，不能回退到已评审的提交")
+            }
+            job.originalDelivery = originalDelivery ?? DevPRDelivery(headSHA:headSHA,tests:tests)
+            job.headSHA = delivery.headSHA
+            job.tests = delivery.tests
+        }
+        job.prReplies = (prReplies ?? []) + [reply]
+        return job
     }
 }

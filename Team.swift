@@ -267,6 +267,7 @@ struct Dashboard: View {
                                     peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil,
                                     peer.canRetry ? "重连" : nil, peer.supportsSync ? "补发" : nil, peer.supportsLifecycle ? "验收" : nil,
                                     peer.supportsClarification ? "澄清" : nil, peer.supportsHelp ? "求助" : nil,
+                                    peer.supportsPRReview ? "PR 评审" : nil,
                                     peer.trustedMode && peer.remoteInfo?.capabilities.contains("discoveryV1") == true ? "发现" : nil]
                         .compactMap { $0 }.joined(separator: " · ")
                     Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")

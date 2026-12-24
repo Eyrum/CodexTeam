@@ -30,6 +30,8 @@ struct DevInboxItem: Identifiable {
         case helpDeclined = "help_declined"
         case reviewChanges = "review_changes"
         case reviewDelivery = "review_delivery"
+        case respondReview = "respond_review"
+        case reviewRevision = "review_revision"
         case close
 
         var hint: String {
@@ -48,6 +50,8 @@ struct DevInboxItem: Identifiable {
             case .helpDeclined: "对方暂不协助，请本人决定如何继续。"
             case .reviewChanges: "请审查本机改动和测试。发布需另行授权。"
             case .reviewDelivery: "请核对交付内容和验收条件，决定是否验收。"
+            case .respondReview: "请核对评审和原提交，回应意见或回传修复。推送需另行授权。"
+            case .reviewRevision: "已收到评审回应，请重新核对当前提交、测试和 CI。"
             case .close: "请核对结果，确认可以关闭本单。"
             }
         }
@@ -82,6 +86,7 @@ struct DevInboxItem: Identifiable {
                 switch job.state {
                 case .pending: attention = .reviewRequest
                 case .approved: attention = .claim
+                case .submitted where job.pendingPRReview != nil: attention = .respondReview
                 case .claimed where execution == .needsReview: attention = .checkExecution
                 case .claimed where job.unanswered != nil: attention = nil
                 case .claimed where job.answers?.last?.questionId != job.progress?.answeredThrough:
@@ -99,7 +104,7 @@ struct DevInboxItem: Identifiable {
         } else if job.canAnswer {
             attention = job.helpToReview == nil ? .answerQuestion : .respondHelp
         } else if lifecycleReady && job.permits(.accept) {
-            attention = .reviewDelivery
+            attention = job.prReplies == nil ? .reviewDelivery : .reviewRevision
         } else if lifecycleReady && job.permits(.close) {
             attention = .close
         } else {
@@ -130,6 +135,8 @@ struct DevInboxItem: Identifiable {
         if job.closed == true { fields["closed"] = "true" }
         if let questions = job.questions { fields["questionCount"] = String(questions.count) }
         if job.canAnswer { fields["questionId"] = job.unanswered?.questionId.uuidString }
+        if let reviews = job.prReviews { fields["reviewCount"] = String(reviews.count) }
+        fields["reviewId"] = job.pendingPRReview?.reviewId.uuidString
         fields["sync"] = sync?.rawValue
         fields["execution"] = execution?.rawValue
         fields["attention"] = attention?.rawValue

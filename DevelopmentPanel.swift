@@ -16,6 +16,7 @@ struct DevelopmentPanel: View {
     @State private var wakePlan: ProjectWake?
     @State private var decision: Decision?
     @State private var clarification: ClarificationDraft?
+    @State private var prDraft: PRReviewDraft?
     @State private var note = ""
 
     private struct ClarificationDraft: Identifiable {
@@ -141,6 +142,8 @@ struct DevelopmentPanel: View {
     private func status(_ job: DevJob) -> String {
         if job.closed == true { return "已关闭 · " + job.state.label }
         if job.accepted == true { return "已验收 · 待关闭" }
+        if job.pendingPRReview != nil { return job.incoming ? "待我回应评审" : "等待评审回应" }
+        if job.prReplies != nil { return job.incoming ? "等待复核" : "待我复核" }
         if !job.incoming && job.state == .pending { return "待对端批准" }
         if peer.runningJob == job.id && [.approved,.claimed].contains(job.state) { return "本机会话运行中" }
         if peer.supportsLifecycle && peer.supports(job) && (job.state == .completed || job.state == .submitted) {
@@ -345,6 +348,28 @@ struct DevelopmentPanel: View {
         }
     }
 
+    @ViewBuilder private func prReview(_ job: DevJob) -> some View {
+        if job.requiresPRReview || (peer.supportsPRReview && job.canRequestReview) {
+            VStack(alignment:.leading,spacing:7) {
+                HStack {
+                    Label("PR 评审 · \(job.prReviews?.count ?? 0)/\(DevPRReview.limit)",systemImage:"text.bubble")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    if let binding = peer.lifecycleBinding, peer.supportsPRReview, peer.supports(job),
+                       job.canRequestReview || (job.incoming && job.pendingPRReview != nil) {
+                        let draft = PRReviewDraft(job:job,binding:binding)
+                        Button(draft.title + "…") { prDraft = draft }
+                            .disabled(peer.invites.pending || peer.syncConflicts.contains(job.id) || peer.waking == job.id)
+                    }
+                }
+                PRReviewHistory(job:job)
+                if job.prReplies?.count == DevPRReview.limit && job.accepted == nil {
+                    Text("已达评审上限，仍有问题请本人核对，暂缓验收。").font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(9).background(.background,in:RoundedRectangle(cornerRadius:7))
+        }
+    }
+
     private func filters(_ items: [DevInboxItem]) -> some View {
         HStack(spacing:12) {
             Picker("筛选开发单",selection:$filter) {
@@ -378,6 +403,7 @@ struct DevelopmentPanel: View {
                     if let request = job.cancelRequest { Text(verbatim:"取消请求 · " + request) }
                     if let summary = job.completion ?? job.reason { Text(verbatim:summary) }
                     if let url = job.prURL { Text(verbatim:[url,job.headSHA,job.tests].compactMap { $0 }.joined(separator:"\n")) }
+                    PRReviewHistory(job:job)
                 }.frame(maxWidth:.infinity,alignment:.leading).fixedSize(horizontal:false,vertical:true)
             }.frame(maxHeight:180)
             switch item.action {
@@ -469,6 +495,7 @@ struct DevelopmentPanel: View {
                             clarifications(job)
                             if let url = job.prURL {
                                 Text(verbatim:(job.accepted == true ? "已验收 PR" : "已回报，尚需核对 GitHub 记录") + "\n\(url)\n\(job.headSHA ?? "")\n\(job.tests ?? "")")
+                                prReview(job)
                             }
                             if let reason = job.reason { Text(verbatim:reason) }
                             lifecycle(job)
@@ -515,6 +542,12 @@ struct DevelopmentPanel: View {
         }.textFieldStyle(.roundedBorder).padding(20).frame(width:640,height:610)
         .sheet(item:$decision) { confirmDecision($0) }
         .sheet(item:$clarification) { compose($0) }
+        .sheet(item:$prDraft) { draft in
+            PRReviewEditor(peer:peer,topic:topic,draft:draft) { result in
+                message = result
+                prDraft = nil
+            }
+        }
         .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
             if let plan = wakePlan { confirm(plan) }
         }
