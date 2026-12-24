@@ -73,10 +73,13 @@ extension InviteLoopback {
         try await connect(a,b,first)
         try await connect(c,d,first)
         let initial = a.projectBudget!
+        try a.setProjectLimit(8,for:initial)
         precondition((try? a.setProjectLimit(-1,for:initial)) == nil)
         precondition((try? a.setProjectLimit(9,for:initial)) == nil)
         try a.setProjectLimit(1,for:initial)
         precondition((try? a.setProjectLimit(8,for:initial)) == nil)
+        precondition(a.intakeHistory?.map(\.change) == [.limit(from:8,to:1)])
+        precondition(c.intakeHistory?.isEmpty == true)
         precondition(c.remaining == 8 && a.remaining == 1 && a.intake.isEmpty)
         a.setIntake(.text,enabled:true,version:a.intakeVersion)
         let beforeCharge = a.projectBudget!
@@ -113,6 +116,8 @@ extension InviteLoopback {
         // The second slot has its own trusted device and can draft, but does not
         // get another eight requests just because it uses a separate connection.
         try c.setProjectLimit(1,for:c.projectBudget!)
+        precondition(c.intakeHistory?.map(\.change) == [.limit(from:8,to:1)])
+        precondition(a.intakeHistory?.first?.change == .limit(from:0,to:3))
         let secondJob = try await requestHelp(c,d)
         _ = try await c.draftHelp(job:secondJob,binding:c.lifecycleBinding!) { _ in "local" }
         precondition(c.remaining == 0 && c.projectBudget?.usage.used == 1 && a.sessionRemaining == 5)
@@ -126,11 +131,15 @@ extension InviteLoopback {
         let previous = a.projectBudget!
         b.stop()
         a.stop()
+        precondition(a.intakeHistory == nil)
         try await connect(a,b,second)
+        precondition(a.intakeHistory?.first?.change == .closed([.text],topic:"next",reason:.stopped))
+        let changes = a.intakeHistory!.map(\.id)
         precondition(a.remaining == 0 && a.intake.isEmpty && (try? a.setProjectLimit(8,for:previous)) == nil)
         try await bind(a,b,other)
-        precondition(a.projectBudget?.usage.used == 0 && a.remaining == 4)
+        precondition(a.projectBudget?.usage.used == 0 && a.remaining == 4 && a.intakeHistory?.isEmpty == true)
         try await bind(a,b,first)
+        precondition(a.intakeHistory?.map(\.id) == changes)
         precondition(a.remaining == 0 && a.projectBudget?.usage.used == 3)
         let oldDevice = a.projectBudget!
         try await b.revokeTrust()
@@ -141,6 +150,7 @@ extension InviteLoopback {
         try await connect(a,b,first)
         precondition(a.projectBudget?.usage.used == 0 && a.remaining == 4)
         precondition((try? a.setProjectLimit(1,for:oldDevice)) == nil)
+        precondition(a.intakeHistory?.isEmpty == true)
         try c.setProjectLimit(8,for:c.projectBudget!)
         a.setIntake(.text,enabled:true,version:a.intakeVersion)
         a.testTextResult = (true,"simulated","fixture")
@@ -165,6 +175,7 @@ extension InviteLoopback {
         precondition(a.projectBudget == nil && a.intake.isEmpty)
         a.setIntake(.text,enabled:true,version:a.intakeVersion)
         try await send(b,"delegate",ok:false,contains:"本次启动")
+        precondition(a.intakeHistory == nil && b.intakeHistory == nil)
         print("PASS model quota · 8 shared calls, text and drafts, failure, cache, topics, rebind, replacement and invitation")
     }
 }

@@ -76,6 +76,56 @@ struct IntakeControls: View {
     }
 }
 
+struct IntakeHistoryButton: View {
+    @ObservedObject var peer: Peer
+    let binding: UUID
+    @State private var showing = false
+
+    var body: some View {
+        Button("授权记录") { showing = true }
+            .popover(isPresented:$showing) {
+                if binding == peer.bindingID, let topic = peer.topic, let entries = peer.intakeHistory {
+                    VStack(alignment:.leading,spacing:12) {
+                        HStack {
+                            Text("成员 \(peer.member) · \(topic.projectId)").font(.headline)
+                            Spacer()
+                            Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
+                        }
+                        if peer.member == 1 {
+                            let version = peer.intakeVersion
+                            let active = Peer.Intake.allCases.filter { peer.intake.contains($0) }
+                            HStack {
+                                Text("当前主题 \(topic.conversationId) · " + (active.isEmpty
+                                     ? "接单已关闭" : active.map(\.rawValue).joined(separator:"、")))
+                                Spacer()
+                                Button("关闭全部接单") { peer.closeIntake(version:version) }
+                                    .disabled(active.isEmpty)
+                            }
+                        }
+                        Divider()
+                        if entries.isEmpty {
+                            Text("此设备在本项目暂无授权变更记录。").foregroundStyle(.secondary)
+                        } else {
+                            ScrollView {
+                                LazyVStack(alignment:.leading,spacing:10) {
+                                    ForEach(entries) { entry in
+                                        VStack(alignment:.leading,spacing:3) {
+                                            Text(entry.date.formatted(date:.abbreviated,time:.standard))
+                                                .font(.caption).foregroundStyle(.secondary)
+                                            Text(entry.change.summary)
+                                        }
+                                    }
+                                }.frame(maxWidth:.infinity,alignment:.leading)
+                            }.frame(height:min(260,CGFloat(entries.count) * 72))
+                        }
+                        Text("仅保留本机本次运行最近 \(IntakeHistory.capacity) 条变更。这里显示此可信设备在本项目的所有主题，最新在前。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.padding(18).frame(width:430).fixedSize(horizontal:false,vertical:true)
+                }
+            }
+    }
+}
+
 struct TeamMenu: View {
     @ObservedObject var peer: Peer
     let additional: [Peer]
@@ -90,6 +140,8 @@ struct TeamMenu: View {
             Divider()
             Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
             IntakeControls(peer:peer)
+            let version = peer.intakeVersion
+            Button("关闭全部接单") { peer.closeIntake(version:version) }.disabled(peer.intake.isEmpty)
             Divider()
         }
         Button("断开主连接") { peer.stop() }
@@ -247,6 +299,8 @@ struct Dashboard: View {
                         }.pickerStyle(.menu).fixedSize().disabled(peer.invites.pending)
                         Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
                             .font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        IntakeHistoryButton(peer:peer,binding:peer.bindingID).id(peer.bindingID)
                     }
                     .help("本次启动内，同一可信设备在此项目的所有主题共用上限。文本任务与起草建议各扣一次，所有成员合计最多 8 次。")
                 }

@@ -52,6 +52,9 @@ import Network
         }
         guard first != host.trustedAddress, guest.topic == topic && host.topic == topic,
               guest.intake.isEmpty, host.intake.isEmpty else { throw Problem("restoration mismatch") }
+        guard guest.intakeHistory?.first?.change == .closed([.review,.development],topic:"recovery",reason:.lost),
+              guest.intakeHistory?.count == 3, host.intakeHistory?.isEmpty == true
+        else { throw Problem("断线后授权记录异常") }
         for node in [host, guest] {
             guard node.jobs.map({ $0.id }) == ids, node.jobs.first?.state == .pending,
                   node.waking == nil, node.history.contains(where: { $0.contains(review.id.uuidString) })

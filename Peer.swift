@@ -94,6 +94,10 @@ struct RuntimeInfo: Encodable, Equatable {
     }
     var sessionRemaining: Int { quota.remaining }
     var remaining: Int { quota.available(quotaProject) }
+    var intakeHistory: [IntakeHistory.Entry]? {
+        guard let project = quotaProject else { return nil }
+        return quota.changes(for:project)
+    }
 
     struct ProjectBudget: Equatable {
         let version: UUID
@@ -109,6 +113,7 @@ struct RuntimeInfo: Encodable, Equatable {
         guard let project = quotaProject, budget == projectBudget, !invites.pending else {
             throw Problem("连接、主题或用量已变化，请重新核对")
         }
+        guard value != budget.usage.limit else { return }
         try quota.setLimit(value,for:project)
         intakeVersion = UUID()
     }
@@ -148,14 +153,13 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private var prReminder: (scope: String, task: UUID, sha: String, replies: Int)?
     private var offline: (topic: Topic, scope: String, db: HistoryStore, claimed: Set<UUID>)?
     private var syncQueue = DevSync()
-    private var bindingID = UUID()
-    private var remoteBinding: UUID? {
-        didSet {
-            if remoteBinding != oldValue {
-                if oldValue != nil { clearIntake() }
-                lifecycleBinding = remoteBinding != nil && supportsLifecycle ? UUID() : nil
-            }
-        }
+    private(set) var bindingID = UUID()
+    private var remoteBinding: UUID?
+    private func updateRemoteBinding(_ value: UUID?) {
+        guard value != remoteBinding else { return }
+        if remoteBinding != nil { clearIntake(.remote) }
+        remoteBinding = value
+        lifecycleBinding = value != nil && supportsLifecycle ? UUID() : nil
     }
     @Published private(set) var invites = TopicInvites()
     @Published private(set) var waking: UUID?
@@ -228,10 +232,23 @@ struct RuntimeInfo: Encodable, Equatable {
         } else {
             intake.remove(permission)
         }
+        if let project = quotaProject, let topic {
+            quota.record(enabled ? .enabled(permission,topic:topic.conversationId)
+                                 : .closed([permission],topic:topic.conversationId,reason:.manual),for:project)
+        }
         intakeVersion = UUID()
     }
 
-    private func clearIntake() {
+    func closeIntake(version: UUID) {
+        guard version == intakeVersion, !intake.isEmpty else { return }
+        clearIntake(.all)
+    }
+
+    private func clearIntake(_ reason: IntakeHistory.Reason) {
+        if !intake.isEmpty, let project = quotaProject, let topic {
+            let active = Intake.allCases.filter { intake.contains($0) }
+            quota.record(.closed(active,topic:topic.conversationId,reason:reason),for:project)
+        }
         intake.removeAll()
         intakeVersion = UUID()
     }
@@ -378,7 +395,7 @@ struct RuntimeInfo: Encodable, Equatable {
             let pending = try store.pendingJobs(in:key)
             let alias = trustedMode ? try store.alias(for:deviceID) : ""
             if trustedMode { try store.remember(selection, for: deviceID) }
-            resetSync()
+            resetSync(.rebound)
             memberAlias = alias
             pendingSync = pending
             if supportsSync {
@@ -396,7 +413,7 @@ struct RuntimeInfo: Encodable, Equatable {
         } else {
             if trustedMode { try historyStore().remember(nil, for: deviceID) }
             if supportsSync { send(Packet(id:bindingID, kind:"dev_sync_end", text:"")) }
-            resetSync()
+            resetSync(.unbound)
             prReminder = nil
             memberAlias = ""
             db = nil
@@ -498,7 +515,7 @@ struct RuntimeInfo: Encodable, Equatable {
         guard !accessingKeychain else { throw Problem("钥匙串正在使用") }
         accessingKeychain = true
         defer { accessingKeychain = false }
-        stop("已断开")
+        stop("已断开",reason:.revoking)
         try await store.remove()
         status = "已撤销本机信任"
     }
@@ -564,7 +581,9 @@ struct RuntimeInfo: Encodable, Equatable {
         connect(NWConnection(host: .ipv4(ip), port: port, using: .tcp), host: false)
     }
 
-    func stop(_ message: String = "已断开") {
+    func stop(_ message: String = "已断开", reason: IntakeHistory.Reason = .stopped) {
+        // Capture the old project before discarding its trusted identity.
+        if !intake.isEmpty { clearIntake(reason) }
         if listener != nil, online, canRetry {
             send(Packet(id: UUID(), kind: "trusted_stop", text: ""), final: true)
         }
@@ -601,7 +620,7 @@ struct RuntimeInfo: Encodable, Equatable {
             let claimed = Set(jobs.filter { $0.incoming && $0.state == .claimed && supports($0) }.map { $0.id })
             if !claimed.isEmpty { offline = (topic,scope,db,claimed) }
         }
-        resetSync()
+        resetSync(.lost)
         stopWake()
         link?.cancel()
         link = nil
@@ -668,7 +687,7 @@ struct RuntimeInfo: Encodable, Equatable {
                         self.invitation = endpoint + "#" + key.base64EncodedString()
                     }
                     if self.testing { self.record("LISTEN \(server.port!.rawValue)") }
-                case .failed(let e): self.stop(e.localizedDescription)
+                case .failed(let e): self.stop(e.localizedDescription,reason:.lost)
                 default: break
                 }
             }
@@ -993,7 +1012,7 @@ struct RuntimeInfo: Encodable, Equatable {
         case "trust_saved":
             if msg.text == trustCode && localConfirmed && remoteConfirmed { savedRemotely = true }
         case "trusted_stop":
-            if listener == nil && canRetry { stop("对端已主动断开") }
+            if listener == nil && canRetry { stop("对端已主动断开",reason:.remoteStop) }
         case "ping": return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }
@@ -1085,10 +1104,11 @@ extension Peer {
         }
     }
 
-    private func resetSync() {
+    private func resetSync(_ reason: IntakeHistory.Reason) {
         prWindow = nil
-        if remoteBinding == nil { clearIntake() }
+        clearIntake(reason)
         remoteBinding = nil
+        lifecycleBinding = nil
         bindingID = UUID()
         syncQueue = DevSync()
         pendingSync = [:]
@@ -1113,10 +1133,10 @@ extension Peer {
         guard supportsSync, let topic, let scope, let db else { return }
         switch msg.kind {
         case "dev_sync_end":
-            if remoteBinding == msg.id { remoteBinding = nil }
+            if remoteBinding == msg.id { updateRemoteBinding(nil) }
         case "dev_sync_ready", "dev_sync_bound":
             guard msg.text == scope, msg.kind == "dev_sync_ready" || msg.syncBinding == bindingID else { return }
-            remoteBinding = msg.id
+            updateRemoteBinding(msg.id)
             if msg.kind == "dev_sync_ready" {
                 send(Packet(id:bindingID, kind:"dev_sync_bound", text:scope, syncBinding:msg.id))
             }

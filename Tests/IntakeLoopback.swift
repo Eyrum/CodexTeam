@@ -50,9 +50,10 @@ extension InviteLoopback {
         precondition(b.intake == [.text])
         try await send("ask",ok:false,contains:"次数已用完")
         let unbound = b.intakeVersion
+        precondition(b.intakeHistory == nil)
         try await bind(topic)
         b.setIntake(.text,enabled:true,version:unbound)
-        precondition(b.intake.isEmpty)
+        precondition(b.intake.isEmpty && b.intakeHistory?.isEmpty == true)
 
         let inbox = try b.historyStore(), outbox = try a.historyStore()
         func pending(_ kind: String) throws -> String {
@@ -82,6 +83,11 @@ extension InviteLoopback {
         set(.review,false)
         b.setIntake(.review,enabled:true,version:stale)
         precondition(b.intake == [.text])
+        precondition(b.intakeHistory?.map(\.change) == [
+            .closed([.review],topic:"alpha",reason:.manual),
+            .enabled(.text,topic:"alpha"), .enabled(.review,topic:"alpha")
+        ])
+        precondition(a.intakeHistory?.isEmpty == true)
         try await send("review","blocked review",ok:false,contains:"未开启共享评审")
         try await send("delegate",ok:false,contains:"次数已用完")
         try await send("recover",reference:task,ok:true,contains:"receipt")
@@ -98,26 +104,68 @@ extension InviteLoopback {
               try !inbox.recent(in:scope,limit:30,pending:false).contains(where:{ $0.text == "blocked review" })
         else { throw Problem("拒绝的请求写入历史或影响已有开发单") }
 
+        let beforeClose = b.history
+        let saved = try inbox.recent(in:scope,limit:30,pending:false)
+        for permission in Peer.Intake.allCases { set(permission) }
+        b.closeIntake(version:stale)
+        precondition(b.intake.count == 3)
+        let closing = b.intakeVersion
+        b.closeIntake(version:closing)
+        let afterClose = b.intakeHistory!.map(\.id)
+        b.closeIntake(version:b.intakeVersion)
+        b.setIntake(.text,enabled:true,version:closing)
+        guard b.intake.isEmpty, b.intakeHistory?.map(\.id) == afterClose,
+              b.intakeHistory?.first?.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.all),
+              b.history == beforeClose, try inbox.recent(in:scope,limit:30,pending:false) == saved
+        else { throw Problem("关闭接单重复记账或写入共享历史") }
+        try await send("ask",ok:false,contains:"未开启文本任务")
+        try await send("review",ok:false,contains:"未开启共享评审")
+        try await send("dev_submit",#"{"repository":"demo/project","text":"closed"}"#,ok:false,contains:"未开启新开发单")
+        let refused = try pending("delegate")
+        try await send("recover",reference:refused,ok:false)
+        try await send("dev_status",#"{"taskId":"\#(orderID.uuidString)"}"#,ok:true)
+        precondition(b.jobs.map(\.id) == [orderID] && b.intakeHistory?.map(\.id) == afterClose)
         for permission in Peer.Intake.allCases { set(permission) }
         let original = b.intakeVersion
         try a.bind(nil)
         try await wait("remote intake revoked") { b.lifecycleBinding == nil && b.intake.isEmpty }
+        precondition(b.intakeHistory?.first?.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.remote))
+        let previous = b.intakeHistory!.map(\.id)
         try b.bind(nil)
+        precondition(b.intakeHistory == nil)
         try await bind(Topic("release","beta"))
+        precondition(b.intakeHistory?.map(\.id) == previous)
         set(.development)
         try b.bind(nil)
         precondition(b.intake.isEmpty)
         try a.bind(nil)
         try await bind(Topic("different","alpha"))
         b.setIntake(.development,enabled:true,version:original)
-        precondition(b.jobs.isEmpty && b.intake.isEmpty)
+        precondition(b.jobs.isEmpty && b.intake.isEmpty && b.intakeHistory?.isEmpty == true)
         try await send("dev_submit",order,ok:false,contains:"未开启新开发单")
         try a.bind(nil)
         try b.bind(nil)
         try await bind(topic)
         precondition(b.jobs.map(\.id) == [orderID] && b.history.contains { $0.contains("allowed review") })
+        precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"beta",reason:.unbound))
+        set(.review)
+        try b.bind(topic)
+        try await wait("same topic rebound") { b.lifecycleBinding != nil }
+        precondition(b.intakeHistory?.first?.change == .closed([.review],topic:"alpha",reason:.rebound))
         set(.development)
         let oldDevice = b.intakeVersion
+        try await b.revokeTrust()
+        precondition(b.intakeHistory == nil && b.intake.isEmpty && !b.online)
+        try await a.revokeTrust()
+        // Only the in-memory fixture can reload the old identity to inspect
+        // the final row. No real device key is restored or exported.
+        try await left.save(key)
+        try await right.save(key)
+        try await connect()
+        try await wait("restored fixture") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+        precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"alpha",reason:.revoking))
+        precondition(b.intake.isEmpty)
+        try await send("dev_submit",#"{"repository":"demo/project","text":"revoked"}"#,ok:false,contains:"未开启新开发单")
         try await b.revokeTrust()
         try await a.revokeTrust()
         let replacement = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
@@ -127,9 +175,16 @@ extension InviteLoopback {
         try await bind(topic)
         b.setIntake(.development,enabled:true,version:oldDevice)
         try await send("dev_submit",order,ok:false,contains:"未开启新开发单")
-        guard b.jobs.isEmpty, b.intake.isEmpty, try inbox.jobs(in:scope).map(\.id) == [orderID] else {
+        guard b.jobs.isEmpty, b.intake.isEmpty, b.intakeHistory?.isEmpty == true,
+              try inbox.jobs(in:scope).map(\.id) == [orderID] else {
             throw Problem("更换设备后接单授权或单据隔离失败")
         }
+        let count = IntakeHistory.capacity
+        for i in 0...count { set(.review, i.isMultiple(of:2)) }
+        precondition(b.intakeHistory?.count == count &&
+                     b.intakeHistory?.first?.change == .enabled(.review,topic:"alpha") &&
+                     b.intakeHistory?.last?.change == .closed([.review],topic:"alpha",reason:.manual))
+        print("PASS intake history · close all, scoped visibility, reasons, revocation, local only and bounded")
         print("PASS scoped intake · text, reviews, receipts, orders, stale controls, rebind and replacement")
     }
 }

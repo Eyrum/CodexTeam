@@ -18,6 +18,7 @@ import Foundation
 
     @Published private(set) var remaining: Int
     @Published private var usage = [Project:Usage]()
+    @Published private var history = IntakeHistory()
 
     init(limit: Int = ModelQuota.maximum) {
         precondition((0...Self.maximum).contains(limit))
@@ -36,7 +37,18 @@ import Foundation
 
     func setLimit(_ limit: Int, for project: Project) throws {
         guard (0...Self.maximum).contains(limit) else { throw Problem("项目上限须为 0 到 8 次") }
+        let previous = current(project).limit
+        guard limit != previous else { return }
         usage[project,default:Usage()].limit = limit
+        record(.limit(from:previous,to:limit),for:project)
+    }
+
+    func record(_ change: IntakeHistory.Change, for project: Project) {
+        history.append(change,for:project)
+    }
+
+    func changes(for project: Project) -> [IntakeHistory.Entry] {
+        history.recent(for:project)
     }
 
     // The local event/draft must be reserved before charging. No suspension
