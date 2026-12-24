@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import Network
 
-private actor TestKeyStore: DeviceKeyStore {
+actor TestKeyStore: DeviceKeyStore {
     var key: Data?
     func load() throws -> Data {
         guard let key else { throw Problem("missing") }
@@ -101,6 +101,7 @@ private actor TestKeyStore: DeviceKeyStore {
         }
         try await testGitHubCI()
         try await checkGitHub(TestKeyStore(), TestKeyStore())
+        try await checkPlans()
         try await checkSync(TestKeyStore(), TestKeyStore())
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""

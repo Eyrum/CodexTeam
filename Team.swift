@@ -3,13 +3,14 @@ import CryptoKit
 import AppKit
 
 @main enum Team {
-    @MainActor static func start(_ peer: Peer) {
+    @MainActor static func start(_ peer: Peer, additional: [Peer] = []) {
         do { try Bridge.prepare() } catch { peer.record("MCP 目录不可用") }
         peer.refreshLogin()
         Task {
             while !Task.isCancelled {
                 Bridge.drain(peer)
                 peer.tick()
+                for member in additional { member.tick() }
                 try? await Task.sleep(for: .milliseconds(350))
             }
         }
@@ -44,22 +45,25 @@ import AppKit
 
 @MainActor struct TeamApp: App {
     @StateObject private var peer: Peer
+    private let additional: [Peer]
     init() {
         let node = Peer()
         _peer = StateObject(wrappedValue: node)
-        Team.start(node)
+        additional = DevPlan.members.dropFirst().map { Peer(member:$0) }
+        Team.start(node,additional:additional)
     }
     var body: some Scene {
-        Window("Codex Team", id: "team") { Dashboard(peer: peer) }
+        Window("Codex Team", id: "team") { Dashboard(peer:peer,additional:additional) }
             .windowResizability(.contentMinSize).defaultSize(width: 640, height: 660)
         MenuBarExtra("Codex Team", systemImage: peer.busy ? "bolt.horizontal.circle.fill" : "bubble.left.and.bubble.right") {
-            TeamMenu(peer: peer)
+            TeamMenu(peer:peer,additional:additional)
         }
     }
 }
 
 struct TeamMenu: View {
     @ObservedObject var peer: Peer
+    let additional: [Peer]
     @Environment(\.openWindow) var openWindow
     var body: some View {
         Text(peer.checking ? "模型自检中…" : peer.busy ? "Codex 正在处理任务" : peer.status)
@@ -68,7 +72,8 @@ struct TeamMenu: View {
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
         Toggle("允许自动接单", isOn: $peer.allow).disabled(!peer.online)
-        Button("断开连接") { peer.stop() }
+        Button("断开主连接") { peer.stop() }
+        Button("断开全部连接") { for node in [peer] + additional { node.stop() } }
         Divider()
         Button("退出 Codex Team") { peer.stopWake(); NSApp.terminate(nil) }
     }
@@ -76,6 +81,10 @@ struct TeamMenu: View {
 
 struct Dashboard: View {
     @ObservedObject var peer: Peer
+    var additional: [Peer] = []
+    var memberSettings = false
+    @Environment(\.dismiss) private var dismiss
+    @State private var showPlans = false
     @State private var code = ""
     @State private var message = ""
     @State private var mode = "ask"
@@ -197,7 +206,7 @@ struct Dashboard: View {
                             catch { tip = error.localizedDescription }
                         }.disabled(peer.invites.pending)
                     }
-                    if peer.canImport {
+                    if !memberSettings && peer.canImport {
                         Button("迁移旧历史…") { showImport = true }.disabled(peer.invites.pending)
                     }
                     Button("解除绑定") {
@@ -205,17 +214,19 @@ struct Dashboard: View {
                         catch { tip = error.localizedDescription }
                     }.disabled(peer.invites.pending)
                 }
-                HStack {
-                    TextField("关联任务 ID（可选）", text: $parent)
-                    Button("取回回执") {
-                        waiting = true
-                        peer.submit(Packet(id: UUID(), kind: "recover", text: "", topic: topic,
-                                           parentTaskId: parent.uppercased())) { ok, text in
-                            waiting = false
-                            tip = ok ? "已取回原回执" : text
-                        }
-                    }.disabled(peer.invites.pending || parent.isEmpty || waiting)
-                    TextField("引用评审 ID（可选）", text: $review)
+                if !memberSettings {
+                    HStack {
+                        TextField("关联任务 ID（可选）", text: $parent)
+                        Button("取回回执") {
+                            waiting = true
+                            peer.submit(Packet(id: UUID(), kind: "recover", text: "", topic: topic,
+                                               parentTaskId: parent.uppercased())) { ok, text in
+                                waiting = false
+                                tip = ok ? "已取回原回执" : text
+                            }
+                        }.disabled(peer.invites.pending || parent.isEmpty || waiting)
+                        TextField("引用评审 ID（可选）", text: $review)
+                    }
                 }
                 Text("此主题的任务、结果和发布的评审会保存在双方本机。").font(.caption).foregroundStyle(.secondary)
             } else if peer.supportsHistory {
@@ -243,18 +254,46 @@ struct Dashboard: View {
         }
     }
 
-    var body: some View {
+    @MainActor private var settings: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("成员 \(peer.member) · 连接设置").font(.title2.bold())
+                Text(peer.status).foregroundStyle(.secondary)
+                Spacer()
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack {
+                Button(peer.trustCode != nil ? "核对设备" : "设备信任") { showTrust = true }
+                if peer.online { Button("断开") { peer.stop() } }
+                Spacer()
+                Text(peer.remoteInfo?.label ?? "尚未连接可信设备").foregroundStyle(.secondary)
+            }
+            if peer.online {
+                bindingControls
+                if let target = peer.prRecheck {
+                    PRRecheckBanner(job:target.job,reopen:{ recheck = target },
+                                    dismiss:{ peer.dismissPRRecheck(target) })
+                }
+            } else { pairing }
+            if !tip.isEmpty { Text(tip).foregroundStyle(.orange) }
+            Divider()
+            Text("双方核对设备并保存后，断开并使用可信连接重新加入。绑定父任务的项目和主题后即可分派。返回后保持连接。")
+                .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }.padding(22).frame(width:640)
+    }
+
+    @MainActor private var mainPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Image(systemName: "bubble.left.and.bubble.right.fill").font(.title).foregroundStyle(.teal)
                 Text("Codex Team").font(.title.bold())
                 Spacer()
+                if !additional.isEmpty { Button("任务分工") { showPlans = true } }
                 if peer.topic != nil {
                     let count = peer.inbox.filter { $0.matches(.attention) }.count
                     Button(count == 0 ? "开发单" : "开发单 · 待我处理 \(count)") { showJobs = true }
                         .disabled(peer.invites.pending)
                 }
-                Button("复制 MCP 配置") { copyConfig() }
                 Circle().fill(peer.online ? Color.green : Color.secondary).frame(width: 8, height: 8)
                 Text(peer.status)
                 if peer.online { Button("断开") { peer.stop(); tip = "" } }
@@ -280,6 +319,7 @@ struct Dashboard: View {
             HStack {
                 Text(peer.login)
                 Button("重新检查") { peer.refreshLogin() }.buttonStyle(.link)
+                Button("复制 MCP 配置") { copyConfig() }.buttonStyle(.link)
                 Spacer()
                 Text(peer.busy ? "正在处理接到的任务…" : "本次启动还可接 \(peer.remaining) 单")
             }.foregroundStyle(.secondary)
@@ -350,6 +390,13 @@ struct Dashboard: View {
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
         }.padding(24).frame(minWidth: 630, minHeight: 650)
+    }
+
+    var body: some View {
+        Group {
+            if memberSettings { settings } else { mainPanel }
+        }
+        .sheet(isPresented:$showPlans) { PlanPanel(members:[peer] + additional) }
         .sheet(isPresented: $showImport) {
             if let topic = peer.topic { HistoryImportPanel(peer: peer, topic: topic) }
         }
@@ -427,7 +474,7 @@ private struct DeviceTrustPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("设备信任").font(.title2.bold())
+                Text("设备信任 · 成员 \(peer.member)").font(.title2.bold())
                 Spacer()
                 Button("完成") { dismiss() }
             }
@@ -486,7 +533,7 @@ private struct DeviceTrustPanel: View {
                 Text(peer.status).foregroundStyle(.secondary)
             }
             Divider()
-            Text("本机仅保存一台可信 Mac。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
+            Text("每个成员位置仅保存一台可信 Mac。撤销只影响当前位置。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
                 .foregroundStyle(.secondary)
             Button("撤销本机信任…", role: .destructive) { confirmRemoval = true }
                 .confirmationDialog("将断开连接、请求停止唤醒的会话并删除本机保存的设备密钥。对端副本和历史保留。",

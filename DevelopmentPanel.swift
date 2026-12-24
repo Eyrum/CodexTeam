@@ -437,12 +437,13 @@ struct DevelopmentPanel: View {
         let visible = inbox.filter { $0.matches(filter) && $0.matchesSearch(search) }
         return VStack(alignment:.leading,spacing:12) {
             HStack {
-                Text("开发单").font(.title2.bold())
+                Text(peer.member == 1 ? "开发单" : "成员 \(peer.member) · 开发单").font(.title2.bold())
                 Text("\(topic.projectId) / \(topic.conversationId)").foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("可手动领取，或批准后自动启动独立项目会话。推送与发布 PR 均需另行授权。")
+            Text(peer.member == 1 ? "可手动领取，或批准后自动启动独立项目会话。推送与发布 PR 均需另行授权。" :
+                 "此连接仅用于分工和跟进。若送达不确定，先刷新原单再按原 ID 重试。")
                 .font(.callout).foregroundStyle(.secondary)
             if let invite = peer.invites.incoming, invite.topic == topic {
                 HStack {
@@ -452,7 +453,7 @@ struct DevelopmentPanel: View {
                     Button("确认主题") { peer.respond(to: invite.id, accept: true) }
                 }
             }
-            if peer.supportsDevelopment {
+            if peer.member == 1 && peer.supportsDevelopment {
                 HStack {
                     TextField("GitHub 上游，如 owner/repo",text:$repository)
                     Button("发送开发单") { send("dev_submit",["repository":repository,"text":request]) }
@@ -460,7 +461,7 @@ struct DevelopmentPanel: View {
                 }
                 TextField("开发目标、限制与验收要求，最多 6000 字节",text:$request,axis:.vertical)
                     .lineLimit(2...4)
-            } else { Text("对端需升级至 v0.3.0 后再同步开发单。") }
+            } else if !peer.supportsDevelopment { Text("对端需升级至 v0.3.0 后再同步开发单。") }
             Divider()
             filters(inbox)
             ScrollView {

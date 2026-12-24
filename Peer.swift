@@ -164,8 +164,13 @@ struct RuntimeInfo: Encodable, Equatable {
         online && trustedMode && topic != nil && remoteInfo?.capabilities.contains("legacyImportV1") == true
     }
 
-    init(store: any DeviceKeyStore = DeviceKeychain(), historyURL: URL? = nil) {
-        self.store = store
+    let member: Int
+    private var accepting: Bool { member == 1 && allow }
+
+    init(member: Int = 1, store: (any DeviceKeyStore)? = nil, historyURL: URL? = nil) {
+        precondition(DevPlan.members.contains(member))
+        self.member = member
+        self.store = store ?? DeviceKeychain(member:member)
         self.historyURL = historyURL ?? Bridge.folder.appendingPathComponent("History/events.sqlite")
     }
 
@@ -213,7 +218,7 @@ struct RuntimeInfo: Encodable, Equatable {
                                               using: SymmetricKey(data: secret))).base64EncodedString()
     }
 
-    private func historyStore() throws -> HistoryStore {
+    func historyStore() throws -> HistoryStore {
         if let db { return db }
         try FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(),
                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -877,7 +882,7 @@ struct RuntimeInfo: Encodable, Equatable {
         case "recover":
             do {
                 try validate(msg)
-                guard allow, let db, let scope, let ref = msg.parentTaskId,
+                guard accepting, let db, let scope, let ref = msg.parentTaskId,
                       let saved = try db.get(ref, in: scope) else { throw Problem("对端没有对应记录或未开启接单") }
                 let text: String
                 if saved.kind == "review" { text = "评审已发布" }
@@ -889,7 +894,7 @@ struct RuntimeInfo: Encodable, Equatable {
             do {
                 try validate(msg)
                 guard !invites.pending else { throw Problem("对端正在确认主题") }
-                guard allow else { throw Problem("对端未开启接单") }
+                guard accepting else { throw Problem("对端未开启接单") }
                 guard !checking, !busy else { throw Problem("对端正忙，请稍后重试") }
                 guard !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { throw Problem("消息长度无效") }
                 let context = msg.topic == nil ? "" : try localHistory(msg)
@@ -1232,6 +1237,24 @@ extension Peer {
         try updateLocal(item.changing(approve ? "approve" : "reject"))
     }
 
+    var planTarget: DevPlan.Target? {
+        guard online, trustedMode, supportsDevelopment, !invites.pending,
+              let binding = lifecycleBinding, let scope, let topic else { return nil }
+        return .init(member:member,topic:topic,scope:scope,binding:binding)
+    }
+
+    func assign(to target: DevPlan.Target, plan: DevPlan, repository: String, text: String,
+                reply: @escaping (Bool,String) -> Void) throws {
+        guard target == planTarget, target.topic == plan.topic, let db else {
+            throw Problem("可信连接或主题已变化，请重新选择成员")
+        }
+        guard pending.isEmpty else { throw Problem("请等待该成员的上次回执") }
+        let item = try DevJob(request:["repository":repository,"text":text])
+        try db.addChild(item,to:plan,target:target)
+        jobs.insert(item,at:0)
+        try sendDevelopment(item,offer:true,id:UUID(),topic:target.topic,reply:reply)
+    }
+
     private func developmentCall(_ msg: Packet, reply: @escaping (Bool,String) -> Void) throws {
         guard let topic else { throw Problem("请先绑定项目和主题") }
         let fields = try JSONDecoder().decode([String:String].self, from:Data(msg.text.utf8))
@@ -1310,9 +1333,14 @@ extension Peer {
         guard pending.isEmpty else { throw Problem("请等待上次回执") }
         let offer = msg.kind == "dev_submit"
         if offer { try save(item) }
-        let request = Packet(id:msg.id,kind:offer ? "dev_offer":"dev_query",
+        try sendDevelopment(item,offer:offer,id:msg.id,topic:topic,reply:reply)
+    }
+
+    private func sendDevelopment(_ item: DevJob, offer: Bool, id: UUID, topic: Topic,
+                                 reply: @escaping (Bool,String) -> Void) throws {
+        let request = Packet(id:id,kind:offer ? "dev_offer":"dev_query",
                              text:offer ? try item.json() : item.id.uuidString,topic:topic)
-        pending[msg.id] = { [weak self] ok, text in
+        pending[id] = { [weak self] ok, text in
             guard let self, ok, self.topic == topic else {
                 reply(false,"taskId=\(item.id) · \(text)")
                 return
@@ -1328,7 +1356,7 @@ extension Peer {
         }
         send(request)
         DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
-            self?.pending.removeValue(forKey:msg.id)?(false,"结果未知，请按原 taskId 查询")
+            self?.pending.removeValue(forKey:id)?(false,"结果未知，请按原 taskId 查询")
         }
     }
 
@@ -1355,7 +1383,7 @@ extension Peer {
                     }
                     item = existing
                 } else {
-                    guard allow else { throw Problem("对端未开启接单") }
+                    guard accepting else { throw Problem("对端未开启接单") }
                     guard jobs.filter({ $0.incoming && $0.state == .pending }).count < 20 else {
                         throw Problem("对端待批准开发单已满")
                     }

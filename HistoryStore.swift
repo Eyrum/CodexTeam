@@ -33,6 +33,10 @@ final class HistoryStore {
             CREATE TABLE IF NOT EXISTS help_draft_attempt(s TEXT NOT NULL,i TEXT NOT NULL,q TEXT NOT NULL,
                 PRIMARY KEY(s,i,q));
             CREATE TABLE IF NOT EXISTS remembered_topic(device TEXT PRIMARY KEY,j TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dev_plan(id TEXT PRIMARY KEY,j TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dev_child(parent TEXT NOT NULL,member INTEGER NOT NULL,
+                s TEXT NOT NULL,i TEXT PRIMARY KEY);
+            CREATE INDEX IF NOT EXISTS dev_child_parent ON dev_child(parent);
             PRAGMA user_version=1;
             COMMIT;
             """
@@ -97,6 +101,53 @@ final class HistoryStore {
 
     func jobs(in scope: String) throws -> [DevJob] {
         try rows("SELECT j FROM development WHERE s=? ORDER BY rowid DESC", [scope], DevJob.self)
+    }
+
+    func createPlan(_ plan: DevPlan) throws {
+        let json = String(decoding:try JSONEncoder().encode(plan),as:UTF8.self)
+        _ = try run("INSERT INTO dev_plan VALUES(?,?)", [plan.id.uuidString,json])
+    }
+
+    func plans() throws -> [DevPlan] {
+        try rows("SELECT j FROM dev_plan ORDER BY rowid DESC", [], DevPlan.self)
+    }
+
+    func children(of plan: DevPlan) throws -> [DevPlan.Child] {
+        // A missing or damaged job must never silently shrink the denominator.
+        let result = try rows("""
+            SELECT json_object('member',c.member,'scope',c.s,'id',c.i,'job',json(d.j),
+                'pending',json(CASE WHEN p.i IS NULL THEN 'false' ELSE 'true' END))
+            FROM dev_child c LEFT JOIN development d ON d.s=c.s AND d.i=c.i
+            LEFT JOIN development_pending p ON p.s=c.s AND p.i=c.i
+            WHERE c.parent=? ORDER BY c.rowid
+            """, [plan.id.uuidString], DevPlan.Child.self)
+        guard result.allSatisfy({ $0.job.id == $0.id && !$0.job.incoming && DevPlan.members.contains($0.member) })
+        else { throw Problem("子任务与原开发单不匹配") }
+        return result
+    }
+
+    // Reserve the outgoing ID and its owner atomically, before sending anything.
+    func addChild(_ job: DevJob, to plan: DevPlan, target: DevPlan.Target) throws {
+        guard !job.incoming, job.state == .sending, DevPlan.members.contains(target.member),
+              plan.topic == target.topic else { throw Problem("请核对成员和父任务主题") }
+        let parent = plan.id.uuidString, member = String(target.member)
+        _ = try run("BEGIN IMMEDIATE", [])
+        do {
+            guard try rows("SELECT j FROM dev_plan WHERE id=?", [parent], DevPlan.self).first == plan else {
+                throw Problem("父任务已变化，请重新核对")
+            }
+            let conflicts = try rows("""
+                SELECT 1 FROM dev_child WHERE parent=? AND
+                ((member=? AND s<>?) OR (member<>? AND s=?)) LIMIT 1
+                """, [parent,member,target.scope,member,target.scope], Int.self)
+            guard conflicts.isEmpty else { throw Problem("原成员的可信设备已变化，请核对分工") }
+            try writeJob(job,replacing:nil,in:target.scope)
+            _ = try run("INSERT INTO dev_child VALUES(?,?,?,?)", [parent,member,target.scope,job.id.uuidString])
+            _ = try run("COMMIT", [])
+        } catch {
+            _ = try? run("ROLLBACK", [])
+            throw error
+        }
     }
 
     func usedHelpDraft(_ job: DevJob, in scope: String) throws -> Bool {
