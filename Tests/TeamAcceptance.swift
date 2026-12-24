@@ -21,7 +21,8 @@ import Foundation
     private struct Step {
         let member: Int
         let round: Int
-        var reject: Bool { round == 1 || (round == 0 && member == 1) }
+        var interrupt: Bool { round == 0 && member == 1 }
+        var result: DevJob.State { interrupt ? .cancelled : (round == 1 ? .rejected : .completed) }
         var text: String { "验收样例 M\(member)-\(round)" }
     }
     private var steps: [Step] {
@@ -123,7 +124,53 @@ import Foundation
 
     private func decide(_ action: DevLifecycle.Action, on peer: Peer) throws {
         guard let binding = peer.lifecycleBinding, let job = peer.jobs.first else { throw Problem("原单或绑定失效") }
-        try peer.confirmLifecycle(action,job:job,binding:binding,note:"样例核对完成")
+        try peer.confirmLifecycle(action,job:job,binding:binding,note:action == .cancel ? "核对中断，交接样例" : "样例核对完成")
+    }
+
+    private func verifyReconnect(_ peer: Peer, previous: DevPlan.Target) throws {
+        guard let target = peer.planTarget, target.binding != previous.binding,
+              target.scope == previous.scope, target.topic == topic, target.alias == previous.alias,
+              peer.remoteInfo == RuntimeInfo.local, peer.canRetry, !peer.allow, peer.waking == nil,
+              peer.remaining == 0, mode != "lan" || peer.usesLAN else {
+            throw Problem("重连后设备、主题、备注、接单权限或网络不符")
+        }
+    }
+
+    private func memberRecovery(_ peer: Peer, job: DevJob) async throws {
+        try await wait("领取回执") { peer.pendingSync.isEmpty }
+        guard let previous = peer.planTarget, peer.jobs.first?.state == .claimed else { throw Problem("领取未确认") }
+        peer.checkpoint("claimed",value:"ok")
+        try await wait("单成员中断") { !peer.online }
+        guard peer.trustedMode, peer.jobs.isEmpty, peer.planTarget == nil, !peer.allow else {
+            throw Problem("中断后仍有活动绑定或接单权限")
+        }
+        // No tick until the offline writes and the durable outbox have been checked.
+        for (phase,seq) in [("developing",1),("testing",2),("testing",2)] {
+            let fields = ["taskId":job.id.uuidString,"phase":phase,"message":"离线演练 " + phase]
+            let data = try JSONEncoder().encode(fields)
+            let msg = Packet(id:UUID(),kind:"dev_progress",text:String(decoding:data,as:UTF8.self),topic:topic)
+            let (ok,response) = await withCheckedContinuation { c in peer.submit(msg) { c.resume(returning:($0,$1)) } }
+            guard ok, !peer.online, let saved = try JSONSerialization.jsonObject(with:Data(response.utf8)) as? [String:Any],
+                  saved["syncPending"] as? Bool == true, let progress = saved["progress"] as? [String:Any],
+                  progress["phase"] as? String == phase, progress["seq"] as? Int == seq else {
+                throw Problem("离线进度未入队或序号错误")
+            }
+        }
+        let db = try HistoryStore(url:historyURL)
+        let queue = try db.pendingJobs(in:previous.scope)
+        let saved = try db.jobs(in:previous.scope)
+        guard queue.count == 1, queue[job.id] != nil, saved.map(\.id) == [job.id],
+              saved[0].progress?.seq == 2, saved[0].progress?.phase == "testing" else {
+            throw Problem("重复离线进度未合并")
+        }
+        try await wait("进度补发回执") { peer.planTarget != nil && peer.pendingSync.isEmpty }
+        try verifyReconnect(peer,previous:previous)
+        guard try db.pendingJobs(in:previous.scope).isEmpty, peer.jobs == saved,
+              peer.inbox.first?.attention == .checkExecution else { throw Problem("原单或执行核对提醒丢失") }
+        log("\(job.id.uuidString.prefix(8)) · 离线进度 1、2、2 · 补发后待同步 0 · 待核对执行")
+        peer.checkpoint("replayed",value:"ok")
+        try await wait("协调者核对补发") { peer.checkpoints["verified"] == "ok" }
+        try decide(.cancel,on:peer)
     }
 
     private func memberRun(_ peer: Peer) async throws {
@@ -133,17 +180,26 @@ import Foundation
             guard peer.jobs.count == index+1, let job = peer.jobs.first, job.incoming,
                   job.text == step.text, job.repository == repository, job.state == .pending,
                   peer.inbox.first?.attention == .reviewRequest else { throw Problem("任务内容或审批状态不符") }
-            try peer.decide(job,approve:!step.reject)
-            if !step.reject {
+            guard let binding = peer.planTarget else { throw Problem("批准前连接失效") }
+            try peer.decide(job,approve:step.result != .rejected)
+            if step.result != .rejected {
                 let data = try JSONEncoder().encode(["taskId":job.id.uuidString,"repository":repository])
                 let msg = Packet(id:UUID(),kind:"dev_claim",text:String(decoding:data,as:UTF8.self),topic:topic)
                 let ok = await withCheckedContinuation { c in peer.submit(msg) { ok,_ in c.resume(returning:ok) } }
                 guard ok else { throw Problem("领取失败") }
-                try decide(.complete,on:peer)
+                if step.interrupt { try await memberRecovery(peer,job:job) }
+                else {
+                    if step.round == 0 {
+                        try await wait("等待交付演练") { peer.checkpoints["deliver"] == "ok" }
+                    }
+                    try decide(.complete,on:peer)
+                }
             }
             try await wait("关闭回执") { peer.jobs.first?.closed == true && peer.pendingSync.isEmpty }
-            guard let closed = peer.jobs.first, closed.id == job.id, (closed.accepted == true) == !step.reject,
-                  closed.state == (step.reject ? .rejected : .completed) else { throw Problem("关闭结果不符") }
+            guard let closed = peer.jobs.first, closed.id == job.id, (closed.accepted == true) == (step.result == .completed),
+                  closed.state == step.result else { throw Problem("关闭结果不符") }
+            if step.round == 2 { try verifyReconnect(peer,previous:binding) }
+            if step.interrupt && index+1 < mine.count { peer.allow = true }
             peer.checkpoint("closed-\(step.round)",value:"ok")
             log("\(job.id.uuidString.prefix(8)) · \(closed.state.label) · 已关闭")
         }
@@ -163,7 +219,49 @@ import Foundation
         let plan = try DevPlan(title:"仅协调者可见",topic:topic)
         try db.createPlan(plan)
         func progress() throws -> DevPlan.Progress {
-            .init(children:try db.children(of:plan),conflicts:[])
+            .init(children:try db.children(of:plan),conflicts:Set(peers.flatMap(\.syncConflicts)))
+        }
+        func finish(_ batch: [Step], round: Int) async throws {
+            try await wait("接收任务结果") {
+                batch.allSatisfy { step in
+                    peers[step.member-1].jobs.first?.state == step.result
+                }
+            }
+            let ready = try progress()
+            guard ready.total == count, ready.awaitingReview == batch.filter({ $0.result == .completed }).count,
+                  ready.chains[0].history.count == round else { throw Problem("交接进度错误") }
+            for step in batch {
+                let peer = peers[step.member-1]
+                let review = step.result == .completed
+                guard let previous = peer.planTarget,
+                      let current = ready.chains.first(where:{ $0.current.id == peer.jobs.first?.id })?.current,
+                      ready.reminder(for:current,connected:true,archived:false) == .inbox(review ? .reviewDelivery : .close)
+                else { throw Problem("当前单提醒错误") }
+                if review { try decide(.accept,on:peer) }
+                guard try progress().accepted == ready.accepted else { throw Problem("回执到达前误计验收") }
+                if round == 2 {
+                    // Stay on the main actor from acceptance through disconnect, before the ACK is processed.
+                    guard peer.pendingSync[current.id] != nil else { throw Problem("缺少待确认的验收") }
+                    peer.connectionLost("验收回执前中断")
+                    let pending = try progress()
+                    guard pending.accepted == count-1, let latest = pending.chains.first?.current,
+                          latest.id == current.id, latest.pending,
+                          latest.job.accepted == true else { throw Problem("断线后验收计数错误") }
+                    try await wait("恢复验收回执") { peer.planTarget != nil && peer.pendingSync.isEmpty }
+                    try verifyReconnect(peer,previous:previous)
+                    guard try progress().accepted == count, peer.jobs.first?.id == current.id,
+                          peer.inbox.first?.attention == .close else { throw Problem("验收补发失败") }
+                    log("验收回执前中断 · \(current.id.uuidString.prefix(8)) · 恢复前 \(count-1)/\(count) · 回执后 \(count)/\(count)")
+                }
+            }
+            try await wait("验收回执") { peers.allSatisfy { $0.pendingSync.isEmpty } }
+            for step in batch { try decide(.close,on:peers[step.member-1]) }
+            try await wait("双方关闭") {
+                batch.allSatisfy { step in
+                    let peer = peers[step.member-1]
+                    return peer.pendingSync.isEmpty && peer.checkpoints["closed-\(round)"] == "ok"
+                }
+            }
         }
         for peer in peers {
             guard let target = peer.planTarget else { throw Problem("连接失效") }
@@ -183,29 +281,35 @@ import Foundation
             }
             try await wait("第 \(round) 轮送达") { delivered.count == batch.count }
             guard delivered.values.allSatisfy({ $0 }) else { throw Problem("开发单未送达") }
-            try await wait("接收拒绝或交付") {
-                batch.allSatisfy { step in
-                    peers[step.member-1].jobs.first?.state == (step.reject ? .rejected : .completed)
+            if round == 0 {
+                let first = peers[0]
+                try await wait("原单领取确认") { first.checkpoints["claimed"] == "ok" }
+                guard let previous = first.planTarget, let original = first.jobs.first, original.state == .claimed else {
+                    throw Problem("中断前原单未领取")
                 }
-            }
-            let ready = try progress()
-            guard ready.total == count, ready.awaitingReview == batch.filter({ !$0.reject }).count,
-                  ready.chains[0].history.count == round else { throw Problem("交接进度错误") }
-            for step in batch {
-                let peer = peers[step.member-1]
-                guard let current = ready.chains.first(where:{ $0.current.id == peer.jobs.first?.id })?.current,
-                      ready.reminder(for:current,connected:true,archived:false) == .inbox(step.reject ? .close : .reviewDelivery)
-                else { throw Problem("当前单提醒错误") }
-                if !step.reject { try decide(.accept,on:peer) }
-            }
-            guard try progress().accepted == ready.accepted else { throw Problem("回执到达前误计验收") }
-            try await wait("验收回执") { peers.allSatisfy { $0.pendingSync.isEmpty } }
-            for step in batch { try decide(.close,on:peers[step.member-1]) }
-            try await wait("双方关闭") {
-                batch.allSatisfy { step in
-                    let peer = peers[step.member-1]
-                    return peer.pendingSync.isEmpty && peer.checkpoints["closed-\(round)"] == "ok"
+                let others = peers.dropFirst().map(\.planTarget)
+                first.holdTestReconnect = true
+                first.connectionLost("单成员验收中断")
+                for peer in peers.dropFirst() { peer.checkpoint("deliver",value:"ok") }
+                try await finish(batch.filter { !$0.interrupt },round:round)
+                let partial = try progress()
+                let child = partial.chains[0].current
+                guard first.planTarget == nil, !first.online, child.job == original,
+                      partial.reminder(for:child,connected:false,archived:false) == .reconnect,
+                      partial.accepted == count-1, peers.dropFirst().map(\.planTarget) == others else {
+                    throw Problem("单成员中断影响其他成员或原单")
                 }
+                log("成员 1 离线 · 其他成员已交付并关闭 · 已验收 \(partial.accepted)/\(count)")
+                first.holdTestReconnect = false
+                try await wait("原单补发") { first.checkpoints["replayed"] == "ok" }
+                try verifyReconnect(first,previous:previous)
+                guard first.jobs.map(\.id) == [original.id], first.needsReview.contains(original.id),
+                      first.jobs[0].progress?.seq == 2, first.jobs[0].progress?.phase == "testing",
+                      first.jobs[0].progress?.message == "离线演练 testing" else { throw Problem("补发进度或原单不符") }
+                first.checkpoint("verified",value:"ok")
+                try await finish(batch.filter(\.interrupt),round:round)
+            } else {
+                try await finish(batch,round:round)
             }
             let saved = try progress()
             let reminders = saved.chains.compactMap { saved.reminder(for:$0.current,connected:true,archived:false) }

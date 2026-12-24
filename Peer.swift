@@ -582,6 +582,9 @@ struct RuntimeInfo: Encodable, Equatable {
         server.newConnectionHandler = { [weak self, weak server] conn in
             DispatchQueue.main.async { [weak self, weak server] in
                 guard let self, let server, self.listener === server, self.link == nil else { conn.cancel(); return }
+#if PAIR_ACCEPTANCE
+                if self.holdTestReconnect { conn.cancel(); return }
+#endif
                 self.connect(conn, host: true)
             }
         }
@@ -831,6 +834,8 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
 #if PAIR_ACCEPTANCE
+    // Keep just this test listener unavailable until the other members finish.
+    var holdTestReconnect = false
     // Only the standalone test executable exchanges checkpoints. They carry no commands.
     private(set) var checkpoints = [String:String]()
     var usesLAN: Bool {
