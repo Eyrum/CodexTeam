@@ -70,6 +70,7 @@ func testTeamReceipts() throws {
     reject("oversized file")
     try files.removeItem(at:all[2])
     reject("missing member")
+    require((try? PairReceipt.verify(in:root)) == nil,"two team receipts used as a pair")
     let link = root.appendingPathComponent("private.json")
     let target = root.appendingPathComponent("member.data")
     try original[2].write(to:target)

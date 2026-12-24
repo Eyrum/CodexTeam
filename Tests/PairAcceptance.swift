@@ -16,7 +16,10 @@ struct SessionKey: DeviceKeyStore {
     private let mode: String
     private let topic: Topic
     private let box: URL
+    private let receipts: URL
     private let bootTag: String
+    private var distinctBoots = [Int]()
+    private var points = [PairReceipt.Point]()
     private let repo = "fixture/inbox"
     private let start = ProcessInfo.processInfo.systemUptime
     private var ids: [UUID] = []
@@ -28,9 +31,11 @@ struct SessionKey: DeviceKeyStore {
     static func main() async {
         do {
             let args = CommandLine.arguments
-            if args.dropFirst().first == "verify-team" {
+            if let action = args.dropFirst().first, ["verify-team","verify-pair"].contains(action) {
                 guard args.count == 3, !args[2].isEmpty else { throw Problem("待验 · 请指定本轮记录目录") }
-                print(try TeamReceipt.verify(in:URL(fileURLWithPath:args[2],isDirectory:true)))
+                let folder = URL(fileURLWithPath:args[2],isDirectory:true)
+                if action == "verify-pair" { print(try PairReceipt.verify(in:folder)) }
+                else { print(try TeamReceipt.verify(in:folder)) }
                 return
             }
             if let role = CommandLine.arguments.dropFirst().first, ["coordinator","member"].contains(role) {
@@ -49,13 +54,15 @@ struct SessionKey: DeviceKeyStore {
 
     private init() throws {
         let args = CommandLine.arguments
-        guard args.count == 4, ["host","join"].contains(args[1]), ["local","bonjour","lan"].contains(args[2]),
+        guard let output = ProcessInfo.processInfo.environment["PAIR_RECEIPTS"], !output.isEmpty,
+              args.count == 4, ["host","join"].contains(args[1]), ["local","bonjour","lan"].contains(args[2]),
               let line = readLine(), let key = Data(base64Encoded:line), key.count == 32 else {
             throw Problem("验收参数或临时配对码无效")
         }
         host = args[1] == "host"
         mode = args[2]
         box = URL(fileURLWithPath:args[3],isDirectory:true)
+        receipts = URL(fileURLWithPath:output,isDirectory:true)
         topic = try Topic("CodexTeam","inbox-" + AppVersion.build)
         let path = box.appendingPathComponent(UUID().uuidString + ".sqlite")
         peer = Peer(store:SessionKey(data:key),historyURL:path,quota:ModelQuota(limit:0))
@@ -113,6 +120,10 @@ struct SessionKey: DeviceKeyStore {
         }
         let other = try await exchange(label,bootTag)
         guard Data(base64Encoded:other)?.count == 32 else { throw Problem("无法核对对端系统") }
+        if !distinctBoots.isEmpty, peer.checkpoints["首次连接"] != other {
+            throw Problem("重连后对端启动会话变化")
+        }
+        distinctBoots.append(other == bootTag ? 1 : 2)
         let distinctLAN = other != bootTag && Self.native && peer.usesLAN
         if mode == "lan" {
             guard distinctLAN else { throw Problem("双机验收要求不同的启动会话、非虚拟机和非回环的局域网连接") }
@@ -191,11 +202,15 @@ struct SessionKey: DeviceKeyStore {
         return Data(SHA256.hash(data:data)).base64EncodedString()
     }
 
-    private func check(_ label: String, _ state: DevJob.State, a: String? = nil, b: String? = nil,
-                       phase: String? = nil, requested: Bool = false, accepted: Bool = false,
-                       closed: Bool = false, recovered: Bool = false, reviews: Int = 0, responses: Int = 0) async throws {
+    private func check(_ label: String) async throws {
         stage = label
-        let expected = host ? a : b
+        guard PairReceipt.steps.indices.contains(points.count) else { throw Problem("多余的检查点") }
+        let step = PairReceipt.steps[points.count]
+        guard step.label == label, step.task == ids.count else { throw Problem("检查点顺序错误") }
+        let state = step.state, phase = step.phase, requested = step.requested
+        let reviews = step.reviews, responses = step.responses
+        let accepted = step.accepted, closed = step.closed, recovered = step.recovered
+        let expected = host ? step.a : step.b
         try await wait("状态推送和回执") {
             guard let row = peer.jobs.first else { return false }
             return row.state == state && row.progress?.phase == phase && (row.cancelRequest != nil) == requested
@@ -205,7 +220,7 @@ struct SessionKey: DeviceKeyStore {
         }
         guard let job = peer.jobs.first, peer.jobs.map(\.id) == Array(ids.reversed()),
               peer.syncConflicts.isEmpty, peer.waking == nil, !peer.busy, peer.remaining == 0,
-              job.progress?.seq == (phase == nil ? nil : (phase == "testing" ? 1 : 2)),
+              job.progress?.seq == step.seq,
               job.cancelRequest == (requested ? "无需继续" : nil),
               job.completion == (state == .completed ? "已核对原单和进度" : nil),
               job.reason == (state == .cancelled ? "确认未执行" : nil) else { throw Problem("原单、进度或结果不符") }
@@ -241,6 +256,13 @@ struct SessionKey: DeviceKeyStore {
         else { throw Problem("待办、执行状态或筛选结果不一致") }
         let value = try Self.digest(peer.jobs)
         guard try await exchange(label,value) == value else { throw Problem("两端完整结果不一致") }
+        points.append(.init(label:label,prefix:String(job.id.uuidString.prefix(8)),incoming:job.incoming,
+                            state:job.state,seq:job.progress?.seq,needsReview:all.first?["execution"] == "needs_review",
+                            accepted:job.accepted == true,
+                            review:job.prReviews?.first.map { String($0.reviewId.uuidString.prefix(8)) },
+                            reply:job.prReplies?.first.map { String($0.reviewId.uuidString.prefix(8)) },
+                            attention:all.first?["attention"],total:all.count,todo:attention.count,
+                            pending:sync.count,closed:archived.count))
         log("\(label) · \(job.id.uuidString.prefix(8)) · \(state.rawValue) · 待办 \(expected ?? "-") · 已关闭 \(archived.count)")
     }
 
@@ -258,7 +280,7 @@ struct SessionKey: DeviceKeyStore {
 
     private func checkPRReview() async throws {
         try await begin(4)
-        try await check("11a",.pending,b:"review_request")
+        try await check("11a")
         let task = ids[3].uuidString
         let original = String(repeating:"a",count:40)
         let fix = String(repeating:"b",count:40)
@@ -269,14 +291,14 @@ struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_report",["taskId":task,"prURL":"https://github.com/\(repo)/pull/1",
                                              "headSHA":original,"tests":"模拟初测"])
         }
-        try await check("11b",.submitted,a:"review_delivery")
+        try await check("11b")
         if host {
             let request = ["taskId":task,"reviewId":UUID().uuidString,"reviewedSHA":original,"text":"请补充重连测试"]
             _ = try await call("dev_request_changes",request)
             _ = try await call("dev_request_changes",request)
             guard (try? decide(.accept)) == nil else { throw Problem("未回应时不应验收") }
         }
-        try await check("12",.submitted,b:"respond_review",reviews:1)
+        try await check("12")
         if !host {
             guard let review = peer.jobs.first?.pendingPRReview else { throw Problem("未找到评审") }
             let response = ["taskId":task,"reviewId":review.reviewId.uuidString,"reviewedSHA":original,
@@ -284,26 +306,31 @@ struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_respond_review",response)
             _ = try await call("dev_respond_review",response)
         }
-        try await check("13",.submitted,a:"review_revision",reviews:1,responses:1)
+        try await check("13")
         if host {
             _ = try await call("dev_request_changes",["taskId":task,"reviewId":UUID().uuidString,
                                                       "reviewedSHA":original,"text":"旧提交"],expect:false)
             try decide(.accept)
         }
-        try await check("14a",.submitted,a:"close",accepted:true,reviews:1,responses:1)
+        try await check("14a")
         if host { try decide(.close) }
-        try await check("14b",.submitted,accepted:true,closed:true,reviews:1,responses:1)
+        try await check("14b")
     }
 
     private func run() async throws {
         try await connect()
+        // Public run ID is independent of the session key and boot comparison.
+        let proposed = UUID()
+        let remote = try await exchange("receipt-\(mode)",host ? proposed.uuidString : "ready")
+        guard let runID = host ? proposed : UUID(uuidString:remote), !host || remote == "ready"
+        else { throw Problem("缺少本轮记录编号") }
         try await begin(1)
-        try await check("01",.pending,b:"review_request")
+        try await check("01")
         if !host {
             guard let job = peer.jobs.first else { throw Problem("未找到 T1") }
             try peer.decide(job,approve:true)
         }
-        try await check("02",.approved,b:"claim")
+        try await check("02")
         let id = ids[0].uuidString
         if !host {
             let fields = ["taskId":id,"repository":repo]
@@ -311,27 +338,27 @@ struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_claim",fields,expect:false)
             _ = try await call("dev_progress",["taskId":id,"phase":"testing","message":"核对重连"])
         }
-        try await check("03",.claimed,phase:"testing")
+        try await check("03")
         requests.append("验收覆盖哪些场景？")
         if !host {
             let fields = ["taskId":id,"questionId":UUID().uuidString,"text":requests[0]]
             _ = try await call("dev_clarify",fields)
             _ = try await call("dev_clarify",fields)
         }
-        try await check("03a",.claimed,a:"answer_question",phase:"testing")
+        try await check("03a")
         replies.append("核对断线恢复")
         if host {
             guard let question = peer.jobs.first?.unanswered else { throw Problem("缺少待答问题") }
             _ = try await call("dev_answer",["taskId":id,"questionId":question.questionId.uuidString,"text":replies[0]])
         }
-        try await check("03b",.claimed,b:"review_answer",phase:"testing")
+        try await check("03b")
         requests.append("如何判断原单恢复成功？")
         if !host {
             let fields = ["taskId":id,"questionId":UUID().uuidString,"text":requests[1]]
             _ = try await call("dev_request_help",fields)
             _ = try await call("dev_request_help",fields)
         }
-        try await check("03c",.claimed,a:"respond_help",phase:"testing")
+        try await check("03c")
         replies.append("比较原任务 ID、进度序号及两端问答")
         if host {
             guard let job = peer.jobs.first, let help = job.helpToReview, let binding = peer.lifecycleBinding else {
@@ -340,42 +367,42 @@ struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_answer",["taskId":id,"questionId":help.questionId.uuidString,"text":"跳过确认"],expect:false)
             try peer.resolveHelp(job:job,binding:binding,advice:replies[1])
         }
-        try await check("03d",.claimed,b:"review_advice",phase:"testing")
+        try await check("03d")
         // Step 4 proves that a disconnect disables intake and preserves the discussion.
         if !host { peer.setIntake(.development,enabled:true,version:peer.intakeVersion) }
         try await reconnect()
-        try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true)
+        try await check("04")
         if !host {
             _ = try await call("dev_progress",["taskId":id,"phase":"waiting_approval","message":"核对完成"])
         }
-        try await check("05",.claimed,b:"review_changes",phase:"waiting_approval")
+        try await check("05")
         if !host { try decide(.complete,note:"已核对原单和进度") }
-        try await check("06",.completed,a:"review_delivery",phase:"waiting_approval")
+        try await check("06")
         if host { try decide(.accept) }
-        try await check("07a",.completed,a:"close",phase:"waiting_approval",accepted:true)
+        try await check("07a")
         if host { try decide(.close) }
-        try await check("07b",.completed,phase:"waiting_approval",accepted:true,closed:true)
+        try await check("07b")
 
         requests = []
         replies = []
         try await begin(2)
-        try await check("08a",.pending,b:"review_request")
+        try await check("08a")
         if host { try decide(.requestCancel,note:"无需继续") }
-        try await check("08b",.pending,b:"review_cancellation",requested:true)
+        try await check("08b")
         if !host { try decide(.cancel,note:"确认未执行") }
-        try await check("09a",.cancelled,a:"close",requested:true)
+        try await check("09a")
         if host { try decide(.close) }
-        try await check("09b",.cancelled,requested:true,closed:true)
+        try await check("09b")
 
         try await begin(3)
-        try await check("10a",.pending,a:"review_request")
+        try await check("10a")
         if host {
             guard let job = peer.jobs.first else { throw Problem("未找到 T3") }
             try peer.decide(job,approve:false)
         }
-        try await check("10b",.rejected,b:"close")
+        try await check("10b")
         if !host { try decide(.close) }
-        try await check("10c",.rejected,closed:true)
+        try await check("10c")
         try await checkPRReview()
 
         stage = "搜索和主题隔离"
@@ -392,7 +419,7 @@ struct SessionKey: DeviceKeyStore {
         try peer.bind(topic)
         try await wait("原主题") { peer.lifecycleBinding != nil }
         guard peer.jobs == saved else { throw Problem("重绑后原记录变化") }
-        try await check("恢复原主题",.submitted,accepted:true,closed:true,reviews:1,responses:1)
+        try await check("恢复原主题")
         if host {
             try await wait("对端最终确认") { peer.checkpoints["done"] == "ok" }
             peer.stop()
@@ -401,6 +428,8 @@ struct SessionKey: DeviceKeyStore {
             peer.checkpoint("done",value:"ok")
             try await wait("主持端主动停止") { !peer.online && !peer.trustedMode }
         }
+        stage = "保存本端脱敏记录"
+        try PairReceipt(run:runID,mode:mode,role:role,distinctBoots:distinctBoots,points:points).save(in:receipts)
         let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
         let result = mode == "lan" ? "双机局域网协议" : "本机双进程（非双机）"
         log("PASS \(result) · \(mode) · 14 步 · 全部 4 / 待办 0 / 待同步 0 / 关闭 4 · \(elapsed)s")

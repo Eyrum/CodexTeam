@@ -1,9 +1,10 @@
-import Darwin
 import Foundation
 
 // Only the standalone exercise exports these fields. Never encode DevJob,
 // transport credentials, the boot comparison, or a digest of the database.
-struct TeamReceipt: Codable {
+struct TeamReceipt: AcceptanceReceipt {
+    static let byteLimit = 4096
+
     struct Job: Codable, Equatable {
         let member: Int
         let prefix: String
@@ -35,13 +36,13 @@ struct TeamReceipt: Codable {
     let exitCheck: ExitCheck
     let summary: Summary?
 
-    private func validate() throws {
+    func validate() throws {
         guard version == AppVersion.version, build == AppVersion.build,
               ["local","bonjour","lan"].contains(mode), (2...4).contains(count), (0...count).contains(slot)
         else { throw Problem("待验 · 构建、模式或角色无效") }
         guard pending == 0, Set(jobs.map(\.prefix)).count == jobs.count,
               jobs.allSatisfy({ $0.closed && $0.accepted == ($0.state == .completed) &&
-                  $0.prefix.utf8.count == 8 && $0.prefix.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) } })
+                  Self.validPrefix($0.prefix) })
         else { throw Problem("待验 · 单号、关闭状态或回执不符") }
         if slot == 0 {
             guard let summary, summary.distinctBoots == (mode == "lan" ? count+1 : 1)
@@ -60,46 +61,13 @@ struct TeamReceipt: Codable {
         }
     }
 
-    private func encoded() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(self)
-    }
-
-    func save(in folder: URL) throws {
-        try validate()
+    var filename: String {
         let name = slot == 0 ? "coordinator" : "member-\(slot)"
-        let file = folder.appendingPathComponent("team-\(run.uuidString)-\(name).json")
-        do { try encoded().write(to:file,options:.withoutOverwriting) }
-        catch { throw Problem("待验 · 无法新建本端记录，请检查目录和权限") }
-    }
-
-    private static func read(_ file: URL) throws -> Self {
-        let invalid = Problem("待验 · 记录格式无效，请保留原始 JSON 文件")
-        let fd = open(file.path,O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw invalid }
-        let handle = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
-        defer { try? handle.close() }
-        var info = stat()
-        guard fstat(fd,&info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              (1...4096).contains(info.st_size),
-              let data = try? handle.read(upToCount:4097), data.count == info.st_size,
-              let record = try? JSONDecoder().decode(Self.self,from:data),
-              // Reject extra fields, duplicate keys and unrecognized representations.
-              try record.encoded() == data else { throw invalid }
-        try record.validate()
-        return record
+        return "team-\(run.uuidString)-\(name).json"
     }
 
     static func verify(in folder: URL) throws -> String {
-        let manager = FileManager.default
-        guard let properties = try? folder.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
-              properties.isDirectory == true, properties.isSymbolicLink == false,
-              let items = try? manager.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
-        else { throw Problem("待验 · 无法读取记录目录") }
-        let files = items.filter { $0.pathExtension.lowercased() == "json" }
-        guard (3...5).contains(files.count) else { throw Problem("待验 · 请只放入同一轮每个角色各一份的记录") }
-        let records = try files.map(read).sorted { $0.slot < $1.slot }
+        let records = try load(in:folder,count:3...5).sorted { $0.slot < $1.slot }
         let host = records[0]
         guard records.allSatisfy({ $0.run == host.run && $0.count == host.count && $0.mode == host.mode })
         else { throw Problem("待验 · 混用了不同轮次、人数或模式的记录") }
