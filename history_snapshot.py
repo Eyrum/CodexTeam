@@ -1,0 +1,159 @@
+"""Create, check or stage a local Codex Team history copy. Never replace a live store."""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+
+
+DATABASE = "events.sqlite"
+MANIFEST = "snapshot.json"
+TABLES = {
+    "e": ("s", "i", "j", "p"),
+    "development": ("s", "i", "j"),
+    "development_pending": ("s", "i", "r"),
+    "help_draft_attempt": ("s", "i", "q"),
+    "remembered_topic": ("device", "j"),
+    "member_alias": ("device", "name"),
+    "dev_plan": ("id", "j"),
+    "dev_child": ("parent", "member", "s", "i"),
+    "dev_handoff": ("previous", "successor"),
+}
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def require_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("需要本机常规文件，不能使用符号链接")
+
+
+def check_schema(db):
+    if db.execute("PRAGMA user_version").fetchone() != (1,):
+        raise ValueError("仅支持版本 1 的历史库，未转换数据")
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for name, expected in TABLES.items():
+        if name not in tables or tuple(row[1] for row in db.execute(f"PRAGMA table_info({name})")) != expected:
+            raise ValueError("历史库表结构不匹配")
+
+
+def describe(path):
+    # Only sealed, single-file copies are opened immutable. A source may have
+    # committed transactions in WAL and must always use SQLite's normal reader.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        check_schema(db)
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise ValueError("历史库完整性检查失败")
+        if db.execute("""SELECT 1 FROM development_pending p
+                         LEFT JOIN development d ON p.s=d.s AND p.i=d.i
+                         WHERE d.i IS NULL LIMIT 1""").fetchone():
+            raise ValueError("待同步记录缺少原单")
+        counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in TABLES}
+        counts["unconfirmed"] = db.execute("SELECT count(*) FROM e WHERE p=1").fetchone()[0]
+    return dict(format=1, schema=1, sha256=digest(path), counts=counts)
+
+
+def backup(source, directory):
+    require_file(source)
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        check_schema(db)
+        directory.mkdir(mode=0o700)
+        started = time.monotonic()
+
+        def progress(status, remaining, total):
+            if time.monotonic() - started > 60:
+                raise ValueError("历史库复制超时，请退出应用后再试")
+
+        # Some system SQLite builds keep an unused -shm after switching the
+        # copy out of WAL mode. Publish only the checked standalone database.
+        with tempfile.TemporaryDirectory(dir=directory) as work:
+            data = Path(work) / DATABASE
+            data.touch(mode=0o600, exist_ok=False)
+            with closing(sqlite3.connect(data)) as target:
+                db.backup(target, pages=256, progress=progress)
+                if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise ValueError("无法生成独立副本")
+            if any((Path(work) / (DATABASE + suffix)).exists() for suffix in ("-wal", "-journal")):
+                raise ValueError("临时副本仍依赖数据库日志")
+            metadata = describe(data)
+            data.rename(directory / DATABASE)
+    manifest = directory / MANIFEST
+    manifest.touch(mode=0o600, exist_ok=False)
+    manifest.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
+    return verify(directory)
+
+
+def verify(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("请指定独立的备份目录")
+    data = directory / DATABASE
+    manifest = directory / MANIFEST
+    require_file(data)
+    require_file(manifest)
+    if any((directory / (DATABASE + suffix)).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("备份含有数据库日志或共享内存文件，请重新备份")
+    if manifest.stat().st_size > 4096:
+        raise ValueError("备份清单异常")
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or metadata.get("sha256") != digest(data):
+        raise ValueError("历史库与备份清单的 SHA-256 不一致")
+    if metadata != describe(data):
+        raise ValueError("备份清单与历史库不一致")
+    return metadata
+
+
+def restore(directory, destination):
+    metadata = verify(directory)
+    destination.mkdir(mode=0o700)
+    staged = destination / (DATABASE + ".partial")
+    staged.touch(mode=0o600, exist_ok=False)
+    shutil.copyfile(directory / DATABASE, staged)
+    if describe(staged) != metadata:
+        raise ValueError("恢复检查失败，未生成可用的历史库")
+    staged.rename(destination / DATABASE)
+    return metadata
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(description="本机历史库备份与恢复演练。请先退出应用，副本含明文。")
+    commands = parser.add_subparsers(dest="action", required=True)
+    create = commands.add_parser("create", help="从指定数据库备份到新目录")
+    create.add_argument("source", type=Path)
+    create.add_argument("directory", type=Path)
+    check = commands.add_parser("verify", help="核对备份清单和数据库")
+    check.add_argument("directory", type=Path)
+    stage = commands.add_parser("restore", help="将备份还原到新目录，不替换原库")
+    stage.add_argument("directory", type=Path)
+    stage.add_argument("destination", type=Path)
+    options = parser.parse_args(args)
+    try:
+        if options.action == "create":
+            result = backup(options.source, options.directory)
+        elif options.action == "verify":
+            result = verify(options.directory)
+        else:
+            result = restore(options.directory, options.destination)
+    except FileExistsError:
+        sys.exit("未通过 · 目标已存在，请使用新的目录名")
+    except ValueError as exc:
+        sys.exit(f"未通过 · {exc}")
+    except (OSError, sqlite3.Error):
+        sys.exit("未通过 · 请检查文件权限、空间和数据库状态，勿使用未完成的副本")
+    counts = result["counts"]
+    print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
+          f" · 未确认事件 {counts['unconfirmed']} · SHA-256 {result['sha256']}")
+
+
+if __name__ == "__main__":
+    main()
