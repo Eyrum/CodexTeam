@@ -1,0 +1,79 @@
+import Foundation
+
+func testTeamReceipts() throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+    try files.createDirectory(at:root,withIntermediateDirectories:false)
+    defer { try? files.removeItem(at:root) }
+    let id = UUID()
+    let jobs = [
+        TeamReceipt.Job(member:1,prefix:"AB012345",state:.cancelled,accepted:false,closed:true),
+        TeamReceipt.Job(member:2,prefix:"BB012345",state:.completed,accepted:true,closed:true),
+        TeamReceipt.Job(member:2,prefix:"CB012345",state:.rejected,accepted:false,closed:true),
+        TeamReceipt.Job(member:1,prefix:"DB012345",state:.completed,accepted:true,closed:true)
+    ]
+    let summary = TeamReceipt.Summary(distinctBoots:1,handoff:["AB012345","CB012345","DB012345"],
+                                     beforeACK:1,afterACK:2,archived:true,departed:2,retained:[1])
+    let host = TeamReceipt(run:id,mode:"local",count:2,slot:0,jobs:jobs,pending:0,
+                           exitCheck:.replacementIsolated,summary:summary)
+    try host.save(in:root)
+    for slot in 1...2 {
+        try TeamReceipt(run:id,mode:"local",count:2,slot:slot,jobs:jobs.filter { $0.member == slot },
+                        pending:0,exitCheck:slot == 2 ? .trustRemoved : .bindingRetained,summary:nil).save(in:root)
+    }
+    require((try? host.save(in:root)) == nil,"receipt overwrite")
+    let report = try TeamReceipt.verify(in:root)
+    require(report.contains("本机回环") && report.contains("多机待验"),"receipt mode")
+    let all = try files.contentsOfDirectory(at:root,includingPropertiesForKeys:nil).sorted { $0.path < $1.path }
+    let original = try all.map { try Data(contentsOf:$0) }
+    func reject(_ label: String) {
+        do {
+            _ = try TeamReceipt.verify(in:root)
+            require(false,label)
+        } catch {
+            require(error.localizedDescription.contains("待验") && !error.localizedDescription.contains("private"),label)
+        }
+    }
+    func change(_ index: Int, _ from: String, _ to: String) throws {
+        let data = String(decoding:original[index],as:UTF8.self)
+        require(data.contains(from),"missing receipt fixture field " + from)
+        try Data(data.replacingOccurrences(of:from,with:to).utf8).write(to:all[index])
+        reject(from)
+        try original[index].write(to:all[index])
+    }
+    try change(1,id.uuidString,UUID().uuidString)
+    try change(2,"local","bonjour")
+    try change(1,AppVersion.version,"private")
+    try change(2,"\"build\":\"\(AppVersion.build)\"","\"build\":\"0\"")
+    try change(0,"\"count\":2","\"count\":9223372036854775807")
+    try change(0,"\"distinctBoots\":1","\"distinctBoots\":3")
+    for index in all.indices {
+        try Data(String(decoding:original[index],as:UTF8.self).replacingOccurrences(of:"local",with:"lan").utf8).write(to:all[index])
+    }
+    reject("relabelled loopback run")
+    for index in all.indices { try original[index].write(to:all[index]) }
+    try change(1,"AB012345","EF012345")
+    try change(0,"CB012345","AB012345")
+    try change(0,"\"beforeACK\":1","\"beforeACK\":2")
+    try change(0,"\"afterACK\":2","\"afterACK\":1")
+    try change(0,"\"archived\":true","\"archived\":false")
+    try change(0,"\"retained\":[1]","\"retained\":[2]")
+    try change(2,"trustRemoved","bindingRetained")
+    try change(1,"\"pending\":0","\"pending\":1")
+    try change(1,"\"closed\":true","\"closed\":false")
+    try change(1,"\"accepted\":true","\"accepted\":false")
+    try change(1,"\"slot\":1","\"slot\":1,\"slot\":1")
+    try change(2,"\"slot\":2","\"slot\":2,\"text\":\"private\"")
+    try original[1].write(to:all[2])
+    reject("duplicate member")
+    try Data(repeating:65,count:4097).write(to:all[2])
+    reject("oversized file")
+    try files.removeItem(at:all[2])
+    reject("missing member")
+    let link = root.appendingPathComponent("private.json")
+    let target = root.appendingPathComponent("member.data")
+    try original[2].write(to:target)
+    try files.createSymbolicLink(at:link,withDestinationURL:target)
+    reject("symbolic link")
+    print("PASS team receipts · same-run agreement, roles, handoff, ACKs, exit and redaction")
+}

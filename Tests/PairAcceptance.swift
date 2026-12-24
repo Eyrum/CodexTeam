@@ -27,6 +27,12 @@ struct SessionKey: DeviceKeyStore {
 
     static func main() async {
         do {
+            let args = CommandLine.arguments
+            if args.dropFirst().first == "verify-team" {
+                guard args.count == 3, !args[2].isEmpty else { throw Problem("待验 · 请指定本轮记录目录") }
+                print(try TeamReceipt.verify(in:URL(fileURLWithPath:args[2],isDirectory:true)))
+                return
+            }
             if let role = CommandLine.arguments.dropFirst().first, ["coordinator","member"].contains(role) {
                 try await TeamAcceptance().run()
                 return

@@ -9,11 +9,13 @@ import Foundation
     private let coordinator: Bool
     private let mode: String
     private let folder: URL
+    private let receipts: URL
     private let historyURL: URL
     private let topic: Topic
     private let repository = "fixture/team"
     private let count: Int
     private let slot: Int
+    private var distinctBoots: Int?
     private var role: String { coordinator ? "协调者" : "成员 \(slot)" }
     private var address: URL { folder.appendingPathComponent("listener-\(slot)") }
 
@@ -33,7 +35,8 @@ import Foundation
 
     init() throws {
         let args = CommandLine.arguments
-        guard args.count == 6, ["local","bonjour","lan"].contains(args[2]),
+        guard let output = ProcessInfo.processInfo.environment["TEAM_RECEIPTS"], !output.isEmpty,
+              args.count == 6, ["local","bonjour","lan"].contains(args[2]),
               let n = Int(args[4]), (2...4).contains(n), let index = Int(args[5]),
               args[1] == "coordinator" ? index == 0 : (1...n).contains(index) else {
             throw Problem("多人验收参数无效")
@@ -41,6 +44,7 @@ import Foundation
         coordinator = args[1] == "coordinator"
         mode = args[2]
         folder = URL(fileURLWithPath:args[3],isDirectory:true)
+        receipts = URL(fileURLWithPath:output,isDirectory:true)
         topic = try Topic("CodexTeam","team-" + AppVersion.build)
         count = n
         slot = index
@@ -77,7 +81,7 @@ import Foundation
         }
     }
 
-    private func connect() async throws {
+    private func connect() async throws -> UUID {
         log("\(RuntimeInfo.local.label) · \(mode) · 等待连接")
         if coordinator {
             for peer in peers {
@@ -103,9 +107,14 @@ import Foundation
         // Use one random per-run nonce for the comparison only. Pairwise
         // transport keys remain independent, including for two guests on one Mac.
         if coordinator {
+            // Public receipt ID is independent of the private boot comparison.
+            let run = UUID()
             let nonce = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
             let local = try PairAcceptance.bootTag(key:nonce)
-            for peer in peers { peer.checkpoint("run",value:nonce.base64EncodedString()) }
+            for peer in peers {
+                peer.checkpoint("receipt-\(mode)",value:run.uuidString)
+                peer.checkpoint("run",value:nonce.base64EncodedString())
+            }
             try await wait("核对所有成员") { peers.allSatisfy { $0.checkpoints["boot"] != nil } }
             var systems: Set<String> = [local]
             for peer in peers {
@@ -114,14 +123,18 @@ import Foundation
                 systems.insert(tag)
             }
             guard systems.count == (mode == "lan" ? count + 1 : 1) else { throw Problem("启动会话数量不符，不能判为多机通过") }
+            distinctBoots = systems.count
+            return run
         } else {
             let peer = peers[0]
             try await wait("核对启动会话") { peer.checkpoints["run"] != nil }
-            guard let nonce = Data(base64Encoded:peer.checkpoints["run"] ?? ""), nonce.count == 32
+            guard let run = UUID(uuidString:peer.checkpoints["receipt-\(mode)"] ?? ""),
+                  let nonce = Data(base64Encoded:peer.checkpoints["run"] ?? ""), nonce.count == 32
             else { throw Problem("缺少本次核对值") }
             peer.setIntake(.development,enabled:true,version:peer.intakeVersion)
             peer.checkpoint("slot",value:"\(count)-\(slot)")
             peer.checkpoint("boot",value:try PairAcceptance.bootTag(key:nonce))
+            return run
         }
     }
 
@@ -176,7 +189,7 @@ import Foundation
         try decide(.cancel,on:peer)
     }
 
-    private func memberRun(_ peer: Peer) async throws {
+    private func memberRun(_ peer: Peer, run: UUID) async throws {
         let mine = steps.filter { $0.member == slot }
         for (index,step) in mine.enumerated() {
             try await wait("等待本人第 \(index+1) 单") { peer.jobs.count > index && peer.pendingSync.isEmpty }
@@ -225,17 +238,22 @@ import Foundation
         try await wait("协调者结束") { !peer.online && !peer.trustedMode }
         if slot == count {
             try await peer.revokeTrust()
-            let old = try HistoryStore(url:historyURL).jobs(in:target.scope)
-            guard (try? await stores[0].load()) == nil, peer.removalImpact == nil,
-                  peer.jobs.isEmpty, try PairAcceptance.digest(old) == digest else {
+            guard (try? await stores[0].load()) == nil, peer.removalImpact == nil, peer.jobs.isEmpty else {
                 throw Problem("退出后临时信任或历史核对失败")
             }
-            log("已撤销本机临时信任 · 原分区保留 \(old.count) 单")
         }
+        let db = try HistoryStore(url:historyURL)
+        let old = try db.jobs(in:target.scope)
+        guard try PairAcceptance.digest(old) == digest else { throw Problem("断开后原分区单据变化") }
+        if slot == count { log("已撤销本机临时信任 · 原分区保留 \(old.count) 单") }
+        try TeamReceipt(run:run,mode:mode,count:count,slot:slot,
+                        jobs:old.reversed().map { .init(member:slot,job:$0) },
+                        pending:db.pendingJobs(in:target.scope).count,
+                        exitCheck:slot == count ? .trustRemoved : .bindingRetained,summary:nil).save(in:receipts)
         log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · 本人 \(mine.count) 单 · 待办 0 · 待同步 0")
     }
 
-    private func checkExit(plan: DevPlan, history: [DevPlan.Child]) async throws {
+    private func checkExit(plan: DevPlan, history: [DevPlan.Child]) async throws -> (departed: Int, retained: [Int]) {
         let leaving = peers[count-1], store = stores[count-1]
         let remaining = peers.dropLast()
         let bindings = remaining.compactMap(\.planTarget)
@@ -282,12 +300,14 @@ import Foundation
             throw Problem("退出影响其他连接或单据")
         }
         log("成员 \(count) 退出 · 其余 \(bindings.count) 条连接复核通过 · 本机模拟替换设备隔离 · 历史 \(history.count) 条")
+        return (leaving.member,bindings.map(\.member))
     }
 
-    private func coordinatorRun() async throws {
+    private func coordinatorRun(run: UUID) async throws {
         let db = try peers[0].historyStore()
         let plan = try DevPlan(title:"仅协调者可见",topic:topic)
         try db.createPlan(plan)
+        var beforeACK: Int?
         func progress() throws -> DevPlan.Progress {
             .init(children:try db.children(of:plan),conflicts:Set(peers.flatMap(\.syncConflicts)))
         }
@@ -314,6 +334,7 @@ import Foundation
                     guard peer.pendingSync[current.id] != nil else { throw Problem("缺少待确认的验收") }
                     peer.connectionLost("验收回执前中断")
                     let pending = try progress()
+                    beforeACK = pending.accepted
                     guard pending.accepted == count-1, let latest = pending.chains.first?.current,
                           latest.id == current.id, latest.pending,
                           latest.job.accepted == true else { throw Problem("断线后验收计数错误") }
@@ -403,18 +424,26 @@ import Foundation
         log("原单及接续单 · " + ids.map { String($0.uuidString.prefix(8)) }.joined(separator:" → "))
         for peer in peers { peer.checkpoint("summary",value:"ok") }
         try await wait("所有成员确认") { peers.allSatisfy { $0.checkpoints["done"] == "ok" } }
-        try await checkExit(plan:archived,history:saved.children)
+        let exit = try await checkExit(plan:archived,history:saved.children)
         for peer in peers { peer.stop() }
         try await Task.sleep(for:.seconds(1))
+        guard let beforeACK, let distinctBoots, saved.conflicts.isEmpty else { throw Problem("待验 · 缺少计数或存在冲突") }
+        let summary = TeamReceipt.Summary(distinctBoots:distinctBoots,handoff:ids.map { String($0.uuidString.prefix(8)) },
+                                          beforeACK:beforeACK,afterACK:saved.accepted,archived:archived.archived,
+                                          departed:exit.departed,retained:exit.retained)
+        try TeamReceipt(run:run,mode:mode,count:count,slot:slot,
+                        jobs:saved.children.map { .init(member:$0.member,job:$0.job) },
+                        pending:saved.children.filter(\.pending).count,
+                        exitCheck:.replacementIsolated,summary:summary).save(in:receipts)
         log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · \(mode) · \(count) 名成员 · 已验收 \(count)/\(count) · 交接 2 次 · 历史 \(count+2) · 已归档")
     }
 
     func run() async throws {
         defer { for peer in peers { peer.stop() } }
         do {
-            try await connect()
-            if coordinator { try await coordinatorRun() }
-            else { try await memberRun(peers[0]) }
+            let id = try await connect()
+            if coordinator { try await coordinatorRun(run:id) }
+            else { try await memberRun(peers[0],run:id) }
         } catch { throw Problem("[\(role)] \(error.localizedDescription)") }
     }
 }
