@@ -32,6 +32,10 @@ def call(name,tool,text=None,**fields):
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
     assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block"}
+    if tool == "dev_list":
+        schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
+        assert schema["required"] == ["projectId", "conversationId"]
+        assert set(schema["properties"]["filter"]["enum"]) == {"all", "attention", "sync", "closed"}
     print(name,tool,result,flush=True)
     return result
 def sender(name,tool,problem,expected):
@@ -194,7 +198,14 @@ with tempfile.TemporaryDirectory() as temp:
         assert request["state"]=="pending" and not request["incoming"]
         assert job("a","dev_submit",**spec,taskId=tid)==request
         assert scoped("a","dev_submit","changed",repository=repo,taskId=tid)["isError"]
-        assert len(job("b","dev_list"))==1
+        inbox=job("b","dev_list")
+        assert inbox == [dict(taskId=tid,repository=repo,direction="incoming",state="pending",attention="review_request")]
+        assert job("b","dev_list",filter="all")==job("b","dev_list",filter="attention")==inbox
+        assert job("a","dev_list",filter="attention")==[]
+        assert job("b","dev_list",filter="sync")==job("b","dev_list",filter="closed")==[]
+        assert scoped("b","dev_list",filter="typo")["isError"]
+        assert scoped("b","dev_list",filter="attention",topic="wrong")["isError"]
+        assert scoped("b","dev_status",taskId=tid,filter="all")["isError"]
         assert scoped("b","dev_claim",taskId=tid,repository=repo)["isError"]
         assert scoped("a","dev_claim",taskId=tid,repository=repo)["isError"]
         cross=job("b","dev_submit",**spec)["taskId"]
@@ -208,11 +219,19 @@ with tempfile.TemporaryDirectory() as temp:
         a,b=connect("login")
         assert job("b","dev_status",taskId=cross)["state"]=="rejected"
         assert job("a","dev_status",taskId=tid)["state"]=="approved"
+        assert job("b","dev_list",filter="attention")==[
+            dict(taskId=tid,repository=repo,direction="incoming",state="approved",attention="claim")]
+        checker = Path(__file__).resolve().parent / "Tests/check_inbox.py"
+        audit = sp.check_output([sys.executable,"-B",checker,"fixture","login"],text=True,
+                                cwd=root,env=dict(os.environ,TEAM_BOX=str(root/"b")),timeout=45)
+        assert "全部 2 · 待我处理 1 · 待同步 0 · 已关闭 0" in audit and "PASS" in audit
+        assert tid[:8] in audit and tid not in audit and spec["text"] not in audit
         with ThreadPoolExecutor(max_workers=2) as pool:
             claims=[pool.submit(scoped,"b","dev_claim",taskId=tid,repository=repo) for _ in range(2)]
             answers=[c.result() for c in claims]
             assert sum(not c["isError"] for c in answers)==1
         assert job("b","dev_status",taskId=tid)["state"]=="claimed"
+        assert job("b","dev_list",filter="attention")==[]
         assert scoped("b","dev_claim",taskId=tid,repository=repo)["isError"]
         report=dict(taskId=tid,prURL="https://github.com/org/CodexTeam/pull/1",headSHA="a"*40,tests="fixture only")
         assert scoped("a","dev_report",**report)["isError"]

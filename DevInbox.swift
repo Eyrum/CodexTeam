@@ -1,0 +1,117 @@
+import Foundation
+
+// Local, per-binding view of a job. Never persist or send these hints to the other Mac.
+struct DevInboxItem: Identifiable {
+    enum Filter: String, CaseIterable {
+        case all, attention, sync, closed
+
+        var label: String {
+            switch self {
+            case .all: "全部"
+            case .attention: "待我处理"
+            case .sync: "待同步"
+            case .closed: "已关闭"
+            }
+        }
+    }
+
+    enum Attention: String {
+        case conflict
+        case restoreBinding = "restore_binding"
+        case checkDelivery = "check_delivery"
+        case reviewRequest = "review_request"
+        case claim
+        case reviewCancellation = "review_cancellation"
+        case checkExecution = "check_execution"
+        case reviewChanges = "review_changes"
+        case reviewDelivery = "review_delivery"
+        case close
+
+        var hint: String {
+            switch self {
+            case .conflict: "状态冲突，已保留本机记录。请双方核对原单。"
+            case .restoreBinding: "请核对双方版本并恢复同一可信主题。"
+            case .checkDelivery: "请先刷新状态，确认未送达后再按原 ID 重试。"
+            case .reviewRequest: "请核对需求和仓库，决定是否批准。"
+            case .claim: "已批准，请在对应仓库的项目会话中领取。"
+            case .reviewCancellation: "请核对取消请求和会话。确认取消前请先停止执行。"
+            case .checkExecution: "请核对分支、改动与会话后决定是否继续，勿重复领取。"
+            case .reviewChanges: "请审查本机改动和测试。发布需另行授权。"
+            case .reviewDelivery: "请核对交付内容和验收条件，决定是否验收。"
+            case .close: "请核对结果，确认可以关闭本单。"
+            }
+        }
+    }
+
+    enum Sync: String { case pending, conflict }
+    enum Execution: String { case needsReview = "needs_review", running = "running_local" }
+
+    let job: DevJob
+    let sync: Sync?
+    let execution: Execution?
+    let attention: Attention?
+    var id: UUID { job.id }
+
+    init(job: DevJob, sync: Sync?, execution: Execution?, waking: Bool, lifecycleReady: Bool) {
+        self.job = job
+        self.sync = sync
+        self.execution = execution
+        // A closed job may still have a conflicting result or an outstanding receipt.
+        if sync == .conflict {
+            attention = .conflict
+        } else if !lifecycleReady && job.requiresLifecycle && (job.closed != true || sync == .pending) {
+            attention = .restoreBinding
+        } else if job.closed == true {
+            attention = nil
+        } else if job.incoming {
+            if job.cancelRequest != nil && job.permits(.cancel) {
+                attention = .reviewCancellation
+            } else if waking || execution == .running {
+                attention = nil
+            } else {
+                switch job.state {
+                case .pending: attention = .reviewRequest
+                case .approved: attention = .claim
+                case .claimed where execution == .needsReview: attention = .checkExecution
+                case .claimed where job.progress?.phase == "waiting_approval": attention = .reviewChanges
+                default: attention = nil
+                }
+            }
+        } else if job.state == .sending {
+            attention = .checkDelivery
+        } else if lifecycleReady && job.permits(.accept) {
+            attention = .reviewDelivery
+        } else if lifecycleReady && job.permits(.close) {
+            attention = .close
+        } else {
+            attention = nil
+        }
+    }
+
+    func matches(_ filter: Filter) -> Bool {
+        switch filter {
+        case .all: true
+        case .attention: attention != nil
+        case .sync: sync != nil
+        case .closed: job.closed == true
+        }
+    }
+
+    func matchesSearch(_ query: String) -> Bool {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty || id.uuidString.hasPrefix(term.uppercased())
+            || job.repository.localizedCaseInsensitiveContains(term)
+    }
+
+    var summary: [String:String] {
+        var fields = ["taskId":id.uuidString, "repository":job.repository,
+                      "direction":job.incoming ? "incoming":"outgoing", "state":job.state.rawValue]
+        if job.cancelRequest != nil { fields["cancelRequested"] = "true" }
+        if job.accepted == true { fields["accepted"] = "true" }
+        if job.closed == true { fields["closed"] = "true" }
+        fields["sync"] = sync?.rawValue
+        fields["execution"] = execution?.rawValue
+        fields["attention"] = attention?.rawValue
+        return fields
+    }
+}

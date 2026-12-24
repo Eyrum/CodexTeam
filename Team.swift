@@ -249,8 +249,8 @@ struct Dashboard: View {
                 Text("Codex Team").font(.title.bold())
                 Spacer()
                 if peer.topic != nil {
-                    let count = peer.jobs.filter { $0.incoming && $0.state == .pending }.count
-                    Button(count == 0 ? "开发单" : "开发单 (\(count))") { showJobs = true }
+                    let count = peer.inbox.filter { $0.matches(.attention) }.count
+                    Button(count == 0 ? "开发单" : "开发单 · 待我处理 \(count)") { showJobs = true }
                         .disabled(peer.invites.pending)
                 }
                 Button("复制 MCP 配置") { copyConfig() }

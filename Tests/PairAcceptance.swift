@@ -1,0 +1,298 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+// This executable uses a separate, temporary trust domain. No application keychain or MCP inbox.
+private struct SessionKey: DeviceKeyStore {
+    let data: Data
+    func load() async throws -> Data { data }
+    func save(_ key: Data) async throws { throw Problem("验收禁止保存设备密钥") }
+    func remove() async throws { throw Problem("验收禁止撤销设备信任") }
+}
+
+@main @MainActor final class PairAcceptance {
+    private let peer: Peer
+    private let host: Bool
+    private let mode: String
+    private let topic: Topic
+    private let box: URL
+    private let bootTag: String
+    private let repo = "fixture/inbox"
+    private let start = ProcessInfo.processInfo.systemUptime
+    private var ids: [UUID] = []
+    private var stage = "启动"
+    private var role: String { host ? "A" : "B" }
+
+    static func main() async {
+        do {
+            let runner = try PairAcceptance()
+            defer { runner.peer.stop() }
+            do { try await runner.run() }
+            catch { throw Problem("[\(runner.role)] \(runner.stage) · \(error.localizedDescription)") }
+        } catch {
+            FileHandle.standardError.write(Data("FAIL \(error.localizedDescription)\n".utf8))
+            exit(1)
+        }
+    }
+
+    private init() throws {
+        let args = CommandLine.arguments
+        guard args.count == 4, ["host","join"].contains(args[1]), ["local","bonjour","lan"].contains(args[2]),
+              let line = readLine(), let key = Data(base64Encoded:line), key.count == 32 else {
+            throw Problem("验收参数或临时配对码无效")
+        }
+        host = args[1] == "host"
+        mode = args[2]
+        box = URL(fileURLWithPath:args[3],isDirectory:true)
+        topic = try Topic("CodexTeam","inbox-15")
+        let path = box.appendingPathComponent(UUID().uuidString + ".sqlite")
+        peer = Peer(store:SessionKey(data:key),historyURL:path)
+        peer.testing = mode == "local"
+        peer.remaining = 0
+        // A boot-scoped, per-run comparison only. Do not share network addresses or hardware IDs.
+        var boot = [CChar](repeating:0,count:128)
+        var length = boot.count
+        guard sysctlbyname("kern.bootsessionuuid",&boot,&length,nil,0) == 0,
+              let uuid = UUID(uuidString:String(decoding:boot.prefix(while: { $0 != 0 }).map { UInt8(bitPattern:$0) },as:UTF8.self))
+        else { throw Problem("无法区分两端系统启动会话") }
+        bootTag = Data(HMAC<SHA256>.authenticationCode(for:Data(uuid.uuidString.utf8),
+                                                     using:SymmetricKey(data:key))).base64EncodedString()
+    }
+
+    private func log(_ message: String) {
+        print("[\(role)] \(message)")
+        fflush(nil)
+    }
+
+    private func wait(_ label: String, seconds: Double = 15, until condition: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while !condition() {
+            guard peer.syncConflicts.isEmpty else { throw Problem("同步冲突 · " + label) }
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                throw Problem("等待超时 · " + label + " · " + peer.status)
+            }
+            peer.tick()
+            try await Task.sleep(for:.milliseconds(40))
+        }
+    }
+
+    // B signals after checking its local state. A replies only after its own checks have finished.
+    private func exchange(_ name: String, _ value: String) async throws -> String {
+        if !host { peer.checkpoint(name,value:value) }
+        try await wait("对端核对 " + name) { peer.checkpoints[name] != nil }
+        guard let remote = peer.checkpoints[name] else { throw Problem("缺少对端核对结果") }
+        if host { peer.checkpoint(name,value:value) }
+        return remote
+    }
+
+    private func verifyConnection(_ label: String) async throws {
+        guard peer.trustedMode, peer.remoteInfo == RuntimeInfo.local, peer.canRetry,
+              peer.lifecycleBinding != nil, !peer.allow, peer.waking == nil else {
+            throw Problem("连接能力、构建、主题或接单状态不符")
+        }
+        let other = try await exchange(label,bootTag)
+        guard Data(base64Encoded:other)?.count == 32 else { throw Problem("无法核对对端系统") }
+        var virtual: Int32 = -1
+        var size = MemoryLayout.size(ofValue:virtual)
+        let native = sysctlbyname("kern.hv_vmm_present",&virtual,&size,nil,0) == 0 && virtual == 0
+        let distinctLAN = other != bootTag && native && peer.usesLAN
+        if mode == "lan" {
+            guard distinctLAN else { throw Problem("双机验收要求不同的启动会话、非虚拟机和非回环的局域网连接") }
+        } else {
+            guard other == bootTag && !distinctLAN else { throw Problem("本机自测未能排除双机判定") }
+        }
+        log("\(label) · \(RuntimeInfo.local.label) · 可信连接 · \(mode == "lan" ? "不同系统，局域网" : "同机，排除双机通过")")
+    }
+
+    private func connect() async throws {
+        stage = "建立可信连接"
+        let address = box.appendingPathComponent("listener")
+        if host {
+            try await peer.hostTrusted(mode == "local" ? "127.0.0.1" : "0.0.0.0")
+            try await wait("启动监听") { !peer.trustedAddress.isEmpty }
+            if mode == "local" { try Data(peer.trustedAddress.utf8).write(to:address,options:.atomic) }
+        } else if mode == "local" {
+            try await wait("本机监听地址") { FileManager.default.fileExists(atPath:address.path) }
+            try await peer.joinTrusted(String(contentsOf:address,encoding:.utf8))
+        } else {
+            try await peer.findTrusted()
+        }
+        log(mode == "local" ? "等待回环连接" : "等待 Bonjour 可信连接")
+        try await wait("连接另一端",seconds:mode == "lan" ? 180 : 30) { peer.online }
+        try peer.bind(topic)
+        try await wait("确认测试主题") { peer.lifecycleBinding != nil }
+        try await verifyConnection("首次连接")
+        guard peer.jobs.isEmpty else { throw Problem("测试主题不为空") }
+    }
+
+    private func call(_ name: String, _ fields: [String:String], expect: Bool = true) async throws -> String {
+        let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+        let message = Packet(id:UUID(),kind:name,text:text,topic:topic)
+        let (ok,response) = await withCheckedContinuation { continuation in
+            peer.submit(message) { continuation.resume(returning:($0,$1)) }
+        }
+        guard ok == expect else { throw Problem(name + " 返回了非预期的执行结果") }
+        return response
+    }
+
+    private func list(_ filter: DevInboxItem.Filter) async throws -> [[String:String]] {
+        let json = try await call("dev_list",["filter":filter.rawValue])
+        return try JSONDecoder().decode([[String:String]].self,from:Data(json.utf8))
+    }
+
+    private func begin(_ number: Int) async throws {
+        stage = "发送 T\(number)"
+        let incoming = number == 3 ? host : !host
+        peer.allow = incoming
+        let subject = "T\(number) · Codex Team 只读验收"
+        guard try await exchange(stage,"ready") == "ready" else { throw Problem("对端未准备接单") }
+        if !incoming {
+            _ = try await call("dev_submit",["repository":repo,"text":subject])
+        }
+        try await wait("原单送达") { peer.jobs.count == number }
+        guard let job = peer.jobs.first, job.repository == repo, job.text == subject, job.incoming == incoming,
+              !ids.contains(job.id) else { throw Problem("开发单方向、内容或编号错误") }
+        ids.append(job.id)
+        peer.allow = false
+    }
+
+    private func decide(_ action: DevLifecycle.Action, note: String = "") throws {
+        guard let job = peer.jobs.first, let binding = peer.lifecycleBinding else { throw Problem("原单或绑定已失效") }
+        try peer.confirmLifecycle(action,job:job,binding:binding,note:note)
+    }
+
+    // Match every stored field, including the progress timestamp, except the local direction.
+    private func digest() throws -> String {
+        let normalized = try peer.jobs.map { job -> [String:Any] in
+            guard var fields = try JSONSerialization.jsonObject(with:JSONEncoder().encode(job)) as? [String:Any]
+            else { throw Problem("无法比较原单") }
+            fields.removeValue(forKey:"incoming")
+            return fields
+        }
+        let data = try JSONSerialization.data(withJSONObject:normalized,options:.sortedKeys)
+        return Data(SHA256.hash(data:data)).base64EncodedString()
+    }
+
+    private func check(_ label: String, _ state: DevJob.State, a: String? = nil, b: String? = nil,
+                       phase: String? = nil, requested: Bool = false, accepted: Bool = false,
+                       closed: Bool = false, recovered: Bool = false) async throws {
+        stage = label
+        let expected = host ? a : b
+        try await wait("状态推送和回执") {
+            guard let row = peer.jobs.first else { return false }
+            return row.state == state && row.progress?.phase == phase && (row.cancelRequest != nil) == requested
+                && (row.accepted == true) == accepted && (row.closed == true) == closed && peer.pendingSync.isEmpty
+        }
+        guard let job = peer.jobs.first, peer.jobs.map(\.id) == Array(ids.reversed()),
+              peer.syncConflicts.isEmpty, peer.waking == nil, !peer.busy, peer.remaining == 0,
+              job.progress?.seq == (phase == nil ? nil : (phase == "testing" ? 1 : 2)),
+              job.cancelRequest == (requested ? "无需继续" : nil),
+              job.completion == (state == .completed ? "已核对原单和进度" : nil),
+              job.reason == (state == .cancelled ? "确认未执行" : nil) else { throw Problem("原单、进度或结果不符") }
+        let all = try await list(.all)
+        let attention = try await list(.attention)
+        let sync = try await list(.sync)
+        let archived = try await list(.closed)
+        let closedIDs = closed ? ids : Array(ids.dropLast())
+        guard all == peer.inbox.map(\.summary),
+              all.first?["execution"] == (recovered ? "needs_review" : nil),
+              all.first?["attention"] == expected,
+              attention == (expected == nil ? [] : Array(all.prefix(1))), sync.isEmpty,
+              archived.compactMap({ $0["taskId"] }) == closedIDs.reversed().map(\.uuidString)
+        else { throw Problem("待办、执行状态或筛选结果不一致") }
+        let value = try digest()
+        guard try await exchange(label,value) == value else { throw Problem("两端完整结果不一致") }
+        log("\(label) · \(job.id.uuidString.prefix(8)) · \(state.rawValue) · 待办 \(expected ?? "-") · 已关闭 \(archived.count)")
+    }
+
+    private func reconnect() async throws {
+        stage = "中断与重连"
+        let old = peer.lifecycleBinding
+        // Only the guest severs this test session, after receiving A's validation of step 3.
+        if !host { peer.connectionLost("验收中断") }
+        try await wait("断线") { !peer.online }
+        try await wait("自动恢复",seconds:35) {
+            peer.online && peer.topic == topic && peer.lifecycleBinding != nil && peer.lifecycleBinding != old
+        }
+        try await verifyConnection("自动重连")
+    }
+
+    private func run() async throws {
+        try await connect()
+        try await begin(1)
+        try await check("01",.pending,b:"review_request")
+        if !host {
+            guard let job = peer.jobs.first else { throw Problem("未找到 T1") }
+            try peer.decide(job,approve:true)
+        }
+        try await check("02",.approved,b:"claim")
+        let id = ids[0].uuidString
+        if !host {
+            let fields = ["taskId":id,"repository":repo]
+            _ = try await call("dev_claim",fields)
+            _ = try await call("dev_claim",fields,expect:false)
+            _ = try await call("dev_progress",["taskId":id,"phase":"testing","message":"核对重连"])
+            // Start with intake on so step 4 proves that a disconnect actually disables it.
+            peer.allow = true
+        }
+        try await check("03",.claimed,phase:"testing")
+        try await reconnect()
+        try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true)
+        if !host {
+            _ = try await call("dev_progress",["taskId":id,"phase":"waiting_approval","message":"核对完成"])
+        }
+        try await check("05",.claimed,b:"review_changes",phase:"waiting_approval")
+        if !host { try decide(.complete,note:"已核对原单和进度") }
+        try await check("06",.completed,a:"review_delivery",phase:"waiting_approval")
+        if host { try decide(.accept) }
+        try await check("07a",.completed,a:"close",phase:"waiting_approval",accepted:true)
+        if host { try decide(.close) }
+        try await check("07b",.completed,phase:"waiting_approval",accepted:true,closed:true)
+
+        try await begin(2)
+        try await check("08a",.pending,b:"review_request")
+        if host { try decide(.requestCancel,note:"无需继续") }
+        try await check("08b",.pending,b:"review_cancellation",requested:true)
+        if !host { try decide(.cancel,note:"确认未执行") }
+        try await check("09a",.cancelled,a:"close",requested:true)
+        if host { try decide(.close) }
+        try await check("09b",.cancelled,requested:true,closed:true)
+
+        try await begin(3)
+        try await check("10a",.pending,a:"review_request")
+        if host {
+            guard let job = peer.jobs.first else { throw Problem("未找到 T3") }
+            try peer.decide(job,approve:false)
+        }
+        try await check("10b",.rejected,b:"close")
+        if !host { try decide(.close) }
+        try await check("10c",.rejected,closed:true)
+
+        stage = "搜索和主题隔离"
+        let saved = peer.jobs
+        guard peer.inbox.filter({ $0.matchesSearch(String(id.prefix(8)).lowercased()) }).map(\.id) == [ids[0]],
+              peer.inbox.allSatisfy({ $0.matchesSearch("FIXTURE/") }),
+              !peer.inbox.contains(where:{ $0.matchesSearch("other/project") }) else { throw Problem("搜索不匹配") }
+        try peer.bind(nil)
+        try peer.bind(Topic("CodexTeam","isolated"))
+        try await wait("空白主题") { peer.lifecycleBinding != nil }
+        _ = try await call("dev_list",[:],expect:false)
+        guard peer.jobs.isEmpty, try await exchange("empty","ok") == "ok" else { throw Problem("主题未隔离") }
+        try peer.bind(nil)
+        try peer.bind(topic)
+        try await wait("原主题") { peer.lifecycleBinding != nil }
+        guard peer.jobs == saved else { throw Problem("重绑后原记录变化") }
+        try await check("恢复原主题",.rejected,closed:true)
+        if host {
+            try await wait("对端最终确认") { peer.checkpoints["done"] == "ok" }
+            peer.stop()
+            try await Task.sleep(for:.seconds(1))
+        } else {
+            peer.checkpoint("done",value:"ok")
+            try await wait("主持端主动停止") { !peer.online && !peer.trustedMode }
+        }
+        let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
+        let result = mode == "lan" ? "双机局域网协议" : "本机双进程（非双机）"
+        log("PASS \(result) · \(mode) · 10 步 · 全部 3 / 待办 0 / 待同步 0 / 关闭 3 · \(elapsed)s")
+    }
+}

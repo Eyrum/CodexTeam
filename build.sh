@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.5.0
-suffix=-alpha.6
-build=14
+suffix=-alpha.7
+build=15
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -21,15 +21,39 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     printf '{"version":0,"roots":[{"name":"%s/bridging.modulemap","type":"file","external-contents":"%s/blank"}]}' "$maps" "$temp" > "$temp/overlay.json"
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
-flags+=(-target "$(uname -m)-apple-macos14.0" -module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
-flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift)
+flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
+flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift)
+if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--pair-kit" ]]; then
+    compile_pair_test() {
+        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/PairAcceptance.swift -o "$2"
+    }
+    if [[ "$1" == "--test-pair" ]]; then
+        compile_pair_test "$(uname -m)" "$temp/check"
+        bash Tests/run_pair.sh "$temp/check" "${2:-local}"
+        exit 0
+    fi
+    name="CodexTeam-Pair-$build"
+    kit="$temp/inbox/$name"
+    mkdir -m 700 "$temp/inbox"
+    mkdir "$kit"
+    for arch in arm64 x86_64; do compile_pair_test "$arch" "$temp/inbox/$arch"; done
+    lipo -create "$temp/inbox/arm64" "$temp/inbox/x86_64" -output "$kit/CodexTeamPair"
+    codesign --force --sign - "$kit/CodexTeamPair"
+    codesign --verify --strict --all-architectures "$kit/CodexTeamPair"
+    install -m 755 Tests/run_pair.sh "$kit/双机验收.command"
+    mkdir -p dist
+    ditto -c -k --keepParent "$kit" "dist/$name.zip"
+    echo "dist/$name.zip"
+    exit 0
+fi
+flags+=(-target "$(uname -m)-apple-macos14.0")
 if [[ "${1:-}" == "--test-wake" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeLoopback.swift -o "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check"
     exit 0
 fi
 if [[ "${1:-}" == "--test" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/main.swift -o "$temp/check"
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/main.swift -o "$temp/check"
     "$temp/check"
 fi
 if [[ "${1:-}" == "--test" || "${1:-}" == "--test-discovery" ]]; then

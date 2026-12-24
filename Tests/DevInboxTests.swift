@@ -1,0 +1,58 @@
+import Foundation
+
+func testDevInbox() throws {
+    typealias Item = DevInboxItem
+    func item(_ job: DevJob, _ sync: Item.Sync? = nil, execution: Item.Execution? = nil,
+              waking: Bool = false, ready: Bool = true) -> Item {
+        Item(job:job, sync:sync, execution:execution, waking:waking, lifecycleReady:ready)
+    }
+    let original = try DevJob(request:["repository":"org/Project", "text":"private fixture"])
+    let incoming = try original.received()
+    let approved = try incoming.changing("approve")
+    let claimed = try approved.changing("dev_claim",["repository":incoming.repository])
+    let review = try claimed.changing("dev_progress",["phase":"waiting_approval","message":"done"])
+    let sender = try original.mirroring(review)
+    let request = try sender.applying(.requestCancel,note:"changed scope")
+    let requested = try review.receivingReview(request.reviewPacket())
+    let completed = try requested.applying(.complete,note:"passed")
+    let delivered = try request.mirroring(completed.executionOnly,supportsLifecycle:true)
+    let accepted = try delivered.applying(.accept)
+    let closed = try accepted.applying(.close)
+    let rejected = try original.mirroring(incoming.changing("reject"))
+    let submitted = try original.mirroring(claimed.changing("dev_report",[
+        "prURL":"https://github.com/org/Project/pull/1","headSHA":String(repeating:"a",count:40),"tests":"ok"]))
+
+    let cases: [(Item, Item.Attention?)] = [
+        (item(original), .checkDelivery), (item(incoming), .reviewRequest),
+        (item(approved,ready:false), .claim), (item(approved,waking:true), nil),
+        (item(claimed), nil), (item(claimed,.pending), nil),
+        (item(review), .reviewChanges), (item(review,execution:.running,waking:true), nil),
+        (item(review,execution:.needsReview), .checkExecution),
+        (item(sender,execution:.needsReview), nil), (item(request), nil),
+        (item(requested,execution:.running,waking:true), .reviewCancellation),
+        (item(requested,execution:.needsReview), .reviewCancellation),
+        (item(requested,ready:false), .restoreBinding),
+        (item(completed), nil), (item(delivered), .reviewDelivery),
+        (item(submitted), .reviewDelivery), (item(submitted,ready:false), nil),
+        (item(accepted), .close), (item(rejected), .close), (item(rejected,ready:false), nil),
+        (item(closed), nil), (item(closed,.pending), nil),
+        (item(closed,.pending,ready:false), .restoreBinding),
+        (item(requested,.conflict), .conflict), (item(closed,.conflict), .conflict)
+    ]
+    for (row, expected) in cases {
+        precondition(row.attention == expected && row.summary["attention"] == expected?.rawValue)
+        precondition(row.matches(.all) && row.matches(.attention) == (expected != nil))
+        precondition(row.matches(.sync) == (row.sync != nil))
+        precondition(row.matches(.closed) == (row.job.closed == true))
+        precondition(row.summary["execution"] == row.execution?.rawValue)
+        precondition(row.summary["sync"] == row.sync?.rawValue)
+        precondition(row.matchesSearch(" \(original.id.uuidString.prefix(8).lowercased()) "))
+        precondition(row.matchesSearch("ORG/pro") && row.matchesSearch("  "))
+        precondition(!row.matchesSearch("private fixture"))
+    }
+    let summary = item(closed,.conflict).summary
+    precondition(summary == ["taskId":original.id.uuidString,"repository":"org/Project","direction":"outgoing",
+                            "state":"completed","closed":"true","accepted":"true","cancelRequested":"true",
+                            "sync":"conflict","attention":"conflict"])
+    print("Development inbox: \(cases.count) role, recovery, filter and summary checks passed")
+}

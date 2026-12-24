@@ -530,7 +530,7 @@ struct RuntimeInfo: Encodable, Equatable {
         listener = server
         status = "正在监听…"
         server.stateUpdateHandler = { [weak self, weak server] state in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak server] in
                 guard let self, let server, self.listener === server else { return }
                 switch state {
                 case .ready:
@@ -549,7 +549,7 @@ struct RuntimeInfo: Encodable, Equatable {
             }
         }
         server.newConnectionHandler = { [weak self, weak server] conn in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak server] in
                 guard let self, let server, self.listener === server, self.link == nil else { conn.cancel(); return }
                 self.connect(conn, host: true)
             }
@@ -588,7 +588,7 @@ struct RuntimeInfo: Encodable, Equatable {
         tx = 0
         rx = 0
         c.stateUpdateHandler = { [weak self, weak c] state in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak c] in
                 guard let self, let c, self.link === c else { return }
                 switch state {
                 case .ready where self.sender == nil: self.handshake(c, host: host)
@@ -606,7 +606,7 @@ struct RuntimeInfo: Encodable, Equatable {
 
     private func read(_ c: NWConnection, size: Int, then: @escaping @MainActor (Data) throws -> Void) {
         c.receive(minimumIncompleteLength: size, maximumLength: size) { [weak self, weak c] data, _, _, _ in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak c] in
                 guard let self, let c, self.link === c else { return }
                 guard let data, data.count == size else { self.connectionLost("连接已关闭"); return }
                 do { try then(data) }
@@ -796,9 +796,28 @@ struct RuntimeInfo: Encodable, Equatable {
         }
     }
 
+#if PAIR_ACCEPTANCE
+    // Only the standalone test executable exchanges checkpoints. They carry no commands.
+    private(set) var checkpoints = [String:String]()
+    var usesLAN: Bool {
+        guard let path = link?.currentPath, !path.usesInterfaceType(.loopback) else { return false }
+        return path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+    }
+
+    func checkpoint(_ name: String, value: String) {
+        send(Packet(id:UUID(), kind:"test_checkpoint", text:value, parentTaskId:name))
+    }
+#endif
+
     private func handle(_ msg: Packet) {
         let id = msg.id
         switch msg.kind {
+#if PAIR_ACCEPTANCE
+        case "test_checkpoint":
+            if let name = msg.parentTaskId, name.utf8.count < 64, msg.text.utf8.count < 256 {
+                checkpoints[name] = msg.text
+            }
+#endif
         case "dev_sync_ready", "dev_sync_bound", "dev_sync_end", "dev_sync", "dev_review", "dev_sync_ack", "dev_sync_conflict":
             receiveSync(msg)
         case "dev_offer", "dev_query", "dev_update":
@@ -899,6 +918,18 @@ struct RuntimeInfo: Encodable, Equatable {
 }
 
 extension Peer {
+    var inbox: [DevInboxItem] {
+        let running = runningJob
+        return jobs.map { job in
+            let sync: DevInboxItem.Sync? = syncConflicts.contains(job.id) ? .conflict :
+                (pendingSync[job.id] != nil ? .pending : nil)
+            let execution: DevInboxItem.Execution? = running == job.id ? .running :
+                (needsReview.contains(job.id) ? .needsReview : nil)
+            return DevInboxItem(job:job, sync:sync, execution:execution, waking:waking == job.id,
+                                lifecycleReady:lifecycleBinding != nil)
+        }
+    }
+
     private func resetSync() {
         remoteBinding = nil
         bindingID = UUID()
@@ -1038,18 +1069,10 @@ extension Peer {
         guard let topic else { throw Problem("请先绑定项目和主题") }
         let fields = try JSONDecoder().decode([String:String].self, from:Data(msg.text.utf8))
         if msg.kind == "dev_list" {
-            let list = jobs.map { job in
-                var summary = ["taskId":job.id.uuidString, "repository":job.repository,
-                               "direction":job.incoming ? "incoming":"outgoing", "state":job.state.rawValue]
-                if job.cancelRequest != nil { summary["cancelRequested"] = "true" }
-                if job.accepted == true { summary["accepted"] = "true" }
-                if job.closed == true { summary["closed"] = "true" }
-                if pendingSync[job.id] != nil { summary["sync"] = "pending" }
-                if syncConflicts.contains(job.id) { summary["sync"] = "conflict" }
-                if needsReview.contains(job.id) { summary["execution"] = "needs_review" }
-                if runningJob == job.id { summary["execution"] = "running_local" }
-                return summary
+            guard let filter = DevInboxItem.Filter(rawValue:fields["filter"] ?? "all") else {
+                throw Problem("开发单筛选须为 all、attention、sync 或 closed")
             }
+            let list = inbox.filter { $0.matches(filter) }.map(\.summary)
             reply(true,String(decoding:try JSONEncoder().encode(list),as:UTF8.self))
             return
         }

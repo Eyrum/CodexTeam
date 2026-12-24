@@ -39,6 +39,12 @@ extension InviteLoopback {
             guard success == ok else { throw Problem("lifecycle call " + name + " " + text) }
             return text
         }
+        func checkList(_ peer: Peer, _ filter: String, _ ids: [UUID], hint: String? = nil) async throws {
+            let text = try await call(peer,"dev_list",["filter":filter])
+            let list = try JSONDecoder().decode([[String:String]].self,from:Data(text.utf8))
+            precondition(list.compactMap { $0["taskId"] } == ids.map(\.uuidString))
+            precondition(list.first?["attention"] == hint)
+        }
         func claim() async throws -> UUID {
             b.allow = true
             let task = UUID()
@@ -56,6 +62,7 @@ extension InviteLoopback {
 
         try await connect()
         let task = try await claim()
+        _ = try await call(a,"dev_list",["filter":"invalid"],ok:false)
         let firstBinding = a.lifecycleBinding!
         try b.bind(nil)
         try await wait("remote unbound") { a.lifecycleBinding == nil }
@@ -66,6 +73,8 @@ extension InviteLoopback {
         let obsolete = b.jobs[0]
         _ = try await call(b,"dev_progress",["taskId":task.uuidString,"phase":"waiting_approval","message":"done"])
         try await settle()
+        try await checkList(b,"attention",[task],hint:"review_changes")
+        try await checkList(a,"attention",[])
         precondition((try? b.confirmLifecycle(.complete,job:obsolete,binding:b.lifecycleBinding!,note:"stale")) == nil)
         precondition((try? act(a,.complete,"wrong owner")) == nil)
         _ = try await call(b,"dev_complete",fields,ok:false)
@@ -78,6 +87,8 @@ extension InviteLoopback {
         precondition(stillPending)
         try act(b,.complete,"read-only checks passed")
         try await settle()
+        try await checkList(a,"attention",[task],hint:"review_delivery")
+        try await checkList(b,"attention",[])
         for peer in [a,b] {
             let job = peer.jobs[0]
             precondition(job.state == .completed && job.cancelRequest == "stop" && job.progress?.seq == 1)
@@ -86,11 +97,13 @@ extension InviteLoopback {
         precondition((try? act(a,.close)) == nil)
         try act(a,.accept)
         try await settle()
+        try await checkList(a,"attention",[task],hint:"close")
         precondition(b.jobs[0].accepted == true)
         let oldBinding = a.lifecycleBinding!
         try act(a,.close)
         let saved = a.jobs[0]
         precondition(a.pendingSync[task] != nil)
+        precondition(a.inbox[0].matches(.closed) && a.inbox[0].matches(.sync) && !a.inbox[0].matches(.attention))
         a.stop()
         try await wait("disconnect before ACK") { !b.online }
         a = Peer(store:left,historyURL:senderURL)
@@ -98,22 +111,30 @@ extension InviteLoopback {
         try await connect()
         try await settle()
         precondition(a.jobs[0] == saved && b.jobs[0].closed == true && b.jobs[0].accepted == true)
+        for peer in [a,b] {
+            try await checkList(peer,"attention",[])
+            try await checkList(peer,"sync",[])
+            try await checkList(peer,"closed",[task])
+        }
         _ = try await call(b,"dev_progress",["taskId":task.uuidString,"phase":"testing","message":"late"],ok:false)
         let detail = try await call(a,"dev_status",fields)
         let decoded = try JSONDecoder().decode(DevJob.self,from:Data(detail.utf8))
         precondition(decoded == saved)
         let list = try await call(b,"dev_list",[:])
         precondition(list.contains("closed") && list.contains("accepted"))
-        _ = try await claim()
+        let cancelled = try await claim()
         precondition((try? a.confirmLifecycle(.requestCancel,job:a.jobs[0],binding:oldBinding,note:"stale")) == nil)
         try act(a,.requestCancel,"obsolete")
         try await settle()
+        try await checkList(b,"attention",[cancelled],hint:"review_cancellation")
         precondition(b.jobs[0].state == .claimed && b.jobs[0].cancelRequest == "obsolete")
         try act(b,.cancel,"execution stopped")
         try await settle()
+        try await checkList(a,"attention",[cancelled],hint:"close")
         precondition((try? act(a,.accept)) == nil)
         try act(a,.close)
         try await settle()
+        try await checkList(b,"closed",[cancelled,task])
         for peer in [a,b] {
             precondition(peer.jobs.count == 2 && peer.jobs[0].state == .cancelled && peer.jobs[0].closed == true)
             precondition(peer.jobs[0].reason == "execution stopped" && peer.jobs[0].accepted == nil)
@@ -135,6 +156,7 @@ extension InviteLoopback {
         let blocked = try await claim()
         _ = try await call(b,"dev_block",["taskId":blocked.uuidString,"text":"blocked"])
         try await settle()
+        try await checkList(a,"attention",[blocked],hint:"close")
         precondition((try? act(a,.accept)) == nil)
         try act(a,.close)
         try await settle()

@@ -89,6 +89,8 @@ extension InviteLoopback {
         precondition(a.jobs.first { $0.id == task }?.progress == duplicate?.progress)
         precondition(!a.allow && !b.allow && b.waking == nil && b.needsReview.contains(task))
         precondition(a.needsReview.contains(task), "replayed progress does not prove execution")
+        precondition(b.inbox.count == 2 && b.inbox.allSatisfy { $0.attention == .checkExecution })
+        precondition(!a.inbox.contains { $0.matches(.attention) })
         try await drop()
         let report = ["prURL":"https://github.com/local/project/pull/1","headSHA":String(repeating:"a", count:40),"tests":"ok"]
         _ = try await call(b,"dev_report",task,report)
@@ -154,6 +156,11 @@ extension InviteLoopback {
         let remaining = try db.pendingJobs(in:scope)
         precondition(remaining[unknown.id] != nil && a.jobs.count == 2)
         precondition(remaining[task] == revision && a.jobs.first { $0.id == task } == result)
+        for peer in [a,b] {
+            let row = peer.inbox.first { $0.id == task }
+            precondition(row?.attention == .conflict && row?.sync == .conflict)
+        }
+        precondition(b.inbox.first { $0.id == unknown.id }?.attention == .conflict)
         try a.bind(topic)
         try b.bind(topic)
         a.stop()

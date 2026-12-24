@@ -8,6 +8,8 @@ struct DevelopmentPanel: View {
     @State private var request = ""
     @State private var message = ""
     @State private var waiting = false
+    @State private var filter = DevInboxItem.Filter.all
+    @State private var search = ""
 
     @State private var inspecting: UUID?
     @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
@@ -181,7 +183,11 @@ struct DevelopmentPanel: View {
             peer.submit(Packet(id:UUID(),kind:action,text:text,topic:topic)) { ok, result in
                 waiting = false
                 message = ok ? "已同步开发单状态" : result
-                if ok && action == "dev_submit" { request = "" }
+                if ok && action == "dev_submit" {
+                    request = ""
+                    filter = .all
+                    search = ""
+                }
             }
         } catch { message = error.localizedDescription }
     }
@@ -205,8 +211,26 @@ struct DevelopmentPanel: View {
                     }
                 }
             }.disabled(peer.syncConflicts.contains(job.id) || inspecting == job.id || peer.invites.pending)
-        } else if job.requiresLifecycle {
-            Text("请双方升级并恢复同一可信主题后核对本单。").foregroundStyle(.orange)
+        }
+    }
+
+    private func filters(_ items: [DevInboxItem]) -> some View {
+        HStack(spacing:12) {
+            Picker("筛选开发单",selection:$filter) {
+                ForEach(DevInboxItem.Filter.allCases,id:\.self) { option in
+                    let count = items.filter { $0.matches(option) }.count
+                    Text("\(option.label) \(count)").tag(option)
+                }
+            }.pickerStyle(.segmented).labelsHidden()
+            HStack(spacing:4) {
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField("任务 ID 前缀或仓库",text:$search).textFieldStyle(.plain)
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName:"xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除搜索")
+                }
+            }.padding(.horizontal,7).frame(width:190,height:24)
+                .background(.quaternary,in:RoundedRectangle(cornerRadius:6))
         }
     }
 
@@ -251,7 +275,9 @@ struct DevelopmentPanel: View {
     }
 
     var body: some View {
-        VStack(alignment:.leading,spacing:12) {
+        let inbox = peer.inbox
+        let visible = inbox.filter { $0.matches(filter) && $0.matchesSearch(search) }
+        return VStack(alignment:.leading,spacing:12) {
             HStack {
                 Text("开发单").font(.title2.bold())
                 Text("\(topic.projectId) / \(topic.conversationId)").foregroundStyle(.secondary).lineLimit(1)
@@ -278,10 +304,15 @@ struct DevelopmentPanel: View {
                     .lineLimit(2...4)
             } else { Text("对端需升级至 v0.3.0 后再同步开发单。") }
             Divider()
+            filters(inbox)
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:12) {
-                    if peer.jobs.isEmpty { Text("当前主题暂无开发单").foregroundStyle(.secondary) }
-                    ForEach(peer.jobs) { job in
+                    if visible.isEmpty {
+                        Text(inbox.isEmpty ? "当前主题暂无开发单" : "没有符合当前条件的开发单")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(visible) { item in
+                        let job = item.job
                         VStack(alignment:.leading,spacing:7) {
                             HStack {
                                 Text(job.incoming ? "收到" : "发出").foregroundStyle(.secondary)
@@ -291,15 +322,16 @@ struct DevelopmentPanel: View {
                                     .foregroundStyle(Color.accentColor)
                             }
                             Text(job.id.uuidString).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            if let attention = item.attention {
+                                Label(attention.hint,systemImage:attention == .conflict ? "exclamationmark.triangle" : "person.crop.circle")
+                                    .font(.callout).foregroundStyle(attention == .conflict ? Color.orange : Color.accentColor)
+                            }
                             Text(verbatim:job.text).fixedSize(horizontal:false,vertical:true)
-                            if peer.syncConflicts.contains(job.id) {
-                                Text("状态冲突，请双方核对原单。已保留本机记录。").foregroundStyle(.orange)
-                            } else if peer.pendingSync[job.id] != nil {
+                            if item.sync == .pending {
                                 Text("已保存到本机，等待对端确认。").foregroundStyle(.secondary)
                             }
-                            if peer.needsReview.contains(job.id) {
-                                Text(job.incoming ? "已恢复记录。请核对分支、改动与会话后决定是否继续，勿重复领取。" :
-                                     "已恢复记录。最近进度不能证明对端仍在执行。").font(.callout)
+                            if item.execution == .needsReview && !job.incoming {
+                                Text("已恢复记录。最近进度不能证明对端仍在执行。").font(.callout)
                             }
                             progress(job)
                             if let url = job.prURL {
@@ -347,7 +379,7 @@ struct DevelopmentPanel: View {
                 }
             }
             Text(message).foregroundStyle(.secondary).lineLimit(3).textSelection(.enabled)
-        }.textFieldStyle(.roundedBorder).padding(20).frame(width:640,height:580)
+        }.textFieldStyle(.roundedBorder).padding(20).frame(width:640,height:610)
         .sheet(item:$decision) { confirmDecision($0) }
         .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
             if let plan = wakePlan { confirm(plan) }

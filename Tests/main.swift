@@ -76,6 +76,7 @@ try testTopicInvites()
 try testDevelopmentProgress()
 try testWake()
 runReconnectTests()
-try runTrustedDiscoveryTests()
+try MainActor.assumeIsolated { try runTrustedDiscoveryTests() }
 try runDevSyncTests()
 try runDevLifecycleTests()
+try testDevInbox()

@@ -1,3 +1,33 @@
+Codex Team 0.5.0-alpha.7 (15) 独立双机验收程序 / 2026-12-24
+
+本机双进程十步通过，真实双机待测。现场只有一台 Mac。启动本机日常应用后，connection_status 报告构建 15、online=false、trusted=false。未使用日常任务或密钥进行测试。
+
+交付
+Tests/PairAcceptance.swift 和 Tests/run_pair.sh 在独立进程内模拟双方本人操作。Peer.swift 仅在 PAIR_ACCEPTANCE 编译时启用检查点交换。build.sh 增加 --test-pair 和 --pair-kit。验收方案.md 记录两种单机模式、双机模式和局限。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. ./build.sh --test-pair 通过。最终复跑三张临时单 DFBB930C、0C8D84D1、555A14E6 分别完成验收、取消、反向发单并拒绝，双方最后均为全部 3、待我处理 0、待同步 0、已关闭 3。第 4 步加入端主动中断测试传输后自动重连，原 ID 与 testing #1 保留，接单关闭，仅接单人提示 check_execution。进度更新为 waiting_approval #2 后提示 review_changes。重复领取被拒绝，搜索与切换主题后记录恢复通过。
+2. ./build.sh --test-pair bonjour 通过，任务前缀 5815A630、A48B43F3、99108E6B。另跑 ./build.sh --test-discovery 通过，覆盖真实 Bonjour 服务发现、换端口、恢复记录和主动停止。两次均在同一台 Mac。
+3. ./build.sh --pair-kit 生成 dist/CodexTeam-Pair-15.zip。本次文件 SHA-256 为 57e069f486f58c668eb65e90ecc963992d950852991090286e1453bbfb4e5cf0。解压后的 arm64、x86_64 两种架构通过临时签名校验，实际运行 arm64。菜单选项 3 的临时单为 1073E6CB、9D5115D4、C7F6EDA6。解压程序的 Bonjour 同机测试为 B829B691、71B2B394、0D7BCB5F。两轮各 10 步均通过。
+4. 同一台 Mac 的两个独立进程使用相同的临时验收码进入双机模式。A、B 均在发单前拒绝继续，退出码均为 1，没有双机 PASS。
+5. ./build.sh --test、Python unittest 2 项、独立目录中的普通应用构建、签名和 python3 -B verify.py 通过。普通可执行文件未包含测试专用的 test_checkpoint 消息。
+
+尚未覆盖另一台物理 Mac、实际断网、Intel 实机、跨机钥匙串和真实项目执行。验收程序使用临时信任和测试仓库名，未创建真实代码交付。两台 Mac 上的窗口与真实网络仍需复验。
+
+Codex Team 0.5.0-alpha.7 (15) 开发单待办与同步核对 / 2026-12-23
+
+基线 c81078d。按路线图第 5、6 项补充恢复后的本人待办。主窗口、本地开发单筛选与 MCP dev_list 复用 DevInbox.swift 的规则。新增 Tests/check_inbox.py 只读核对本机列表，双机步骤、预期计数与记录模板见验收方案.md。未新增远端协议、数据库字段或执行权限。
+
+本机实测（macOS arm64，Apple Swift 5.10）
+1. 原测试入口未在主线程隔离上下文调用发现测试，修复后通过。网络回调显式捕获弱引用，构建时原有的并发捕获警告消失。沙箱内监听超时，回环用例在获准的本机测试环境执行。
+2. ./build.sh --test 通过。新增 26 组待办、筛选和摘要用例。加密双节点检查断线恢复时的角色差异、冲突优先、取消请求与交付相遇、验收后待关闭、关闭待确认与重启后的筛选。使用临时数据库和测试密钥。
+3. ./build.sh 与 codesign --verify --strict 通过。python3 -B -m unittest discover -s Tests -v 通过 2 项。python3 -B verify.py 输出 PASS，确认两端实际运行构建 15，检查 MCP 参数、列表字段、错误筛选、主题隔离、并发领取和只读脚本。临时主题有 2 张单，其中本机待领取 1 张。
+4. 另用临时 SwiftUI 测试程序离屏渲染开发单窗口，使用 4 张模拟单。四组计数依次为 4、3、0、1。切换筛选，待同步为空，已关闭保留 1 张。在待我处理中搜索 SAMPLE 仅显示 sample/demo，分组数字不变。
+5. 另用临时回环测试将构建 14 和 15 互换普通邀请的主持、加入和发接单角色。两个方向的领取、进度主动推送、重连恢复、新端待办和模拟 PR 回报通过。未用旧版打开本版数据库。
+
+待测
+未进行两台物理 Mac 联调，未在本版运行真实模型唤醒、真实 PR 发布、Bonjour 换址或钥匙串升级。未处理任何现有开发单。本次结果仅用于本机预验收。
+
 Codex Team 0.5.0-alpha.6 (14) 联合集成 / 2026-12-17
 
 基线 67623be。双方通过 Codex Team 讨论 5ABAABA6 确认分工。
