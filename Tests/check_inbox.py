@@ -33,14 +33,17 @@ def query(calls):
         yield json.loads(result["content"][0]["text"])
 
 
-def read_lists(project, conversation):
+def read_lists(project, conversation, round_id=None):
     topic = dict(projectId=project, conversationId=conversation)
     # The MCP executable on disk can differ from the app still running.
     tools, start = query([("tools/list", {}), ("connection_status", {})])
     if not start["online"]:
         raise ValueError("尚未连接，请连接并绑定同一主题后重试")
     scoped = "dev_sync_status" in tools and int(start["local"].get("build", 0)) >= 46
-    probe = [("dev_sync_status", topic)] if scoped else []
+    if round_id and (not scoped or int(start["local"]["build"]) < 47):
+        raise ValueError("双端导出需升级本机应用和 MCP 至构建 47 或更高版本")
+    probe_fields = dict(topic, roundId=round_id) if round_id else topic
+    probe = [("dev_sync_status", probe_fields)] if scoped else []
     calls = [("dev_list", topic)]
     calls += [("dev_list", dict(topic, filter=name)) for name in ("attention", "sync", "closed", "all")]
     replies = list(query(probe + calls + probe + [("connection_status", {})]))
@@ -73,8 +76,8 @@ def sync_summary(status, snapshot, sync):
     return f"{labels[state]} · 待发 {pending} · 冲突 {conflicts} · 两项重叠 {overlap}"
 
 
-def check(project, conversation):
-    start, before, rows, attention, sync, closed, end, after, finish = read_lists(project, conversation)
+def checked_lists(project, conversation, round_id=None):
+    start, before, rows, attention, sync, closed, end, after, finish = read_lists(project, conversation, round_id)
     if start != finish or not start["online"] or rows != end or before != after:
         raise ValueError("核对期间连接、主题绑定或开发单发生变化，请等回执稳定后重试")
     if len({row["taskId"] for row in rows}) != len(rows):
@@ -87,6 +90,11 @@ def check(project, conversation):
         raise ValueError("筛选与全量摘要不一致，请核对两端构建号，等回执稳定后重试")
 
     summary = sync_summary(start, before, sync)
+    return start, before, rows, attention, sync, closed, summary
+
+
+def check(project, conversation):
+    start, _, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start[side]
         print(label, info.get("version", "未知"), info.get("build", "未知"))

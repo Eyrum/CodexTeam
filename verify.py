@@ -34,7 +34,9 @@ def call(name,tool,text=None,**fields):
     assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_sync_status","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer","dev_request_help","dev_request_changes","dev_respond_review"}
     if tool == "dev_sync_status":
         schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
-        assert set(schema["required"]) == set(schema["properties"]) == {"projectId","conversationId"}
+        assert set(schema["required"]) == {"projectId","conversationId"}
+        assert set(schema["properties"]) == {"projectId","conversationId","roundId"}
+        assert schema["properties"]["roundId"]["format"] == "uuid"
         assert not schema["additionalProperties"]
     if tool in ("dev_clarify","dev_answer","dev_request_help"):
         schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
@@ -158,6 +160,8 @@ with tempfile.TemporaryDirectory() as temp:
         assert scoped("a","dev_sync_status",topic="other")["isError"]
         assert scoped("a","dev_sync_status",filter="all")["isError"]
         snapshot = json.loads(result(scoped("a","dev_sync_status")))
+        assert scoped("a","dev_sync_status",roundId="bad")["isError"]
+        assert json.loads(result(scoped("a","dev_sync_status",roundId="12345678-1234-4567-8000-123456789ABC"))) == snapshot
         assert snapshot == dict(state="invitation",pending=0,conflicts=0,overlap=0,revision=snapshot["revision"])
         assert json.loads(result(scoped("a","dev_sync_status"))) == snapshot
         refused = scoped("a","dev_submit","普通邀请不应发送 MR",repository="codeup:demo/group/project")

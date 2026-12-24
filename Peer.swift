@@ -1511,12 +1511,25 @@ extension Peer {
                 let state: String
                 let revision: UUID
                 let pending, conflicts, overlap: Int
+                let pairTag: String?
             }
             let conflicts = syncConflicts
             let state = !trustedMode ? "invitation" : !supportsSync ? "unsupported" :
                 waitingForTopic ? "waiting" : "ready"
+            var pairTag: String?
+            if let raw = fields["roundId"] {
+                guard let round = UUID(uuidString:raw) else { throw Problem("核对轮次须为 UUID") }
+                if supportsSync, let remoteBinding, let scope {
+                    // Both sides know the two fresh binding IDs in opposite order.
+                    // Return only a per-round fingerprint, never either ID or scope.
+                    let ids = [bindingID.uuidString,remoteBinding.uuidString].sorted()
+                    let context = (["CodexTeam/inbox/1",round.uuidString,scope] + ids).joined(separator:"|")
+                    pairTag = SHA256.hash(data:Data(context.utf8)).map { String(format:"%02x",$0) }.joined()
+                }
+            }
             let status = Status(state:state,revision:inboxRevision,pending:pendingSync.count,
-                                conflicts:conflicts.count,overlap:conflicts.intersection(pendingSync.keys).count)
+                                conflicts:conflicts.count,overlap:conflicts.intersection(pendingSync.keys).count,
+                                pairTag:pairTag)
             reply(true,String(decoding:try JSONEncoder().encode(status),as:UTF8.self))
             return
         }

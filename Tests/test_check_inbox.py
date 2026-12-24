@@ -65,6 +65,24 @@ class TestInboxCheck(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "回执无效"):
                 check_inbox.read_lists("fixture", "inbox")
 
+    def test_round_only_goes_to_both_scoped_probes(self):
+        run = str(uuid4())
+        status = dict(self.status, local={"build": "47"})
+        topic = dict(projectId="fixture", conversationId="inbox")
+        header = ({"dev_sync_status"}, status)
+        replies = [self.sync, [], [], [], [], [], self.sync, status]
+        with patch.object(check_inbox, "query", side_effect=[header, replies]) as query:
+            check_inbox.read_lists("fixture", "inbox", run)
+            calls = query.call_args.args[0]
+            self.assertEqual([fields for name, fields in calls if name == "dev_sync_status"],
+                             [dict(topic, roundId=run)] * 2)
+            self.assertFalse(any("roundId" in fields for name, fields in calls if name != "dev_sync_status"))
+        old = ({"dev_sync_status"}, dict(status, local={"build": "46"}))
+        with patch.object(check_inbox, "query", side_effect=[old]) as query:
+            with self.assertRaisesRegex(ValueError, "构建 47"):
+                check_inbox.read_lists("fixture", "inbox", run)
+            self.assertEqual(query.call_count, 1)
+
     def test_both_processes_must_support_scoped_checks(self):
         for tools, build in ((set(), "46"), ({"dev_sync_status"}, "45"), ({"dev_sync_status"}, "46")):
             status = dict(self.status, local={"build": build})

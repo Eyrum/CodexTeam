@@ -5,9 +5,19 @@ extension InviteLoopback {
     // The integration variant runs the shipped MCP executable and Python
     // checker against this test's temporary inbox, never the user's app.
     private static func auditInbox(_ peer: Peer, topic: Topic, expect: String, rebind: Bool = false) async throws {
+        let args = ["Tests/check_inbox.py",topic.projectId,topic.conversationId]
+        let text = try await runInboxTool(peer,topic:topic,arguments:args,rebind:rebind,expectFailure:rebind)
+        guard text.contains(expect), text.contains("PASS 本机") == !rebind else {
+            throw Problem("收件箱核对结果异常，请先构建本版应用 · " + expect)
+        }
+        print("PASS inbox script · " + expect)
+    }
+
+    private static func runInboxTool(_ peer: Peer, topic: Topic, arguments: [String],
+                                     rebind: Bool = false, expectFailure: Bool = false) async throws -> String {
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath:"/usr/bin/env")
-        process.arguments = ["python3","-B","Tests/check_inbox.py",topic.projectId,topic.conversationId]
+        process.arguments = ["python3","-B"] + arguments
         process.standardOutput = output
         process.standardError = output
         try process.run()
@@ -32,11 +42,10 @@ extension InviteLoopback {
             try await Task.sleep(for:.milliseconds(20))
         }
         let text = String(decoding:output.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
-        guard rebound == rebind, (process.terminationStatus == 0) == !rebind,
-              text.contains(expect), text.contains("PASS 本机") == !rebind,
+        guard rebound == rebind, (process.terminationStatus == 0) == !expectFailure,
               !text.contains("fixture/project"), !peer.jobs.contains(where:{ text.contains($0.id.uuidString) })
-        else { throw Problem("收件箱核对结果异常，请先构建本版应用 · " + expect) }
-        print("PASS inbox script · " + expect)
+        else { throw Problem("收件箱脚本退出状态或脱敏异常，请先构建本版应用") }
+        return text
     }
 
     // Both providers exercise the same local replay after a reviewed fix.
@@ -122,6 +131,24 @@ extension InviteLoopback {
         func progress() throws -> DevPlan.Progress {
             .init(children:try owner.historyStore().children(of:plan),conflicts:owner.syncConflicts)
         }
+        func export(_ peer: Peer, _ side: String, _ round: String) async throws -> String {
+            let file = dir.appendingPathComponent(UUID().uuidString + ".json")
+            let args = ["Tests/compare_inbox.py","export",topic.projectId,topic.conversationId,side,round,file.path]
+            let output = try await runInboxTool(peer,topic:topic,arguments:args)
+            let json = try String(contentsOf:file,encoding:.utf8)
+            let restricted = [repo,round,topic.projectId,topic.conversationId,peer.bindingID.uuidString,scope]
+                + peer.jobs.map { $0.id.uuidString }
+            guard output.contains("已导出"), !restricted.contains(where:{ json.contains($0) })
+            else { throw Problem("交换文件包含不应导出的内容") }
+            return file.path
+        }
+        func compare(_ a: String, _ b: String, _ expected: [String] = []) async throws {
+            let args = ["Tests/compare_inbox.py","compare",a,b]
+            let text = try await runInboxTool(owner,topic:topic,arguments:args,expectFailure:!expected.isEmpty)
+            guard text.contains("两份收件箱记录一致") == expected.isEmpty,
+                  expected.allSatisfy({ text.contains($0) }) else { throw Problem("双端核对结果与原单不符") }
+            print("PASS inbox compare · " + (expected.isEmpty ? "matched" : expected.joined(separator:" / ")))
+        }
 
         try await connect()
         if audit {
@@ -164,9 +191,15 @@ extension InviteLoopback {
         try await waitFor("stale acceptance") { worker.syncConflicts == [id] && owner.syncConflicts == [id] }
         try checkSyncStatus(owner,topic:topic,state:"ready",pending:1,conflicts:1,overlap:1)
         try checkSyncStatus(worker,topic:topic,state:"ready",conflicts:1)
+        let staleRound = UUID().uuidString
+        var staleFile: String?
         if audit {
             try await auditInbox(owner,topic:topic,expect:"待发 1 · 冲突 1 · 两项重叠 1")
             try await auditInbox(worker,topic:topic,expect:"待发 0 · 冲突 1 · 两项重叠 0")
+            let a = try await export(owner,"A",staleRound)
+            let b = try await export(worker,"B",staleRound)
+            try await compare(a,b,["A 端有冲突","B 端有冲突","关闭不一致"])
+            staleFile = a
         }
         guard owner.pendingSync[id] == acceptance, owner.jobs == [accepted], worker.jobs == [result],
               worker.pendingSync.isEmpty else { throw Problem("旧决定覆盖了关闭结果") }
@@ -211,7 +244,16 @@ extension InviteLoopback {
             }
         }
         try verify()
-        if audit { try await auditInbox(owner,topic:topic,expect:"待发 0 · 冲突 0 · 两项重叠 0") }
+        if let staleFile {
+            try await auditInbox(owner,topic:topic,expect:"待发 0 · 冲突 0 · 两项重叠 0")
+            let otherBinding = try await export(worker,"B",staleRound)
+            try await compare(staleFile,otherBinding,["不同绑定"])
+            let fresh = UUID().uuidString
+            let a = try await export(owner,"A",fresh)
+            let b = try await export(worker,"B",fresh)
+            try await compare(staleFile,b,["轮次不同"])
+            try await compare(a,b)
+        }
 
         let duplicate = dir.appendingPathComponent("before-receipt")
         try runSnapshot("restore",replay,duplicate)
