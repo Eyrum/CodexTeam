@@ -48,6 +48,39 @@ def check_schema(db):
             raise ValueError("历史库表结构不匹配")
 
 
+def check_plans(db):
+    # These links have no foreign keys in version 1. A valid SQLite file can
+    # still have a missing assignment or join two unrelated pieces of work.
+    if db.execute("""SELECT 1 FROM dev_plan
+                     WHERE json_extract(j,'$.id') IS NOT id LIMIT 1""").fetchone():
+        raise ValueError("父任务与原记录不匹配")
+    if db.execute("""SELECT 1 FROM dev_child c
+                     LEFT JOIN dev_plan p ON p.id=c.parent
+                     LEFT JOIN development d ON d.s=c.s AND d.i=c.i
+                     WHERE p.id IS NULL OR d.i IS NULL OR c.member NOT BETWEEN 1 AND 4
+                        OR json_extract(d.j,'$.taskId') IS NOT c.i
+                        OR json_type(d.j,'$.incoming') IS NOT 'false' LIMIT 1""").fetchone():
+        raise ValueError("分工缺少父任务或与原开发单不匹配")
+    if db.execute("""SELECT 1 FROM dev_child GROUP BY parent,member HAVING count(DISTINCT s)>1
+                     UNION ALL
+                     SELECT 1 FROM dev_child GROUP BY parent,s HAVING count(DISTINCT member)>1
+                     LIMIT 1""").fetchone():
+        raise ValueError("分工与原成员不匹配")
+    # The coordinator inserts every successor after its predecessor. This
+    # strict order also rules out cycles without a recursive traversal.
+    if db.execute("""SELECT 1 FROM dev_handoff h
+                     LEFT JOIN dev_child a ON a.i=h.previous
+                     LEFT JOIN dev_child b ON b.i=h.successor
+                     LEFT JOIN development d ON d.s=a.s AND d.i=a.i
+                     WHERE a.i IS NULL OR b.i IS NULL OR a.parent<>b.parent
+                        OR a.rowid>=b.rowid OR a.member=b.member OR a.s=b.s
+                        OR json_type(d.j,'$.closed') IS NOT 'true'
+                        OR json_type(d.j,'$.accepted')='true'
+                        OR coalesce(json_extract(d.j,'$.state'),'') NOT IN ('blocked','cancelled','rejected')
+                     LIMIT 1""").fetchone():
+        raise ValueError("交接记录与原单或接续单不匹配")
+
+
 def describe(path):
     # Only sealed, single-file copies are opened immutable. A source may have
     # committed transactions in WAL and must always use SQLite's normal reader.
@@ -59,6 +92,7 @@ def describe(path):
                          LEFT JOIN development d ON p.s=d.s AND p.i=d.i
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
             raise ValueError("待同步记录缺少原单")
+        check_plans(db)
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in TABLES}
         counts["unconfirmed"] = db.execute("SELECT count(*) FROM e WHERE p=1").fetchone()[0]
     return dict(format=1, schema=1, sha256=digest(path), counts=counts)
@@ -152,7 +186,8 @@ def main(args=None):
         sys.exit("未通过 · 请检查文件权限、空间和数据库状态，勿使用未完成的副本")
     counts = result["counts"]
     print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
-          f" · 未确认事件 {counts['unconfirmed']} · SHA-256 {result['sha256']}")
+          f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts['dev_plan']}"
+          f" · 分工单 {counts['dev_child']} · 交接 {counts['dev_handoff']} · SHA-256 {result['sha256']}")
 
 
 if __name__ == "__main__":

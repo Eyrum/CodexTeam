@@ -48,10 +48,11 @@ struct DevPlan: Codable, Equatable, Identifiable {
         let previous: UUID?
         let successor: UUID?
 
-        var canHandOff: Bool {
-            successor == nil && !pending && job.closed == true && job.accepted != true
-                && [.cancelled,.rejected,.blocked].contains(job.state)
+        var closedWithoutDelivery: Bool {
+            job.closed == true && job.accepted != true && [.cancelled,.rejected,.blocked].contains(job.state)
         }
+
+        var canHandOff: Bool { successor == nil && !pending && closedWithoutDelivery }
 
         func matches(_ target: Target?) -> Bool {
             target?.member == member && target?.scope == scope
@@ -74,13 +75,14 @@ struct DevPlan: Codable, Equatable, Identifiable {
     }
 
     enum Reminder: Equatable {
-        case inbox(DevInboxItem.Attention), reconnect, handoff
+        case inbox(DevInboxItem.Attention), reconnect, handoff, checkHistory
 
         var hint: String {
             switch self {
             case .inbox(let attention): attention.hint
             case .reconnect: "恢复原可信连接和主题后，核对上次记录。"
             case .handoff: "本项未交付，可交接给其他成员，或保留结果后归档。"
+            case .checkHistory: "请展开交接历史，核对原单的同步状态和回执。"
             }
         }
     }
@@ -88,12 +90,13 @@ struct DevPlan: Codable, Equatable, Identifiable {
     struct Progress {
         let children: [Child]
         let conflicts: Set<UUID>
+        private let pending: Set<UUID>
+        private let unsettledHistory: Set<UUID>
         private let awaitingDelivery: Set<UUID>
         let chains: [Chain]
 
         init(children: [Child], conflicts: Set<UUID>) {
             self.children = children
-            self.conflicts = conflicts
             awaitingDelivery = Set(children.compactMap { $0.job.state == .sending ? $0.previous : nil })
             // HistoryStore validates insertion order. Independent assignments can
             // interleave even when they go to the same member.
@@ -110,12 +113,36 @@ struct DevPlan: Codable, Equatable, Identifiable {
                 }
             }
             chains = groups
+            // An acknowledged successor cannot settle a disputed predecessor.
+            // Keep each historical row's own status for locating the problem.
+            var disputed = conflicts
+            var waiting = Set(children.filter(\.pending).map(\.id))
+            var unsettled = Set<UUID>()
+            for chain in groups where !chain.history.isEmpty {
+                let id = chain.current.id
+                if chain.history.contains(where:{ conflicts.contains($0.id) }) {
+                    disputed.insert(id)
+                    unsettled.insert(id)
+                }
+                if chain.history.contains(where:\.pending) {
+                    waiting.insert(id)
+                    unsettled.insert(id)
+                }
+            }
+            self.conflicts = disputed
+            pending = waiting
+            unsettledHistory = unsettled
+        }
+
+        func canHandOff(_ child: Child) -> Bool {
+            child.canHandOff && !conflicts.contains(child.id) && !pending.contains(child.id)
         }
 
         // Hints never grant permission to act. The member's development panel
         // still checks the live binding and job before making any change.
         func reminder(for child: Child, connected: Bool, archived: Bool) -> Reminder? {
             guard !archived, child.successor == nil else { return nil }
+            if unsettledHistory.contains(child.id) { return .checkHistory }
             if conflicts.contains(child.id) { return .inbox(.conflict) }
             if child.canHandOff { return .handoff }
             if child.job.closed == true && !child.pending { return nil }
@@ -135,7 +162,7 @@ struct DevPlan: Codable, Equatable, Identifiable {
 
         func stage(_ child: Child) -> Stage {
             if conflicts.contains(child.id) { return .conflict }
-            if child.pending { return .syncing }
+            if pending.contains(child.id) { return .syncing }
             if child.successor != nil { return awaitingDelivery.contains(child.id) ? .replacing : .replaced }
             switch child.job.state {
             case .sending: return .delivery
@@ -153,10 +180,11 @@ struct DevPlan: Codable, Equatable, Identifiable {
 
         // Each handoff keeps the terminal record but replaces its share of the work.
         var total: Int { chains.count }
-        var accepted: Int { children.filter { stage($0) == .accepted }.count }
-        var awaitingReview: Int { children.filter { stage($0) == .review }.count }
+        var accepted: Int { chains.filter { stage($0.current) == .accepted }.count }
+        var awaitingReview: Int { chains.filter { stage($0.current) == .review }.count }
+        var pendingCount: Int { chains.filter { pending.contains($0.current.id) }.count }
         var exceptions: Int {
-            children.filter { [.blocked,.rejected,.cancelled,.conflict].contains(stage($0)) }.count
+            chains.filter { [.blocked,.rejected,.cancelled,.conflict].contains(stage($0.current)) }.count
         }
     }
 }

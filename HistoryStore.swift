@@ -146,12 +146,23 @@ final class HistoryStore {
         else { throw Problem("子任务与原开发单不匹配") }
         // Every successor was inserted after its predecessor. A backwards edge
         // or a detached cycle must not make a task disappear from the summary.
-        var expected = [UUID:UUID]()
+        var expected = [UUID:DevPlan.Child]()
+        var scopes = [Int:String](), members = [String:Int]()
         for child in result {
-            guard expected.removeValue(forKey:child.id) == child.previous else {
+            guard scopes[child.member,default:child.scope] == child.scope,
+                  members[child.scope,default:child.member] == child.member else {
+                throw Problem("子任务与原成员不匹配")
+            }
+            scopes[child.member] = child.scope
+            members[child.scope] = child.member
+            let prior = expected.removeValue(forKey:child.id)
+            guard prior?.id == child.previous else {
                 throw Problem("交接顺序与父任务不匹配")
             }
-            if let next = child.successor { expected[next] = child.id }
+            if let prior, !prior.closedWithoutDelivery || prior.member == child.member {
+                throw Problem("交接记录与原单不匹配")
+            }
+            if let next = child.successor { expected[next] = child }
         }
         guard expected.isEmpty else { throw Problem("交接记录与父任务不匹配") }
         return result
@@ -210,7 +221,8 @@ final class HistoryStore {
             guard source.member != target.member, source.scope != target.scope else {
                 throw Problem("请交接给其他成员")
             }
-            guard source.canHandOff, try children(of:plan).contains(source) else {
+            let progress = DevPlan.Progress(children:try children(of:plan),conflicts:[])
+            guard progress.canHandOff(source), progress.children.contains(source) else {
                 throw Problem("原单已变化或不可交接，请重新核对")
             }
         }

@@ -2,6 +2,15 @@ import CryptoKit
 import Foundation
 
 extension InviteLoopback {
+    static func runSnapshot(_ action: String, _ input: URL, _ output: URL) throws {
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath:"/usr/bin/env")
+        tool.arguments = ["python3","-B","history_snapshot.py",action,input.path,output.path]
+        try tool.run()
+        tool.waitUntilExit()
+        guard tool.terminationStatus == 0 else { throw Problem("snapshot \(action)") }
+    }
+
     // Use the same backup and restore commands as the operator. All writes to
     // application records go through Peer, never through SQL test fixtures.
     static func checkRestore() async throws {
@@ -20,14 +29,6 @@ extension InviteLoopback {
         let task = UUID(), control = UUID()
         let repo = "fixture/project"
 
-        func snapshot(_ action: String, _ input: URL, _ output: URL) throws {
-            let tool = Process()
-            tool.executableURL = URL(fileURLWithPath:"/usr/bin/env")
-            tool.arguments = ["python3","-B","history_snapshot.py",action,input.path,output.path]
-            try tool.run()
-            tool.waitUntilExit()
-            guard tool.terminationStatus == 0 else { throw Problem("snapshot \(action)") }
-        }
         func call(_ peer: Peer, _ name: String, _ id: UUID, _ args: [String:String]) async throws -> DevJob {
             let fields = args.merging(["taskId":id.uuidString]) { _,new in new }
             let packet = Packet(id:UUID(),kind:name,text:String(decoding:try JSONEncoder().encode(fields),as:UTF8.self),topic:topic)
@@ -51,7 +52,7 @@ extension InviteLoopback {
             worker.stop()
             try await wait("restore stopped") { !owner.online }
             let path = dir.appendingPathComponent(name)
-            try snapshot("restore",copy,path)
+            try runSnapshot("restore",copy,path)
             let url = path.appendingPathComponent("events.sqlite")
             let db = try HistoryStore(url:url)
             guard try db.pendingJobs(in:scope) == [task:revision] else { throw Problem("还原后待发版本改变") }
@@ -96,7 +97,7 @@ extension InviteLoopback {
               try await call(worker,"dev_progress",task,early) == first,
               try original.pendingJobs(in:scope) == [task:revision] else { throw Problem("离线进度未去重") }
         worker.stop()
-        try snapshot("create",source,copy)
+        try runSnapshot("create",source,copy)
 
         for pass in ["first","duplicate"] {
             try await resume(pass,revision:revision)

@@ -90,6 +90,61 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "表结构"):
             snapshot.backup(self.source, self.destination)
 
+    def add_handoff(self):
+        for plan in ("work", "other"):
+            self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (plan, json.dumps(dict(id=plan))))
+        for member, scope, task, state in ((1, "one", "old", "rejected"), (2, "two", "new", "completed")):
+            job = dict(taskId=task, incoming=False, closed=True, state=state, accepted=state == "completed")
+            self.db.execute("INSERT INTO development VALUES(?,?,?)", (scope, task, json.dumps(job)))
+            self.db.execute("INSERT INTO dev_child VALUES('work',?,?,?)", (member, scope, task))
+        self.db.execute("INSERT INTO dev_handoff VALUES('old','new')")
+        self.db.commit()
+
+    def test_plan_counts_and_invalid_links(self):
+        self.add_handoff()
+        counts = snapshot.backup(self.source, self.copy)["counts"]
+        self.assertEqual((counts["dev_plan"], counts["dev_child"], counts["dev_handoff"]), (2, 2, 1))
+        for sql, reason in (
+                ("DELETE FROM dev_plan WHERE id='work'", "分工"),
+                ("UPDATE dev_plan SET j='{}' WHERE id='work'", "父任务"),
+                ("DELETE FROM development WHERE i='old'", "分工"),
+                ("UPDATE development SET j='{}' WHERE i='old'", "分工"),
+                ("UPDATE dev_child SET member=5 WHERE i='old'", "分工"),
+                ("UPDATE dev_child SET member=2 WHERE i='old'", "原成员"),
+                ("DELETE FROM dev_child WHERE i='old'", "交接"),
+                ("DELETE FROM dev_child WHERE i='new'", "交接"),
+                ("UPDATE dev_child SET parent='other' WHERE i='new'", "交接"),
+                ("INSERT INTO dev_handoff VALUES('new','old')", "交接"),
+                ("UPDATE development SET j=json_remove(j,'$.closed') WHERE i='old'", "交接"),
+                ("UPDATE development SET j=json_set(j,'$.state','completed') WHERE i='old'", "交接")):
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.copy / snapshot.DATABASE)) as db:
+                db.execute(sql)
+                with self.assertRaisesRegex(ValueError, reason):
+                    snapshot.check_plans(db)
+                db.rollback()
+
+    def test_detached_handoff_stops_backup_and_restore(self):
+        self.add_handoff()
+        snapshot.backup(self.source, self.copy)
+        self.db.execute("DELETE FROM dev_child WHERE i='old'")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "交接"):
+            snapshot.backup(self.source, self.destination)
+        self.assertFalse((self.destination / snapshot.DATABASE).exists())
+        # Even a matching manifest from an older tool must pass the new link checks.
+        db_file = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(db_file)) as db:
+            db.execute("UPDATE dev_handoff SET previous='gone'")
+            db.commit()
+        manifest = self.copy / snapshot.MANIFEST
+        data = json.loads(manifest.read_text())
+        data["sha256"] = snapshot.digest(db_file)
+        manifest.write_text(json.dumps(data))
+        target = self.root / "stage"
+        with self.assertRaisesRegex(ValueError, "交接"):
+            snapshot.restore(self.copy, target)
+        self.assertFalse(target.exists())
+
     def test_altered_manifest_database_and_sidecars_rejected(self):
         saved = snapshot.backup(self.source, self.copy)
         for suffix in ("-shm", "-wal", "-journal"):

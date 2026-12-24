@@ -6,9 +6,8 @@ import SwiftUI
     @State private var store: HistoryStore?
     @State private var plans = [DevPlan]()
     @State private var selected: DevPlan?
-    @State private var children = [DevPlan.Child]()
+    @State private var progress = DevPlan.Progress(children:[],conflicts:[])
     @State private var targets = [DevPlan.Target]()
-    @State private var conflicts = Set<UUID>()
     @State private var creating = false
     @State private var confirmArchive = false
     @State private var handoff: Handoff?
@@ -51,21 +50,25 @@ import SwiftUI
         do {
             guard let store, let selected else { return }
             let current = try store.children(of:selected)
-            children = current
             targets = members.compactMap(\.planTarget)
             if let opened, opened.peer.planTarget != opened.target { self.opened = nil }
-            conflicts = Set(current.compactMap { child in
+            let conflicts = Set<UUID>(current.compactMap { child in
                 guard let peer = members.first(where:{ child.matches($0.planTarget) }),
                       peer.syncConflicts.contains(child.id) else { return nil }
                 return child.id
             })
+            progress = .init(children:current,conflicts:conflicts)
             problem = ""
-        } catch { children = []; problem = error.localizedDescription }
+        } catch {
+            progress = .init(children:[],conflicts:[])
+            handoff = nil
+            problem = error.localizedDescription
+        }
     }
 
     private func toggleArchive(_ plan: DevPlan) {
         do {
-            guard let store, conflicts.isEmpty else { throw Problem("请先核对同步冲突") }
+            guard let store, progress.conflicts.isEmpty else { throw Problem("请先核对同步冲突") }
             let updated = try store.setArchived(!plan.archived,plan:plan)
             loadPlans(select:updated)
             notice = updated.archived ? "已归档，仍可从父任务菜单查看或恢复。" : "已恢复，可以继续分派。"
@@ -97,7 +100,7 @@ import SwiftUI
         Spacer()
         Text(current.id.uuidString.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
         Button(current.archived ? "恢复归档…" : "归档…") { confirmArchive = true }
-            .disabled(!problem.isEmpty || !conflicts.isEmpty)
+            .disabled(!problem.isEmpty || !progress.conflicts.isEmpty)
             .confirmationDialog(current.archived ? "恢复父任务并允许继续分派？" : "归档父任务并停止新分派？",
                                 isPresented:$confirmArchive,titleVisibility:.visible) {
                 Button(current.archived ? "恢复" : "归档") { toggleArchive(current) }
@@ -122,7 +125,7 @@ import SwiftUI
             }
             VStack(spacing:9) {
                 ForEach(members,id:\.member) { peer in
-                    PlanMemberRow(peer:peer,plan:problem.isEmpty ? selected : nil,children:children) { result in
+                    PlanMemberRow(peer:peer,plan:problem.isEmpty ? selected : nil,children:progress.children) { result in
                         if let result { notice = result }
                         refresh()
                     }
@@ -137,7 +140,7 @@ import SwiftUI
                     Button("重新读取") { loadPlans() }
                 }
             } else if selected != nil {
-                summary(.init(children:children,conflicts:conflicts))
+                summary(progress)
             } else { Spacer() }
             if !notice.isEmpty { Text(notice).lineLimit(2).textSelection(.enabled) }
             Text("父任务和分工表仅保存在本机。成员仅收到各自的开发单，须分别批准和验收。")
@@ -163,7 +166,7 @@ import SwiftUI
         }
         .sheet(item:$handoff) { item in
             AssignmentPanel(peer:item.peer,plan:item.plan,target:item.target,source:item.source,
-                            sourceConflict:conflicts.contains(item.source.id)) { result in
+                            sourceConflict:!progress.canHandOff(item.source)) { result in
                 notice = result
                 refresh()
             }
@@ -171,10 +174,10 @@ import SwiftUI
     }
 
     @ViewBuilder private func handoffMenu(_ child: DevPlan.Child) -> some View {
-        if let selected, !selected.archived, child.canHandOff, !conflicts.contains(child.id) {
+        if let selected, !selected.archived, progress.canHandOff(child) {
             let options = targets.filter { target in
                 target.topic == selected.topic && target.member != child.member && target.scope != child.scope
-                    && !children.contains { $0.member == target.member && !$0.matches(target) }
+                    && !progress.children.contains { $0.member == target.member && !$0.matches(target) }
             }
             Menu("交接…") {
                 ForEach(options,id:\.member) { target in
@@ -236,9 +239,9 @@ import SwiftUI
         HStack {
             Text("已验收 \(progress.accepted) / \(progress.total)").font(.headline)
             ProgressView(value:Double(progress.accepted),total:Double(max(1,progress.total))).tint(.teal)
-            Text("待验收 \(progress.awaitingReview)　异常 \(progress.exceptions)").monospacedDigit()
+            Text("待验收 \(progress.awaitingReview)　待同步 \(progress.pendingCount)　异常 \(progress.exceptions)").monospacedDigit()
         }
-        if !children.isEmpty {
+        if !progress.children.isEmpty {
             HStack {
                 Picker("范围",selection:$filter) {
                     Text("全部 \(progress.total)").tag(Filter.all)
@@ -255,7 +258,7 @@ import SwiftUI
         }
         ScrollView {
             LazyVStack(alignment:.leading,spacing:10) {
-                if children.isEmpty {
+                if progress.children.isEmpty {
                     Text(selected?.archived == true ? "归档时没有子任务。" : "选择已绑定同一可信主题的成员，点「分派」添加子任务。")
                         .foregroundStyle(.secondary).padding(.vertical,20)
                 } else if visible.isEmpty {
@@ -442,7 +445,7 @@ struct AssignmentPanel: View {
             Text("只发送仓库和本张开发单。未确认送达时，在该成员的「开发单」里刷新或按原 ID 重试。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if peer.planTarget != target { Text("连接已变化，请返回并重新选择成员。").foregroundStyle(.orange) }
-            if sourceConflict { Text("原单存在同步冲突，请先核对。").foregroundStyle(.orange) }
+            if sourceConflict { Text("请先核对原单及交接历史的同步状态。").foregroundStyle(.orange) }
             if source != nil {
                 Toggle("已核对接收成员与新单内容，确认交接",isOn:$confirmed)
                     .onChange(of:repository) { _,_ in confirmed = false }

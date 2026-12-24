@@ -137,17 +137,48 @@ private func testPlanHistory(_ url: URL) throws {
     precondition(before.reminder(for:independent,connected:true,archived:true) == nil)
     let conflict = DevPlan.Progress(children:before.children,conflicts:[independent.id])
     precondition(conflict.reminder(for:independent,connected:true,archived:false) == .inbox(.conflict))
+    let disputed = DevPlan.Progress(children:before.children,conflicts:[first.id,second.id])
+    precondition(disputed.exceptions == 2 && disputed.stage(chain.current) == .conflict)
+    precondition(disputed.reminder(for:chain.current,connected:true,archived:false) == .checkHistory)
+    precondition(disputed.reminder(for:chain.current,connected:true,archived:true) == nil)
+    precondition(disputed.canHandOff(independent) && !conflict.canHandOff(independent))
+    let revision = UUID()
+    try db.saveJob(first.job,replacing:first.job,in:first.scope,pending:revision)
+    let waiting = try snapshot()
+    precondition(waiting.pendingCount == 1 && waiting.stage(chain.current) == .syncing)
+    precondition(waiting.stage(chain.history[0]) == .syncing && waiting.stage(chain.history[1]) == .replacing)
+    precondition(waiting.reminder(for:chain.current,connected:true,archived:false) == .checkHistory)
+    let cleared = try db.acknowledge(first.id,revision:revision,in:first.scope)
+    precondition(cleared)
     let claimed = try last.received().changing("approve").changing("dev_claim",["repository":last.repository])
     let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"question")
     let asking = try last.mirroring(question,supportsLifecycle:true,supportsClarification:true)
     try db.saveJob(asking,replacing:last,in:"member-1")
     let during = try snapshot()
     precondition(during.reminder(for:during.chains[0].current,connected:true,archived:false) == .inbox(.answerQuestion))
-    // A cycle must fail the read instead of silently dropping a task from progress.
-    var handle: OpaquePointer?
-    guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("无法打开测试库") }
-    defer { sqlite3_close(handle) }
-    let sql = "INSERT INTO dev_handoff VALUES('\(last.id.uuidString)','\(first.id.uuidString)')"
-    guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK, (try? snapshot()) == nil else { throw Problem("未发现循环交接") }
-    print("PASS plan history · two handoffs, lookup, reminders, restart and cycle detection")
+    // Each corrupt fixture must fail the read without dropping a task from progress.
+    var original: OpaquePointer?
+    guard sqlite3_open(url.path,&original) == SQLITE_OK else { throw Problem("无法打开测试库") }
+    defer { sqlite3_close(original) }
+    for sql in [
+        "INSERT INTO dev_handoff VALUES('\(last.id.uuidString)','\(first.id.uuidString)')",
+        "DELETE FROM development WHERE i='\(first.id.uuidString)'",
+        "DELETE FROM dev_child WHERE i='\(second.id.uuidString)'",
+        "UPDATE dev_child SET member=1 WHERE i='\(second.id.uuidString)'",
+        "UPDATE development SET j=json_remove(j,'$.closed') WHERE i='\(first.id.uuidString)'"
+    ] {
+        let copy = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        var handle: OpaquePointer?
+        guard sqlite3_open(copy.path,&handle) == SQLITE_OK else { throw Problem("无法打开测试库") }
+        defer { sqlite3_close(handle) }
+        guard let backup = sqlite3_backup_init(handle,"main",original,"main") else { throw Problem("复制测试库失败") }
+        let result = sqlite3_backup_step(backup,-1)
+        guard sqlite3_backup_finish(backup) == SQLITE_OK, result == SQLITE_DONE,
+              sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else { throw Problem("构造测试库失败") }
+        let damaged = try HistoryStore(url:copy)
+        guard (try? damaged.children(of:plan)) == nil else {
+            throw Problem("未发现损坏的交接记录")
+        }
+    }
+    print("PASS plan history · two handoffs, lookup, reminders, restart and integrity checks")
 }

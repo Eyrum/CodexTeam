@@ -52,7 +52,9 @@ extension InviteLoopback {
         precondition(owners[0].memberAlias == "前端" && workers.allSatisfy { $0.memberAlias.isEmpty })
         let targets = owners.map { $0.planTarget! }
         precondition(Set(targets.map(\.scope)).count == 4)
-        func check(_ ok: Bool) throws { if !ok { throw Problem("unexpected plan result") } }
+        func check(_ ok: Bool, line: Int = #line) throws {
+            if !ok { throw Problem("unexpected plan result at PlanLoopback.swift:\(line)") }
+        }
         func rejects(_ operation: () throws -> Void) throws {
             do { try operation() } catch { return }
             throw Problem("unsafe assignment succeeded")
@@ -264,11 +266,23 @@ extension InviteLoopback {
         try act(owners[1],.accept)
         try await settle(1)
         try act(owners[1],.close)
+        // Snapshot on the main actor before the close acknowledgement can be handled.
+        let pendingCopy = folder.appendingPathComponent("plan-pending")
+        let archivedCopy = folder.appendingPathComponent("plan-archived")
+        guard let revision = owners[1].pendingSync[replacementJob.id] else { throw Problem("缺少关闭回执的待发版本") }
+        if mode == .observe { try runSnapshot("create",url,pendingCopy) }
         try await settle(1)
         let closed = try snapshot()
         precondition(owners.allSatisfy { $0.removalImpact == .init(open:0,unsynced:0) })
         precondition(closed.total == 4 && closed.accepted == 2 && closed.children[2].job == source.job)
+        let disputed = DevPlan.Progress(children:closed.children,conflicts:[source.id])
+        guard disputed.accepted == 1 && disputed.stage(closed.children[4]) == .conflict else {
+            throw Problem("交接原单冲突仍计入验收")
+        }
+        try check(disputed.exceptions == 3 && disputed.reminder(for:closed.children[4],connected:true,archived:false) == .checkHistory)
+        try check(DevPlan.Progress(children:closed.children,conflicts:[source.id,replacementJob.id]).exceptions == 3)
         let archived = try db.setArchived(true,plan:plan)
+        if mode == .observe { try runSnapshot("create",url,archivedCopy) }
         try check(reopened.plans().contains(archived) && archived.archived)
         try blocked(archived,nil,1,"请先恢复已归档的父任务")
         let restored = try reopened.setArchived(false,plan:archived)
@@ -311,5 +325,55 @@ extension InviteLoopback {
         try check(db.children(of:another).count == 1 && db.children(of:restored) == closed.children)
         precondition(replacementWorker.jobs.count == 1 && replacementWorker.jobs[0].text == "new work")
         print("PASS local plans: 4 isolated members, offline recovery, stale draft, retry, receipt-based 1/4 and replacement")
+
+        guard mode == .observe else { return }
+        // The refused reverse offer is also kept locally as an outgoing draft.
+        let workerRecords = workers[1].jobs
+        try check(workerRecords.filter(\.incoming).count == 2)
+        try check(workerRecords.contains { $0.id == replacementJob.id && $0.closed == true })
+        owners[1].stop()
+        workers[1].stop()
+        let worker = workers[1], target = targets[1]
+        let pendingDir = folder.appendingPathComponent("restored-pending")
+        let archiveDir = folder.appendingPathComponent("restored-archive")
+        try runSnapshot("restore",pendingCopy,pendingDir)
+        try runSnapshot("restore",archivedCopy,archiveDir)
+        let pendingURL = pendingDir.appendingPathComponent("events.sqlite")
+        let pendingDB = try HistoryStore(url:pendingURL)
+        let archiveDB = try HistoryStore(url:archiveDir.appendingPathComponent("events.sqlite"))
+        let waiting = DevPlan.Progress(children:try pendingDB.children(of:plan),conflicts:[])
+        let saved = DevPlan.Progress(children:try archiveDB.children(of:archived),conflicts:[])
+        try check(pendingDB.plans().contains(plan) && pendingDB.pendingJobs(in:target.scope) == [replacementJob.id:revision])
+        try check(waiting.children.count == 5 && waiting.pendingCount == 1 && waiting.accepted == 1 && waiting.total == 4)
+        try check(waiting.stage(waiting.children[4]) == .syncing && waiting.exceptions == 2)
+        try rejects { try pendingDB.setArchived(true,plan:plan) }
+        try check(archiveDB.plans().contains(archived) && saved.children == closed.children && saved.pendingCount == 0)
+        try check(saved.accepted == 2 && saved.total == 4 && saved.exceptions == 2)
+        let chain = saved.chains.first { $0.matches(source.id.uuidString) }
+        try check(chain?.history.map(\.id) == [source.id] && chain?.current.id == replacementJob.id)
+        try rejects { try archiveDB.checkAssignment(archived,target:target,replacing:nil) }
+
+        // Replay the earlier copy to the original member, who has already seen the close.
+        let recovered = Peer(member:target.member,store:stores[1],historyURL:pendingURL)
+        recovered.testing = true
+        defer { recovered.stop() }
+        try await recovered.hostTrusted("127.0.0.1")
+        try await wait("restored plan listener") { !recovered.trustedAddress.isEmpty }
+        try await worker.joinTrusted(recovered.trustedAddress)
+        try await wait("restored plan receipt",seconds:10) {
+            recovered.tick(); worker.tick()
+            return recovered.planTarget?.scope == target.scope && worker.lifecycleBinding != nil
+                && recovered.pendingSync.isEmpty && worker.pendingSync.isEmpty
+        }
+        try check(recovered.syncConflicts.isEmpty && worker.syncConflicts.isEmpty)
+        try check(recovered.memberAlias == target.alias)
+        try check(worker.jobs == workerRecords)
+        try check(worker.historyStore().plans().isEmpty)
+        try check(pendingDB.pendingJobs(in:target.scope).isEmpty)
+        let after = DevPlan.Progress(children:try pendingDB.children(of:plan),conflicts:[])
+        try check(after.children == saved.children)
+        try check(after.pendingCount == 0 && after.accepted == 2)
+        try check(archiveDB.plans().contains(archived) && db.plans().contains(restored))
+        print("PASS plan restore · \(source.id.uuidString.prefix(8)) → \(replacementJob.id.uuidString.prefix(8)) · pending 1 → 0 · accepted 1/4 → 2/4 · archived 2/4")
     }
 }
