@@ -31,7 +31,11 @@ def call(name,tool,text=None,**fields):
     req=''.join(json.dumps(dict(jsonrpc='2.0',id=i+1,method=m,params=v))+'\n' for i,(m,v) in enumerate(seq))
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
-    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer","dev_request_help","dev_request_changes","dev_respond_review"}
+    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_sync_status","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer","dev_request_help","dev_request_changes","dev_respond_review"}
+    if tool == "dev_sync_status":
+        schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
+        assert set(schema["required"]) == set(schema["properties"]) == {"projectId","conversationId"}
+        assert not schema["additionalProperties"]
     if tool in ("dev_clarify","dev_answer","dev_request_help"):
         schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
         assert set(schema["required"]) == set(schema["properties"]) == {"projectId","conversationId","taskId","questionId","text"}
@@ -100,6 +104,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert offline["local"]["version"].split("-")[0] == bundle["CFBundleShortVersionString"]
         assert offline["local"]["build"] == bundle["CFBundleVersion"]
         assert call("a", "connection_status", text="invalid")["isError"]
+        assert call("a", "dev_sync_status", projectId="fixture", conversationId="login")["isError"]
         bad=node("bad",port,False,base64.b64encode(os.urandom(32)).decode())
         time.sleep(1.5)
         assert not select.select([a.stdout],[],[],0)[0]
@@ -149,6 +154,12 @@ with tempfile.TemporaryDirectory() as temp:
         assert result(scoped("b","conversation_history",topic="pay"))=="[]"
         close_pair()
         a,b=connect("login")
+        assert call("a","dev_sync_status")["isError"]
+        assert scoped("a","dev_sync_status",topic="other")["isError"]
+        assert scoped("a","dev_sync_status",filter="all")["isError"]
+        snapshot = json.loads(result(scoped("a","dev_sync_status")))
+        assert snapshot == dict(state="invitation",pending=0,conflicts=0,overlap=0,revision=snapshot["revision"])
+        assert json.loads(result(scoped("a","dev_sync_status"))) == snapshot
         refused = scoped("a","dev_submit","普通邀请不应发送 MR",repository="codeup:demo/group/project")
         assert refused["isError"] and "codeupMRV1" in refused["content"][0]["text"]
         assert json.loads(result(scoped("a","dev_list")))==json.loads(result(scoped("b","dev_list")))==[]
@@ -238,6 +249,8 @@ with tempfile.TemporaryDirectory() as temp:
         audit = sp.check_output([sys.executable,"-B",checker,"fixture","login"],text=True,
                                 cwd=root,env=dict(os.environ,TEAM_BOX=str(root/"b")),timeout=45)
         assert "全部 2 · 待我处理 1 · 待同步 0 · 已关闭 0" in audit and "PASS" in audit
+        assert "普通邀请，未启用可信补发" in audit and "双机仍需独立核对" in audit
+        assert job("b","dev_sync_status")["revision"] not in audit
         assert tid[:8] in audit and tid not in audit and spec["text"] not in audit
         with ThreadPoolExecutor(max_workers=2) as pool:
             claims=[pool.submit(scoped,"b","dev_claim",taskId=tid,repository=repo) for _ in range(2)]
@@ -281,6 +294,11 @@ with tempfile.TemporaryDirectory() as temp:
             assert job("a","dev_list",topic="compat")==job("b","dev_list",topic="compat")==[]
             legacy_job = job("a","dev_submit",text="兼容检查",topic="compat",repository="org/project")
             assert job("b","dev_list",topic="compat")[0]["taskId"] == legacy_job["taskId"]
+            audit = sp.check_output([sys.executable,"-B",checker,"fixture","compat"],text=True,
+                                    cwd=root,env=dict(os.environ,TEAM_BOX=str(root/"b")),timeout=45)
+            assert "旧版仅核对本机清单" in audit and "双机仍需独立核对" in audit
+            assert "双方已绑定" not in audit and legacy_job["taskId"][:8] in audit
+            print("PASS legacy inbox · local filters only",flush=True)
             print("PASS legacy 0.7: no Codeup downgrade, GitHub order delivered", flush=True)
         if os.environ.get("TEAM_V020"):
             close_pair()

@@ -2,6 +2,43 @@ import Foundation
 import CryptoKit
 
 extension InviteLoopback {
+    // The integration variant runs the shipped MCP executable and Python
+    // checker against this test's temporary inbox, never the user's app.
+    private static func auditInbox(_ peer: Peer, topic: Topic, expect: String, rebind: Bool = false) async throws {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath:"/usr/bin/env")
+        process.arguments = ["python3","-B","Tests/check_inbox.py",topic.projectId,topic.conversationId]
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        var rebound = false
+        let deadline = ProcessInfo.processInfo.systemUptime + 25
+        while process.isRunning {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw Problem("收件箱脚本超时") }
+            if rebind && !rebound {
+                // Hold each request until we can inspect it. Rebind between the
+                // first scoped probe and list, keeping the same empty inbox.
+                let files = try FileManager.default.contentsOfDirectory(at:Bridge.folder,includingPropertiesForKeys:nil)
+                if let file = files.first(where:{ ["request","scoped"].contains($0.pathExtension) }) {
+                    let request = try JSONDecoder().decode(Packet.self,from:Data(contentsOf:file))
+                    if request.kind == "dev_list" {
+                        try peer.bind(topic)
+                        rebound = true
+                    }
+                    Bridge.drain(peer)
+                }
+            } else { Bridge.drain(peer) }
+            try await Task.sleep(for:.milliseconds(20))
+        }
+        let text = String(decoding:output.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+        guard rebound == rebind, (process.terminationStatus == 0) == !rebind,
+              text.contains(expect), text.contains("PASS 本机") == !rebind,
+              !text.contains("fixture/project"), !peer.jobs.contains(where:{ text.contains($0.id.uuidString) })
+        else { throw Problem("收件箱核对结果异常，请先构建本版应用 · " + expect) }
+        print("PASS inbox script · " + expect)
+    }
+
     // Both providers exercise the same local replay after a reviewed fix.
     // This must preserve the entire history, including the initial delivery.
     static func checkDeliveryReplay(_ owner: Peer, _ worker: Peer) async throws {
@@ -22,7 +59,7 @@ extension InviteLoopback {
 
     // Capture real decisions before their ACKs. The first copy predates close,
     // the second predates the acknowledgement of an explicit replay.
-    static func checkDecisionReplay() async throws {
+    static func checkDecisionReplay(audit: Bool = false) async throws {
         try Bridge.prepare()
         let dir = Bridge.folder.appendingPathComponent("decision-replay")
         let ownerURL = dir.appendingPathComponent("owner.sqlite")
@@ -35,7 +72,8 @@ extension InviteLoopback {
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let left = TestKeyStore(key:key), right = TestKeyStore(key:key)
         let scope = topic.scope(key:key)
-        var owner = Peer(member:2,store:left,historyURL:ownerURL)
+        let member = audit ? 1 : 2
+        var owner = Peer(member:member,store:left,historyURL:ownerURL)
         var worker = Peer(store:right,historyURL:workerURL)
         defer { owner.stop(); worker.stop() }
 
@@ -49,7 +87,7 @@ extension InviteLoopback {
             if let restart {
                 owner.stop()
                 worker.stop()
-                owner = Peer(member:2,store:left,historyURL:restart)
+                owner = Peer(member:member,store:left,historyURL:restart)
                 worker = Peer(store:right,historyURL:workerURL)
             }
             owner.testing = true
@@ -58,7 +96,11 @@ extension InviteLoopback {
             try await wait("decision listener") { !owner.trustedAddress.isEmpty }
             try await worker.joinTrusted(owner.trustedAddress)
             try await waitFor("connected") { owner.online && worker.online }
-            if restart == nil { try owner.bind(topic); try worker.bind(topic) }
+            if restart == nil {
+                try owner.bind(topic)
+                if audit { try await auditInbox(owner,topic:topic,expect:"等待对方绑定同一主题") }
+                try worker.bind(topic)
+            }
             try await waitFor("binding") { owner.planTarget?.scope == scope && worker.lifecycleBinding != nil }
         }
         func settle() async throws {
@@ -82,6 +124,11 @@ extension InviteLoopback {
         }
 
         try await connect()
+        if audit {
+            try await auditInbox(owner,topic:topic,expect:"主题绑定或开发单发生变化",rebind:true)
+            try await waitFor("same topic rebound") { owner.planTarget != nil && worker.planTarget != nil }
+            try await auditInbox(owner,topic:topic,expect:"双方已绑定同一主题")
+        }
         guard let firstTarget = owner.planTarget else { throw Problem("缺少原成员") }
         try owner.historyStore().createPlan(plan)
         worker.setIntake(.development,enabled:true,version:worker.intakeVersion)
@@ -115,6 +162,12 @@ extension InviteLoopback {
         try runSnapshot("restore",early,stale)
         try await connect(stale.appendingPathComponent("events.sqlite"))
         try await waitFor("stale acceptance") { worker.syncConflicts == [id] && owner.syncConflicts == [id] }
+        try checkSyncStatus(owner,topic:topic,state:"ready",pending:1,conflicts:1,overlap:1)
+        try checkSyncStatus(worker,topic:topic,state:"ready",conflicts:1)
+        if audit {
+            try await auditInbox(owner,topic:topic,expect:"待发 1 · 冲突 1 · 两项重叠 1")
+            try await auditInbox(worker,topic:topic,expect:"待发 0 · 冲突 1 · 两项重叠 0")
+        }
         guard owner.pendingSync[id] == acceptance, owner.jobs == [accepted], worker.jobs == [result],
               worker.pendingSync.isEmpty else { throw Problem("旧决定覆盖了关闭结果") }
         guard owner.resumeNote.contains("待同步 1 单"), owner.resumeNote.contains("冲突 1 单"),
@@ -133,6 +186,7 @@ extension InviteLoopback {
               (try? owner.resendDecision(accepted,to:target)) == nil,
               (try? worker.resendDecision(result,to:reverse)) == nil else { throw Problem("连接或决定校验失效") }
         try owner.resendDecision(closed,to:target)
+        try checkSyncStatus(owner,topic:topic,state:"ready",pending:1)
         guard let revision = owner.pendingSync[id], owner.syncBlocksEdits(id),
               owner.resumeNote.contains("待同步 1 单"), !owner.resumeNote.contains("冲突"),
               (try? owner.resendDecision(closed,to:target)) == nil, owner.pendingSync[id] == revision,
@@ -144,6 +198,7 @@ extension InviteLoopback {
         try await settle()
         func verify() throws {
             for peer in [owner,worker] {
+                try checkSyncStatus(peer,topic:topic,state:"ready")
                 guard peer.resumeNote.contains("双方已绑定"), !peer.resumeNote.contains("待同步"),
                       !peer.resumeNote.contains("冲突") else { throw Problem("回执后仍显示旧待发或冲突提示") }
             }
@@ -156,6 +211,7 @@ extension InviteLoopback {
             }
         }
         try verify()
+        if audit { try await auditInbox(owner,topic:topic,expect:"待发 0 · 冲突 0 · 两项重叠 0") }
 
         let duplicate = dir.appendingPathComponent("before-receipt")
         try runSnapshot("restore",replay,duplicate)

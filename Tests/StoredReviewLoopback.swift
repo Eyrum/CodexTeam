@@ -3,6 +3,28 @@ import Foundation
 import SQLite3
 
 extension InviteLoopback {
+    // Run the same scoped read as the local MCP bridge. A status query must
+    // complete locally even when the other device has not loaded its history.
+    @discardableResult
+    static func checkSyncStatus(_ peer: Peer, topic: Topic, state: String?,
+                                pending: Int = 0, conflicts: Int = 0, overlap: Int = 0) throws -> UUID? {
+        let fields = ["projectId":topic.projectId,"conversationId":topic.conversationId]
+        let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+        let request = Packet(id:UUID(),kind:"dev_sync_status",text:text,topic:topic)
+        var response: (Bool,String)?
+        peer.submit(request) { response = ($0,$1) }
+        guard let (ok,result) = response, ok == (state != nil) else { throw Problem("同步查询范围错误") }
+        guard let state else { return nil }
+        guard let value = try JSONSerialization.jsonObject(with:Data(result.utf8)) as? [String:Any],
+              Set(value.keys) == ["state","revision","pending","conflicts","overlap"],
+              value["state"] as? String == state, value["pending"] as? Int == pending,
+              value["conflicts"] as? Int == conflicts, value["overlap"] as? Int == overlap,
+              let key = value["revision"] as? String, let revision = UUID(uuidString:key),
+              revision != peer.bindingID, revision != peer.lifecycleBinding
+        else { throw Problem("同步查询状态、计数或返回字段不符") }
+        return revision
+    }
+
     static func checkStoredReviews() async throws {
         try Bridge.prepare()
         try await checkStoredReview(codeup:false)
@@ -35,8 +57,14 @@ extension InviteLoopback {
         }
         try await connect()
         try owner.bind(topic)
+        let local = try checkSyncStatus(owner,topic:topic,state:"waiting")
+        try checkSyncStatus(worker,topic:topic,state:nil)
+        try checkSyncStatus(owner,topic:Topic("another",provider),state:nil)
         try worker.bind(topic)
         try await wait("stored binding") { owner.planTarget != nil && worker.planTarget != nil }
+        let ready = try checkSyncStatus(owner,topic:topic,state:"ready")
+        guard ready != local, try checkSyncStatus(owner,topic:topic,state:"ready") == ready
+        else { throw Problem("双方绑定标记未更新或读取时不稳定") }
         guard let target = owner.planTarget else { throw Problem("缺少原绑定") }
         owner.stop()
         worker.stop()
@@ -130,6 +158,8 @@ extension InviteLoopback {
         let damaged = try raw()
         try await connect()
         try await wait("stored restore") { !owner.resumeNote.isEmpty && worker.topic == topic }
+        try checkSyncStatus(owner,topic:topic,state:nil)
+        try checkSyncStatus(worker,topic:topic,state:"waiting")
         guard owner.resumeNote.contains("保留原库"), owner.resumeNote.contains(id.uuidString.prefix(8)),
               !owner.resumeNote.contains("private"),
               owner.topic == nil, owner.jobs.isEmpty, owner.planTarget == nil, owner.pendingSync.isEmpty,
@@ -157,6 +187,7 @@ extension InviteLoopback {
         try edit(restore)
         try owner.bind(topic)
         owner.tick()
+        try checkSyncStatus(owner,topic:topic,state:"waiting",pending:1)
         guard owner.waitingForTopic, owner.resumeNote.contains("等待对方"),
               owner.pendingSync == [id:revision], try db.pendingJobs(in:scope) == [id:revision],
               worker.topic == nil, !worker.waitingForTopic, worker.resumeNote.isEmpty
@@ -175,6 +206,7 @@ extension InviteLoopback {
             else { throw Problem("收到原回执后仍显示等待或自动开启接单") }
         }
         worker.setIntake(.review,enabled:true,version:worker.intakeVersion)
+        let previous = try checkSyncStatus(worker,topic:topic,state:"ready")
         guard worker.intake == [.review] else { throw Problem("双端就绪后不能重新开启接单") }
         if owner.member == 1 {
             owner.setIntake(.development,enabled:true,version:owner.intakeVersion)
@@ -184,6 +216,7 @@ extension InviteLoopback {
         try edit(changed)
         try rejected("重新绑定") { try owner.bind(topic) }
         try await wait("stored unbind") { worker.lifecycleBinding == nil }
+        let paused = try checkSyncStatus(worker,topic:topic,state:"waiting")
         guard worker.waitingForTopic, worker.resumeNote.contains("等待对方"),
               !worker.resumeNote.contains("保留原库"), worker.intake.isEmpty
         else { throw Problem("对方重绑失败后仍显示可同步或保留接单权限") }
@@ -196,6 +229,10 @@ extension InviteLoopback {
         try edit(restore)
         try owner.bind(topic)
         try await wait("stored peer rebound") { owner.planTarget != nil && worker.planTarget != nil }
+        let rebound = try checkSyncStatus(worker,topic:topic,state:"ready")
+        guard previous != rebound, previous != paused, paused != rebound else {
+            throw Problem("相同清单和主题重绑后未更换核对标记")
+        }
         worker.setIntake(.text,enabled:true,version:waiting)
         guard worker.intake.isEmpty, worker.resumeNote.contains("双方已绑定"),
               worker.jobs.first?.closed == true, try db.pendingJobs(in:scope).isEmpty
@@ -205,6 +242,8 @@ extension InviteLoopback {
         guard owner.resumeNote.isEmpty, worker.intake.isEmpty, worker.planTarget == nil
         else { throw Problem("主动解绑后仍显示已同步") }
         worker.stop()
+        try checkSyncStatus(worker,topic:topic,state:nil)
+        print("PASS scoped sync · \(provider) · scoped reads, waiting, pending replay, remote rebind and stop")
         guard !worker.waitingForTopic, worker.resumeNote.isEmpty else { throw Problem("断线后仍显示等待") }
         print("PASS topic readiness · \(provider) · local only, replay, blocked rebind, repair, stale intake, unbind and stop")
         print("PASS stored reviews · \(provider) · \(id.uuidString.prefix(8)) · \(cases.count) damaged copies, plan, import, binding, pending replay")

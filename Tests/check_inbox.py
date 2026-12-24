@@ -4,20 +4,20 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from uuid import UUID
 
 
 APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
 
 
-def read_lists(project, conversation):
-    topic = dict(projectId=project, conversationId=conversation)
-    calls = [("connection_status", {}), ("dev_list", topic)]
-    calls += [("dev_list", dict(topic, filter=name)) for name in ("attention", "sync", "closed", "all")]
-    calls.append(("connection_status", {}))
+def query(calls):
     requests = [dict(jsonrpc="2.0", id=0, method="initialize", params=dict(protocolVersion="2025-06-18"))]
     for index, (name, arguments) in enumerate(calls, 1):
-        requests.append(dict(jsonrpc="2.0", id=index, method="tools/call",
-                             params=dict(name=name, arguments=arguments)))
+        if name == "tools/list":
+            requests.append(dict(jsonrpc="2.0", id=index, method=name, params={}))
+        else:
+            requests.append(dict(jsonrpc="2.0", id=index, method="tools/call",
+                                 params=dict(name=name, arguments=arguments)))
     data = "".join(json.dumps(req) + "\n" for req in requests)
     output = subprocess.check_output([APP, "--mcp"], input=data, text=True, timeout=40)
     replies = [json.loads(line) for line in output.splitlines()]
@@ -25,32 +25,79 @@ def read_lists(project, conversation):
         raise ValueError("MCP 回执缺失或顺序异常")
     for (name, _), reply in zip(calls, replies[1:]):
         result = reply["result"]
+        if name == "tools/list":
+            yield {tool["name"] for tool in result["tools"]}
+            continue
         if result["isError"]:
-            raise ValueError(f"{name} 未成功，请核对运行版本、连接和当前主题")
+            raise ValueError(f"{name} 未成功，请核对运行版本、连接和当前主题后重试")
         yield json.loads(result["content"][0]["text"])
 
 
+def read_lists(project, conversation):
+    topic = dict(projectId=project, conversationId=conversation)
+    # The MCP executable on disk can differ from the app still running.
+    tools, start = query([("tools/list", {}), ("connection_status", {})])
+    if not start["online"]:
+        raise ValueError("尚未连接，请连接并绑定同一主题后重试")
+    scoped = "dev_sync_status" in tools and int(start["local"].get("build", 0)) >= 46
+    probe = [("dev_sync_status", topic)] if scoped else []
+    calls = [("dev_list", topic)]
+    calls += [("dev_list", dict(topic, filter=name)) for name in ("attention", "sync", "closed", "all")]
+    replies = list(query(probe + calls + probe + [("connection_status", {})]))
+    finish = replies.pop()
+    before, after = (replies.pop(0), replies.pop()) if scoped else (None, None)
+    if scoped and not all(isinstance(item, dict) for item in (before, after)):
+        raise ValueError("同步状态回执无效，请重新核对")
+    return start, before, *replies, after, finish
+
+
+def sync_summary(status, snapshot, sync):
+    if snapshot is None:
+        return "旧版仅核对本机清单，无法确认绑定变化和双方同步状态"
+    state = snapshot["state"]
+    labels = {
+        "invitation": "普通邀请，未启用可信补发",
+        "unsupported": "可信连接未协商开发单补发",
+        "waiting": "本机已加载，等待对方绑定同一主题",
+        "ready": "双方已绑定同一主题，可以同步开发单",
+    }
+    if state not in labels or status["trusted"] != (state != "invitation"):
+        raise ValueError("同步状态与连接类型不符，请重新核对")
+    if not isinstance(snapshot["revision"], str) or str(UUID(snapshot["revision"])) != snapshot["revision"].lower():
+        raise ValueError("本次绑定标记无效，请重新核对")
+    pending, conflicts, overlap = (snapshot[key] for key in ("pending", "conflicts", "overlap"))
+    if (not all(type(count) is int and count >= 0 for count in (pending, conflicts, overlap))
+            or overlap > min(pending, conflicts) or pending + conflicts - overlap != len(sync)
+            or conflicts != sum(row["sync"] == "conflict" for row in sync)):
+        raise ValueError("待发、冲突与本机待同步清单不一致，请等回执稳定后重试")
+    return f"{labels[state]} · 待发 {pending} · 冲突 {conflicts} · 两项重叠 {overlap}"
+
+
 def check(project, conversation):
-    start, rows, attention, sync, closed, end, finish = read_lists(project, conversation)
-    if start != finish or not start["online"] or rows != end:
-        raise ValueError("核对期间连接或开发单发生变化，请等回执稳定后重试")
+    start, before, rows, attention, sync, closed, end, after, finish = read_lists(project, conversation)
+    if start != finish or not start["online"] or rows != end or before != after:
+        raise ValueError("核对期间连接、主题绑定或开发单发生变化，请等回执稳定后重试")
     if len({row["taskId"] for row in rows}) != len(rows):
         raise ValueError("同一主题出现重复任务 ID")
+    if any(row.get("sync") not in (None, "pending", "conflict") for row in rows):
+        raise ValueError("开发单同步标记未知，请核对运行版本")
     if (attention != [row for row in rows if row.get("attention")] or
             sync != [row for row in rows if row.get("sync") in ("pending", "conflict")] or
             closed != [row for row in rows if row.get("closed") == "true"]):
         raise ValueError("筛选与全量摘要不一致，请核对两端构建号，等回执稳定后重试")
 
+    summary = sync_summary(start, before, sync)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start[side]
         print(label, info.get("version", "未知"), info.get("build", "未知"))
     print("可信连接" if start["trusted"] else "普通邀请")
+    print(summary)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")
     print("ID 前缀   方向      状态       待办 / 同步 / 执行 / 验收 / 关闭")
     for row in rows:
         flags = " / ".join(row.get(key, "-") for key in ("attention", "sync", "execution", "accepted", "closed"))
         print(row["taskId"][:8], row["direction"], row["state"], flags)
-    print("PASS 本机筛选与全量摘要一致")
+    print("PASS 本机筛选与全量摘要一致 · 双机仍需独立核对")
 
 
 if __name__ == "__main__":

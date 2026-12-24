@@ -78,6 +78,7 @@ func testWake() throws {
     try check(try ProjectWake.git(dir,["branch","--show-current"]) == plan.branch)
     var args = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session","repository":repo]
     try check(ProjectWake.allowed("dev_claim",args,plan.binding))
+    try check(!ProjectWake.allowed("dev_sync_status",["projectId":"demo","conversationId":"session"],plan.binding))
     try check(!ProjectWake.allowed("dev_report",args,plan.binding))
     let question = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session",
                     "questionId":UUID().uuidString,"text":"scope?"]

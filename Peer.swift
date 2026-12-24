@@ -169,9 +169,13 @@ struct RuntimeInfo: Encodable, Equatable {
     private var offline: (topic: Topic, scope: String, db: HistoryStore, claimed: Set<UUID>)?
     private var syncQueue = DevSync()
     private(set) var bindingID = UUID()
+    // Local read-only checks can detect a rebind without seeing either
+    // device's protocol identifiers, including when the list stays empty.
+    private var inboxRevision = UUID()
     @Published private var remoteBinding: UUID?
     private func updateRemoteBinding(_ value: UUID?) {
         guard value != remoteBinding else { return }
+        inboxRevision = UUID()
         if remoteBinding != nil { clearIntake(.remote) }
         else { intakeVersion = UUID() } // Discard actions from the waiting state.
         remoteBinding = value
@@ -1167,6 +1171,7 @@ extension Peer {
         remoteBinding = nil
         lifecycleBinding = nil
         bindingID = UUID()
+        inboxRevision = UUID()
         syncQueue = DevSync()
         replaying.removeAll()
         pendingSync = [:]
@@ -1501,6 +1506,20 @@ extension Peer {
     private func developmentCall(_ msg: Packet, reply: @escaping (Bool,String) -> Void) throws {
         guard let topic else { throw Problem("请先绑定项目和主题") }
         let fields = try JSONDecoder().decode([String:String].self, from:Data(msg.text.utf8))
+        if msg.kind == "dev_sync_status" {
+            struct Status: Encodable {
+                let state: String
+                let revision: UUID
+                let pending, conflicts, overlap: Int
+            }
+            let conflicts = syncConflicts
+            let state = !trustedMode ? "invitation" : !supportsSync ? "unsupported" :
+                waitingForTopic ? "waiting" : "ready"
+            let status = Status(state:state,revision:inboxRevision,pending:pendingSync.count,
+                                conflicts:conflicts.count,overlap:conflicts.intersection(pendingSync.keys).count)
+            reply(true,String(decoding:try JSONEncoder().encode(status),as:UTF8.self))
+            return
+        }
         if msg.kind == "dev_list" {
             guard let filter = DevInboxItem.Filter(rawValue:fields["filter"] ?? "all") else {
                 throw Problem("开发单筛选须为 all、attention、sync 或 closed")
