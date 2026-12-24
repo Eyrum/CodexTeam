@@ -9,6 +9,21 @@ from unittest.mock import patch
 import verify_mr as mr
 
 
+def run_item(index, **changes):
+    row = dict(id=index, name=f"unit-{index}", checkSuite=dict(id=71),
+               writer=dict(type="User", id="writer01"), updatedAt="2026-01-01T00:00:00Z",
+               headSha="a"*40, status="completed", conclusion="success")
+    row.update(changes)
+    return row
+
+
+def page_headers(page, total):
+    pages = (total + 99) // 100
+    return {"x-total": str(total), "x-total-pages": str(pages), "x-page": str(page),
+            "x-per-page": "100", "x-prev-page": str(page - 1) if page > 1 else "",
+            "x-next-page": str(page + 1) if page < pages else None}
+
+
 class TestCodeup(unittest.TestCase):
     def setUp(self):
         self.task = "12345678-1234-1234-1234-123456789ABC"
@@ -80,9 +95,156 @@ class TestCodeup(unittest.TestCase):
         ]:
             with self.subTest(fields=fields):
                 self.record.update(fields)
-                result, count = mr.verify(self.args, self.responses.__getitem__)
+                result, count, runs = mr.verify(self.args, self.responses.__getitem__)
                 self.assertEqual(count, 2)
+                self.assertEqual(runs, 0)
                 self.assertIn(message, result.merge_summary())
+
+    def test_check_runs_paged_cli(self):
+        items = [run_item(i, repositoryId=73) for i in range(1, 102)]
+        self.ci["checkRuns"]["tiledCheckRuns"] = items
+        self.ci["itemCount"] = self.ci["checkStatInfo"]["successCount"] = 103
+        requested = []
+        with patch("verify_mr.http.client.HTTPSConnection") as client, \
+                patch("verify_mr.getpass.getpass", return_value="fake-test-value"), \
+                redirect_stdout(io.StringIO()) as out:
+            conn = client.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+
+            def respond(method, path, headers):
+                self.assertEqual(method, "GET")
+                self.assertEqual(headers["x-yunxiao-token"], "fake-test-value")
+                if path in self.responses:
+                    body = self.responses[path]
+                else:
+                    page = len(requested) % 2 + 1
+                    base = "/oapi/v1/codeup/organizations/org01/repositories/73/checkRuns"
+                    self.assertEqual(path, f"{base}?ref={'a'*40}&page={page}&perPage=100")
+                    response.getheader.side_effect = page_headers(page, 101).get
+                    body = items[(page-1)*100:page*100]
+                    requested.append(page)
+                response.read.return_value = json.dumps(body).encode()
+
+            conn.request.side_effect = respond
+            self.assertEqual(mr.main(self.argv + ["--checks-in", "target"]), 0)
+            self.assertEqual(requested, [1, 2, 1, 2])
+            self.assertEqual(conn.close.call_count, 14)
+            self.assertIn("目标库该提交可见的 101 项", out.getvalue())
+            self.assertIn("103 项 CI", out.getvalue())
+
+    def test_check_runs_source_is_independent(self):
+        args = mr.arguments(self.argv + ["--checks-in", "source"])
+        scans = []
+
+        def get(path, *, paged=False):
+            if not paged:
+                return self.responses[path]
+            self.assertIn("/42/checkRuns?ref=" + args.sha, path)
+            scans.append(path)
+            rows = [run_item(1, projectId=42), run_item(2, projectId=42)]
+            return (rows if len(scans) == 1 else rows[::-1]), page_headers(1, 2)
+
+        _, count, runs = mr.verify(args, get)
+        self.assertEqual((count, runs, len(scans)), (2, 2, 2))
+
+    def test_check_runs_never_switch_repositories(self):
+        args = mr.arguments(self.argv + ["--checks-in", "target"])
+        requested = []
+
+        def get(path, *, paged=False):
+            if not paged:
+                return self.responses[path]
+            requested.append(path)
+            return [run_item(1, repositoryId=args.source_id)], page_headers(1, 1)
+
+        with self.assertRaisesRegex(mr.Unverified, "仓库不符"):
+            mr.verify(args, get)
+        self.assertEqual(len(requested), 1)
+        self.assertIn("/73/checkRuns?", requested[0])
+
+    def test_check_runs_pagination_inconsistencies(self):
+        items = [run_item(i) for i in range(1, 102)]
+        h1, h2 = page_headers(1, 101), page_headers(2, 101)
+        for field, bad in [("x-page", "2"), ("x-per-page", "20"), ("x-total", "101, 101"),
+                           ("x-total", None), ("x-total", "1001"), ("x-total-pages", "1"),
+                           ("x-prev-page", "1"), ("x-next-page", None), ("x-next-page", "3")]:
+            with self.subTest(field=field, bad=bad), self.assertRaises(mr.Unverified):
+                mr.load_runs(lambda *a, **kw: (items[:100], {**h1, field: bad}), "/repos", 73, self.args.sha)
+        for rows, headers in [
+            ([], h2), (items[-2:], h2), (items[:1], h2),
+            (items[-1:], {**h2, "x-total": "102"}), (items[-1:], {**h2, "x-page": "1"}),
+            (items[-1:], {**h2, "x-prev-page": None}), (items[-1:], {**h2, "x-next-page": "3"}),
+        ]:
+            pages = iter([(items[:100], h1), (rows, headers)])
+            with self.subTest(length=len(rows), headers=headers), self.assertRaises(mr.Unverified):
+                mr.load_runs(lambda *a, **kw: next(pages), "/repos", 73, self.args.sha)
+        with self.assertRaisesRegex(mr.Unverified, "没有可见"):
+            mr.load_runs(lambda *a, **kw: ([], page_headers(1, 0)), "/repos", 73, self.args.sha)
+
+    def test_check_runs_reject_unproven_results(self):
+        cases = [dict(id=True), dict(repositoryId=42), dict(projectId=88), dict(headSha="b"*40),
+                 dict(checkSuite={}), dict(writer={}), dict(writer=dict(id="who", type="unknown")),
+                 dict(name=" "), dict(updatedAt=None)]
+        cases.extend(dict(status=value) for value in ("queued", "in_progress", "unknown"))
+        cases.extend(dict(conclusion=value) for value in ("failure", "cancelled", "timed_out",
+                                                           "neutral", "skipped", "unknown", None))
+        for changes in cases:
+            with self.subTest(changes=changes), self.assertRaises(mr.Unverified):
+                mr.check_run(run_item(1, **changes), 73, self.args.sha)
+
+    def test_check_runs_no_silent_rerun_override(self):
+        args = mr.arguments(self.argv + ["--checks-in", "target"])
+
+        def verify_with(scans):
+            def get(path, *, paged=False):
+                if not paged:
+                    return self.responses[path]
+                rows = next(scans)
+                return rows, page_headers(1, len(rows))
+            return mr.verify(args, get)
+
+        first = run_item(1)
+        retry = run_item(2, name=first["name"])
+        failure = run_item(1, conclusion="failure")
+        for rows in ([failure, retry], [retry, failure]):
+            with self.assertRaisesRegex(mr.Unverified, "重跑"):
+                verify_with(iter([rows]))
+        for changed in [retry, run_item(1, updatedAt="2026-01-02T00:00:00Z"),
+                        run_item(1, externalId="different"), run_item(1, createdAt="2026-01-01T00:00:00Z"),
+                        run_item(1, writer=dict(type="User", id="writer02")),
+                        run_item(1, checkSuite=dict(id=72)), run_item(1, name="changed")]:
+            with self.subTest(changed=changed), self.assertRaisesRegex(mr.Unverified, "两次读取"):
+                verify_with(iter([[first], [changed]]))
+        self.assertEqual(verify_with(iter([[retry], [retry]]))[2], 1)
+
+    def test_check_runs_mr_linkage_and_opaque_groups(self):
+        args = mr.arguments(self.argv + ["--checks-in", "source"])
+        linked = {1: mr.check_run(run_item(1), 42, args.sha)}
+        for bad in [dict(tiledCheckRuns=[{}]), dict(groupedCheckRuns=[{}]),
+                    dict(tiledCheckRuns=[run_item(2)]), dict(unknown=[run_item(1)]),
+                    dict(tiledCheckRuns=[run_item(1), run_item(1)]),
+                    dict(tiledCheckRuns=[run_item(1, name="other")]),
+                    dict(tiledCheckRuns=[run_item(1, headSha="b"*40)])]:
+            with self.subTest(bad=bad), self.assertRaises(mr.Unverified):
+                mr.linked_runs(bad, args, linked)
+        with self.assertRaisesRegex(mr.Unverified, "明细不全"):
+            mr.check_ci(dict(self.ci, checkRuns=dict(tiledCheckRuns=[run_item(1)])), args, linked)
+
+    def test_check_runs_ci_changes_during_paging(self):
+        args = mr.arguments(self.argv + ["--checks-in", "source"])
+        samples = iter([self.ci, dict(self.ci, status="RUNNING")])
+
+        def get(path, *, paged=False):
+            if paged:
+                return [run_item(1)], page_headers(1, 1)
+            return next(samples) if "/ciCheckList?" in path else self.responses[path]
+
+        with self.assertRaisesRegex(mr.Unverified, "尚未完成"):
+            mr.verify(args, get)
+        self.ci["latest"] = False
+        with self.assertRaisesRegex(mr.Unverified, "最新 MR 版本"):
+            mr.verify(args, self.responses.__getitem__)
 
     def test_invalid_inputs_rejected_before_prompt(self):
         invalid = [("--url", self.url + suffix) for suffix in ("?key=value", "#diff", "/", "\n")]

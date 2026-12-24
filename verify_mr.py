@@ -41,6 +41,8 @@ def arguments(argv):
     for key in ("source-id", "target-id"):
         parser.add_argument("--" + key, required=True, type=int)
     parser.add_argument("--base-sha", help="复核时填首次读取的目标分支提交")
+    parser.add_argument("--checks-in", choices=("source", "target"),
+                        help="额外核对来源库或目标库中该源提交的全部可见 Check Run")
     args = parser.parse_args(argv)
     require(identifier(args.organization) and identifier(args.author_id)
             and number(args.source_id) and number(args.target_id), "请核对组织、作者和仓库 ID")
@@ -68,7 +70,7 @@ def arguments(argv):
     return args
 
 
-def read_json(path, token):
+def read_json(path, token, *, paged=False):
     # A direct TLS connection never follows API redirects or URLs from a report.
     conn = http.client.HTTPSConnection("openapi-rdc.aliyuncs.com", timeout=15)
     try:
@@ -82,7 +84,11 @@ def read_json(path, token):
         limit = 4 * 1024 * 1024
         data = response.read(limit + 1)
         require(len(data) <= limit, "响应超过 4 MiB，无法完整核对")
-        return json.loads(data)
+        body = json.loads(data)
+        if paged:
+            keys = ("x-page", "x-per-page", "x-total", "x-total-pages", "x-prev-page", "x-next-page")
+            return body, {key: response.getheader(key) for key in keys}
+        return body
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         raise Unverified("无法读取 Codeup，请核对网络和接口响应") from None
     finally:
@@ -123,7 +129,106 @@ def current_patch(patches, expected):
     return latest, key
 
 
-def check_ci(ci, args):
+PAGE_SIZE = 100
+PAGE_LIMIT = 10
+
+
+@dataclass(frozen=True)
+class CheckRun:
+    name: str
+    suite: int
+    writer: str
+    writer_type: str
+    updated: str
+    external: Optional[str]
+    created: Optional[str]
+
+
+def check_run(row, project, expected):
+    require(isinstance(row, dict) and number(row.get("id")), "Check Run 缺少有效编号")
+    # The list endpoint is scoped to a repository. Reject any contradictory
+    # repository fields instead of choosing a repository from the response.
+    for field in ("projectId", "repositoryId"):
+        if field in row:
+            require(number(row[field]) and row[field] == project, "Check Run 仓库不符")
+    require(sha(row.get("headSha")) == expected, "Check Run 提交不符")
+    status, conclusion = row.get("status"), row.get("conclusion")
+    if status in ("queued", "in_progress"):
+        raise Unverified("Check Run 尚未完成")
+    require(status == "completed", "Check Run 状态未知")
+    if conclusion in ("failure", "cancelled", "timed_out"):
+        raise Unverified("存在失败、取消或超时的 Check Run，请核实重跑记录")
+    require(conclusion == "success", "Check Run 跳过、中立或结论未知，请在平台核实")
+    name, updated = row.get("name"), row.get("updatedAt")
+    writer, suite = row.get("writer"), row.get("checkSuite")
+    require(isinstance(name, str) and name.strip() and isinstance(updated, str) and updated.strip()
+            and isinstance(suite, dict) and number(suite.get("id")) and isinstance(writer, dict)
+            and identifier(writer.get("id")) and writer.get("type") in ("User", "Bot"),
+            "Check Run 名称、套件、写入人或更新时间不完整")
+    external, created = row.get("externalId"), row.get("createdAt")
+    require((external is None or isinstance(external, str)) and (created is None or isinstance(created, str)),
+            "Check Run 外部编号或创建时间格式不符")
+    return CheckRun(name, suite["id"], writer["id"], writer["type"], updated, external, created)
+
+
+def load_runs(get, root, project, expected):
+    path = f"{root}/{project}/checkRuns?ref={expected}"
+    runs = {}
+    total = None
+    for page in range(1, PAGE_LIMIT + 1):
+        items, headers = get(f"{path}&page={page}&perPage={PAGE_SIZE}", paged=True)
+        require(isinstance(items, list), "Check Run 列表格式不符")
+        raw_total = headers.get("x-total")
+        require(isinstance(raw_total, str) and re.fullmatch(r"0|[1-9][0-9]{0,9}", raw_total),
+                "缺少有效的 Check Run 总数")
+        if total is None:
+            total = int(raw_total)
+            require(total > 0, "指定仓库和提交没有可见的 Check Run")
+            require(total <= PAGE_SIZE * PAGE_LIMIT, "Check Run 超过本次核对上限")
+        pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+        require(raw_total == str(total) and headers.get("x-total-pages") == str(pages)
+                and headers.get("x-page") == str(page) and headers.get("x-per-page") == str(PAGE_SIZE),
+                "Check Run 分页信息不完整或已变化")
+        prev, following = headers.get("x-prev-page"), headers.get("x-next-page")
+        empty = (None, "", "0")
+        require((prev in empty if page == 1 else prev == str(page - 1))
+                and (following in empty if page == pages else following == str(page + 1)),
+                "Check Run 前后页不连贯")
+        require(len(items) == min(PAGE_SIZE, total - len(runs)), "Check Run 分页条数不符")
+        for row in items:
+            run = check_run(row, project, expected)
+            require(row["id"] not in runs, "Check Run 编号重复")
+            runs[row["id"]] = run
+        if page == pages:
+            require(len(runs) == total, "Check Run 数量不完整")
+            return runs
+    raise Unverified("未能完整读取 Check Run")
+
+
+def linked_runs(data, args, observed):
+    # The MR endpoint doesn't guarantee the structure of each embedded item.
+    # Accept only a complete flat list corroborated by the commit endpoint.
+    if data is None:
+        return 0
+    require(isinstance(data, dict) and set(data) <= {"groupedCheckRuns", "tiledCheckRuns"},
+            "无法识别 MR 的 Check Run 数据")
+    require(data.get("groupedCheckRuns") in (None, []), "无法逐项核实分组 Check Run，请在平台核实")
+    items = data.get("tiledCheckRuns")
+    if items in (None, []):
+        return 0
+    require(isinstance(items, list) and observed and args.checks_in,
+            "请用 --checks-in 指定已确认的 Check Run 仓库")
+    project = args.source_id if args.checks_in == "source" else args.target_id
+    embedded = {}
+    for row in items:
+        run = check_run(row, project, args.sha)
+        require(row["id"] not in embedded, "MR 中的 Check Run 编号重复")
+        embedded[row["id"]] = run
+    require(embedded == observed, "MR 与指定仓库的 Check Run 明细不一致")
+    return len(embedded)
+
+
+def ci_summary(ci):
     require(ci["latest"] is True, "CI 不属于最新 MR 版本")
     count = ci["itemCount"]
     require(type(count) is int and count >= 0, "CI 总数无效")
@@ -137,13 +242,15 @@ def check_ci(ci, args):
     for field in ("errorCount", "failureCount", "inProgressCount", "runningCount", "successCount"):
         require(type(stats[field]) is int and stats[field] == (count if field == "successCount" else 0),
                 "CI 汇总与通过数量不符")
-    # The MR API does not define the fields of grouped/tiled Check Run entries.
-    # Never infer their commit or conclusion from the tab status alone.
-    runs = ci.get("checkRuns")
-    require(runs is None or (isinstance(runs, dict) and all(v in (None, []) for v in runs.values())),
-            "存在无法逐项核实的 Check Run，请在平台核对")
+    return count
+
+
+def check_ci(ci, args, observed=None):
+    count = ci_summary(ci)
+    run_count = linked_runs(ci.get("checkRuns"), args, observed)
     gates, statuses = ci.get("checkList", []), ci.get("commitStatuses", [])
-    require(isinstance(gates, list) and isinstance(statuses, list) and len(gates) + len(statuses) == count,
+    require(isinstance(gates, list) and isinstance(statuses, list)
+            and len(gates) + len(statuses) + run_count == count,
             "CI 明细不全或与总数不符")
     seen = set()
     for item in gates:
@@ -207,9 +314,22 @@ def verify(args, get):
                         mr.get("allRequirementsPass"), mr.get("conflictCheckStatus"))
 
     before = snapshot()
-    count = check_ci(get(mr_path + "/ciCheckList?patchSetBizId=" + before.patch), args)
+    ci_path = mr_path + "/ciCheckList?patchSetBizId=" + before.patch
+    ci = get(ci_path)
+    runs = {}
+    if args.checks_in:
+        ci_summary(ci)  # No extra repository reads for an outdated or failed MR.
+        project = args.source_id if args.checks_in == "source" else args.target_id
+        runs = load_runs(get, root, project, args.sha)
+        count = check_ci(ci, args, runs)
+        require(load_runs(get, root, project, args.sha) == runs, "两次读取的 Check Run 已变化，请重新核对")
+        refreshed = get(ci_path)
+        check_ci(refreshed, args, runs)
+        require(ci == refreshed, "读取 Check Run 期间 MR 的 CI 已变化，请重新核对")
+    else:
+        count = check_ci(ci, args)
     require(snapshot() == before, "核对期间 MR、版本或基准已变化，请重新核对")
-    return before, count
+    return before, count, len(runs)
 
 
 def main(argv=None):
@@ -219,7 +339,7 @@ def main(argv=None):
             warnings.simplefilter("error", getpass.GetPassWarning)
             token = getpass.getpass("云效中心版只读个人令牌（不回显） ")
         require(re.fullmatch(r"[!-~]{1,4096}", token), "令牌为空或格式不符")
-        result, count = verify(args, lambda path: read_json(path, token))
+        result, count, runs = verify(args, lambda path, **kw: read_json(path, token, **kw))
     except Unverified as exc:
         print(f"MR 未通过核对 · {exc}", file=sys.stderr)
         return 1
@@ -230,6 +350,9 @@ def main(argv=None):
         print("MR 未通过核对 · 接口返回字段缺失或格式不符", file=sys.stderr)
         return 1
     print(f"MR 元数据匹配 · 源版本 {result.version} · head {args.sha} · base {result.base}")
+    if runs:
+        location = "来源库" if args.checks_in == "source" else "目标库"
+        print(f"{location}该提交可见的 {runs} 项 Check Run 均成功，两次读取一致。")
     print(f"当前版本可核对的 {count} 项 CI 均通过。{result.merge_summary()}。")
     print(f"请独立审查差异、测试与合并要求，验收前复核并传入 --base-sha {result.base}")
     return 0
