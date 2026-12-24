@@ -1,3 +1,18 @@
+Codex Team 0.6.0-alpha.1 (16) 原单澄清 / 2026-12-24
+
+基线 dedfcd6。接单方通过开发单窗口或 dev_clarify 提问，发单方通过窗口或 dev_answer 回复。仅在双方支持 devClarificationV1 并确认同一可信主题后开放。每单最多三轮，一次一问。问答与原单一同存储和补发，不触发领取、唤醒或发布。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. ./build.sh --test 通过。覆盖角色和状态、UTF-8 字节限制、三轮上限、同 ID 重试和改写拒绝、越权快照、取消与交付相遇、关闭后不可追加。临时加密双节点通过 Bridge.call 和 Bridge.drain 验证提问及回复。发单端在收到回复回执前重启后，双方只保留一条回复。旧绑定失效，恢复后的澄清不能清除执行核对提示。
+2. ./build.sh、codesign --verify --strict 和 Python unittest 2 项通过。python3 -B verify.py 返回 PASS，验证工具列表共 15 项、两项问答工具的参数和普通邀请下的拒绝行为。
+3. ./build.sh --test-pair 在同一台 Mac 通过。第 03a 步重复提问只留一条，发单方显示 answer_question。第 03b 步回复后接单方显示 review_answer。重连时显示 check_execution，更新进度后显示 review_changes。验收、关闭、重新绑定后两端原单一致。
+4. ./build.sh --pair-kit 生成 dist/CodexTeam-Pair-16.zip，本次 SHA-256 为 3dbf81b0c90709b52c19ab75e23f3526e0332304b346eec23f123d94ad9c2aad。解压后 arm64、x86_64 签名校验通过。实际运行 arm64，菜单选项 3 的任务前缀为 A6E302CB、617E7C60、E221031B，Bonjour 同机测试为 4A3B60C2、5612F5B8、CC104BE0。两轮各 10 步均通过，双方最终为全部 3、待办 0、待同步 0、关闭 3。
+5. 临时回环程序互换构建 15 和 16 的发接单角色。普通邀请下，无问答的领取、进度推送、恢复和模拟交付通过。另用两版源码的隔离可信节点检查，普通单均可完成、验收和关闭，含问答的待发单在新端提示 restore_binding 并保留待发标记，旧端记录未变。未用旧版改写新版数据库。
+6. 临时 SwiftUI 离屏程序以四张模拟单分别检查了发单方的回复入口和接单方的问答记录。后续调整了回复文字对比度和发单方标题优先级，最终应用编译通过。再次离屏渲染时自动审批连接中断，未核对调整后的截图。
+
+范围
+本机日常进程 connection_status 仍报构建 15、离线。未重启该进程。构建 16 在隔离环境验收，未使用日常开发单。缺少第二台物理 Mac，跨机局域网、真实断网、钥匙串升级、Intel 实机与桌面窗口交互仍待验证。本轮未请求真实模型或发布 PR。
+
 Codex Team 0.5.0-alpha.7 (15) 独立双机验收程序 / 2026-12-24
 
 本机双进程十步通过，真实双机待测。现场只有一台 Mac。启动本机日常应用后，connection_status 报告构建 15、online=false、trusted=false。未使用日常任务或密钥进行测试。

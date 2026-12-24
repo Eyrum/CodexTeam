@@ -4,9 +4,9 @@ cd "$(dirname "$0")"
 app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
-version=0.5.0
-suffix=-alpha.7
-build=15
+version=0.6.0
+suffix=-alpha.1
+build=16
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"

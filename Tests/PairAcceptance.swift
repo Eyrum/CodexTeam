@@ -44,7 +44,7 @@ private struct SessionKey: DeviceKeyStore {
         host = args[1] == "host"
         mode = args[2]
         box = URL(fileURLWithPath:args[3],isDirectory:true)
-        topic = try Topic("CodexTeam","inbox-15")
+        topic = try Topic("CodexTeam","inbox-" + AppVersion.build)
         let path = box.appendingPathComponent(UUID().uuidString + ".sqlite")
         peer = Peer(store:SessionKey(data:key),historyURL:path)
         peer.testing = mode == "local"
@@ -87,7 +87,7 @@ private struct SessionKey: DeviceKeyStore {
 
     private func verifyConnection(_ label: String) async throws {
         guard peer.trustedMode, peer.remoteInfo == RuntimeInfo.local, peer.canRetry,
-              peer.lifecycleBinding != nil, !peer.allow, peer.waking == nil else {
+              peer.lifecycleBinding != nil, peer.supportsClarification, !peer.allow, peer.waking == nil else {
             throw Problem("连接能力、构建、主题或接单状态不符")
         }
         let other = try await exchange(label,bootTag)
@@ -175,12 +175,13 @@ private struct SessionKey: DeviceKeyStore {
 
     private func check(_ label: String, _ state: DevJob.State, a: String? = nil, b: String? = nil,
                        phase: String? = nil, requested: Bool = false, accepted: Bool = false,
-                       closed: Bool = false, recovered: Bool = false) async throws {
+                       closed: Bool = false, recovered: Bool = false, question: Bool = false, answered: Bool = false) async throws {
         stage = label
         let expected = host ? a : b
         try await wait("状态推送和回执") {
             guard let row = peer.jobs.first else { return false }
             return row.state == state && row.progress?.phase == phase && (row.cancelRequest != nil) == requested
+                && (!question || row.questions?.count == 1) && (!answered || row.answers?.count == 1)
                 && (row.accepted == true) == accepted && (row.closed == true) == closed && peer.pendingSync.isEmpty
         }
         guard let job = peer.jobs.first, peer.jobs.map(\.id) == Array(ids.reversed()),
@@ -190,6 +191,13 @@ private struct SessionKey: DeviceKeyStore {
               job.completion == (state == .completed ? "已核对原单和进度" : nil),
               job.reason == (state == .cancelled ? "确认未执行" : nil) else { throw Problem("原单、进度或结果不符") }
         let all = try await list(.all)
+        if question || answered {
+            guard let first = job.questions?.first, first.text == "验收覆盖哪些场景？",
+                  job.answers?.first?.text == (answered ? "核对断线恢复" : nil),
+                  job.answers?.first?.questionId == (answered ? first.questionId : nil),
+                  all.first?["questionCount"] == "1", all.first?["questionId"] == (host && !answered ? first.questionId.uuidString : nil)
+            else { throw Problem("澄清内容或摘要不符") }
+        }
         let attention = try await list(.attention)
         let sync = try await list(.sync)
         let archived = try await list(.closed)
@@ -232,12 +240,23 @@ private struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_claim",fields)
             _ = try await call("dev_claim",fields,expect:false)
             _ = try await call("dev_progress",["taskId":id,"phase":"testing","message":"核对重连"])
-            // Start with intake on so step 4 proves that a disconnect actually disables it.
-            peer.allow = true
         }
         try await check("03",.claimed,phase:"testing")
+        if !host {
+            let fields = ["taskId":id,"questionId":UUID().uuidString,"text":"验收覆盖哪些场景？"]
+            _ = try await call("dev_clarify",fields)
+            _ = try await call("dev_clarify",fields)
+        }
+        try await check("03a",.claimed,a:"answer_question",phase:"testing",question:true)
+        if host {
+            guard let question = peer.jobs.first?.unanswered else { throw Problem("缺少待答问题") }
+            _ = try await call("dev_answer",["taskId":id,"questionId":question.questionId.uuidString,"text":"核对断线恢复"])
+        }
+        try await check("03b",.claimed,b:"review_answer",phase:"testing",answered:true)
+        // Step 4 proves that a disconnect disables intake and preserves the discussion.
+        if !host { peer.allow = true }
         try await reconnect()
-        try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true)
+        try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true,answered:true)
         if !host {
             _ = try await call("dev_progress",["taskId":id,"phase":"waiting_approval","message":"核对完成"])
         }
@@ -247,7 +266,7 @@ private struct SessionKey: DeviceKeyStore {
         if host { try decide(.accept) }
         try await check("07a",.completed,a:"close",phase:"waiting_approval",accepted:true)
         if host { try decide(.close) }
-        try await check("07b",.completed,phase:"waiting_approval",accepted:true,closed:true)
+        try await check("07b",.completed,phase:"waiting_approval",accepted:true,closed:true,answered:true)
 
         try await begin(2)
         try await check("08a",.pending,b:"review_request")

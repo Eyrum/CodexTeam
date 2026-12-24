@@ -162,5 +162,79 @@ extension InviteLoopback {
         try await settle()
         precondition(b.jobs[0].closed == true && b.jobs[0].state == .blocked && b.jobs[0].reason == "blocked")
         print("Lifecycle completion, cancellation, acceptance, closure and restart passed")
+
+        let discussion = try await claim()
+        let qid = UUID()
+        let ask = ["taskId":discussion.uuidString,"questionId":qid.uuidString,"text":"confirm scope"]
+        let answer = ["taskId":discussion.uuidString,"questionId":qid.uuidString,"text":"read only"]
+        let original = b.jobs[0]
+        precondition(a.supportsClarification && b.supportsClarification)
+        _ = try await call(a,"dev_clarify",ask,ok:false)
+        _ = try await call(b,"dev_clarify",["taskId":discussion.uuidString,"questionId":"bad","text":"x"],ok:false)
+        let requestFields = ask.merging(["projectId":topic.projectId,"conversationId":topic.conversationId]) { x,_ in x }
+        let asking = Task.detached { try Bridge.call("dev_clarify",requestFields) }
+        try await wait("trusted MCP question") {
+            Bridge.drain(b)
+            return b.jobs[0].unanswered?.questionId == qid
+        }
+        let first = try await asking.value
+        precondition(first.kind == "ok" && first.text.contains("\"syncPending\":true"))
+        try await settle()
+        _ = try await call(b,"dev_clarify",ask)
+        precondition(b.pendingSync.isEmpty && b.jobs[0].questions?.count == 1)
+        precondition((try? b.clarify("dev_clarify",job:original,binding:b.lifecycleBinding!,questionId:UUID(),text:"stale")) == nil)
+        try await checkList(a,"attention",[discussion],hint:"answer_question")
+        try await checkList(b,"attention",[])
+        let summary = try await call(a,"dev_list",["filter":"attention"])
+        precondition(summary.contains(qid.uuidString) && !summary.contains("confirm scope"))
+        _ = try await call(b,"dev_answer",answer,ok:false)
+        let query = try await call(a,"dev_status",["taskId":discussion.uuidString])
+        precondition(query.contains("confirm scope"))
+        let binding = a.lifecycleBinding!
+        try a.clarify("dev_answer",job:a.jobs[0],binding:binding,questionId:qid,text:"read only")
+        precondition(a.pendingSync[discussion] != nil)
+        a.stop()
+        try await wait("restart before answer ACK") { !b.online }
+        _ = try await call(b,"dev_clarify",ask,ok:false)
+        a = Peer(store:left,historyURL:senderURL)
+        a.testing = true
+        try await connect()
+        try await settle()
+        precondition(a.jobs[0].answers == b.jobs[0].answers && b.jobs[0].answers?.count == 1)
+        precondition((try? a.clarify("dev_answer",job:a.jobs[0],binding:binding,questionId:qid,text:"read only")) == nil)
+        try await checkList(b,"attention",[discussion],hint:"check_execution")
+        _ = try await call(a,"dev_answer",answer)
+        let nextId = UUID()
+        try b.clarify("dev_clarify",job:b.jobs[0],binding:b.lifecycleBinding!,questionId:nextId,text:"which cases?")
+        try await settle()
+        try await checkList(b,"attention",[discussion],hint:"check_execution")
+        _ = try await call(b,"dev_progress",["taskId":discussion.uuidString,"phase":"developing","message":"resumed"])
+        try await settle()
+        let replyFields = ["projectId":topic.projectId,"conversationId":topic.conversationId,
+                           "taskId":discussion.uuidString,"questionId":nextId.uuidString,"text":"reconnect"]
+        let replying = Task.detached { try Bridge.call("dev_answer",replyFields) }
+        try await wait("trusted MCP reply") {
+            Bridge.drain(a)
+            return a.jobs[0].answers?.last?.questionId == nextId
+        }
+        let reply = try await replying.value
+        precondition(reply.kind == "ok" && reply.text.contains("\"syncPending\":true"))
+        try await settle()
+        try await checkList(b,"attention",[discussion],hint:"review_answer")
+        _ = try await call(b,"dev_progress",["taskId":discussion.uuidString,"phase":"testing","message":"checking reconnect"])
+        try await settle()
+        try await checkList(b,"attention",[])
+        try act(b,.complete,"verified")
+        try await settle()
+        try act(a,.accept)
+        try act(a,.close)
+        try await settle()
+        for node in [a,b] {
+            let decoded = try await call(node,"dev_status",["taskId":discussion.uuidString])
+            let value = try JSONDecoder().decode(DevJob.self,from:Data(decoded.utf8))
+            precondition(value == node.jobs[0] && value.closed == true && value.questions?.count == 2)
+            precondition(value.answers?.last?.text == "reconnect" && node.waking == nil)
+        }
+        print("Trusted clarifications, pending reply recovery, stale binding and closure passed")
     }
 }

@@ -5,6 +5,8 @@ struct DevProgress: Codable, Equatable, Sendable {
     let phase: String
     let message: String
     let updatedAt: Date
+    // Only a progress change made after a reply can clear its inbox reminder.
+    let answeredThrough: UUID?
 
     static let phases = ["developing", "testing", "waiting_approval", "publishing", "network_issue"]
 
@@ -17,6 +19,12 @@ struct DevProgress: Codable, Equatable, Sendable {
             throw Problem("请使用有效阶段及 1–240 字节的可共享单行摘要")
         }
     }
+}
+
+struct DevClarification: Codable, Equatable, Sendable {
+    let questionId: UUID
+    let text: String
+    static let limit = 3
 }
 
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
@@ -53,9 +61,12 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     private(set) var cancelRequest: String?
     private(set) var accepted: Bool?
     private(set) var closed: Bool?
+    private(set) var questions: [DevClarification]?
+    private(set) var answers: [DevClarification]?
 
-    var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil }
-    var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview }
+    var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil || answers != nil }
+    var requiresClarification: Bool { questions != nil || answers != nil || progress?.answeredThrough != nil }
+    var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview || requiresClarification }
 
     func permits(_ action: DevLifecycle.Action, executing: Bool = false) -> Bool {
         DevLifecycle.permits(action, incoming:incoming, state:state.rawValue, requested:cancelRequest != nil,
@@ -83,6 +94,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         value.cancelRequest = nil
         value.accepted = nil
         value.closed = nil
+        value.answers = nil
         return value
     }
 
@@ -92,17 +104,23 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         if accepted != nil || closed != nil { return self }
         var request = try Self(request:["taskId":id.uuidString,"repository":repository,"text":text])
         request.cancelRequest = cancelRequest
+        request.answers = answers
         return request
     }
 
-    func receivingReview(_ update: Self) throws -> Self {
+    func receivingReview(_ update: Self, supportsClarification: Bool = false) throws -> Self {
         guard incoming, !update.incoming, update.hasReview, update.accepted != false, update.closed != false,
               cancelRequest == nil || cancelRequest == update.cancelRequest,
               accepted == nil || update.accepted == true, closed == nil || update.closed == true,
               update.cancelRequest.map(DevLifecycle.validText) ?? true,
               DevLifecycle.validReview(state:state.rawValue, accepted:update.accepted == true, closed:update.closed == true)
         else { throw Problem("验收、关闭或取消请求冲突") }
+        guard supportsClarification || (!requiresClarification && !update.requiresClarification),
+              (closed == nil && accepted == nil && cancelRequest == nil) || answers == update.answers,
+              (update.answers ?? []).starts(with:answers ?? []) else { throw Problem("澄清回复冲突或对端版本不支持") }
         var merged = self
+        merged.answers = update.answers
+        try merged.validateClarifications()
         merged.cancelRequest = update.cancelRequest
         merged.accepted = update.accepted
         merged.closed = update.closed
@@ -159,7 +177,8 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             if let progress, progress.phase == phase && progress.message == message { return self }
             let seq = progress?.seq ?? 0
             guard seq < Int.max else { throw Problem("进度序号已达上限") }
-            let update = DevProgress(seq: seq + 1, phase: phase, message: message, updatedAt: Date())
+            let update = DevProgress(seq: seq + 1, phase: phase, message: message, updatedAt: Date(),
+                                     answeredThrough:answers?.last?.questionId)
             try update.validate()
             job.progress = update
         case (.claimed,"dev_block"):
@@ -183,17 +202,23 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         return job
     }
 
-    func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false) throws -> String {
+    func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false, supportsClarification: Bool = false) throws -> String {
+        guard supportsClarification || !requiresClarification else { throw Problem("对端不支持开发单澄清") }
         guard supportsLifecycle || !requiresLifecycle else { throw Problem("此单需双方升级并使用可信连接才能同步") }
         var snapshot = executionOnly
         if !supportsProgress { snapshot.progress = nil }
         return try snapshot.json()
     }
 
-    func mirroring(_ snapshot: Self, supportsProgress: Bool = true, supportsLifecycle: Bool = false) throws -> Self {
+    func mirroring(_ snapshot: Self, supportsProgress: Bool = true, supportsLifecycle: Bool = false,
+                   supportsClarification: Bool = false) throws -> Self {
         guard !snapshot.hasReview, supportsLifecycle || (!snapshot.requiresLifecycle && !requiresLifecycle)
         else { throw Problem("未协商生命周期或收到越权的发单端决定") }
+        guard supportsClarification || (!requiresClarification && !snapshot.requiresClarification),
+              (snapshot.questions ?? []).starts(with:questions ?? []) else { throw Problem("澄清问题冲突或对端版本不支持") }
         var merged = try executionOnly.mirroringExecution(snapshot, supportsProgress:supportsProgress)
+        merged.answers = answers
+        try merged.validateClarifications()
         merged.cancelRequest = cancelRequest
         merged.accepted = accepted
         merged.closed = closed
@@ -231,6 +256,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         verified.incoming = true
         verified.state = other.state
         verified.progress = other.progress
+        verified.questions = other.questions
         if other.state == .completed || other.state == .cancelled {
             verified.state = .claimed
             verified = try verified.applying(other.state == .completed ? .complete : .cancel,
@@ -256,5 +282,57 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return String(decoding:try encoder.encode(self),as:UTF8.self)
+    }
+}
+
+extension DevJob {
+    var unanswered: DevClarification? {
+        guard let last = questions?.last, last.questionId != answers?.last?.questionId else { return nil }
+        return last
+    }
+
+    var canAsk: Bool {
+        incoming && state == .claimed && cancelRequest == nil && unanswered == nil
+            && (questions?.count ?? 0) < DevClarification.limit
+    }
+
+    var canAnswer: Bool { !incoming && state == .claimed && cancelRequest == nil && unanswered != nil }
+
+    func clarifying(_ action: String, questionId: UUID, text: String) throws -> Self {
+        guard DevLifecycle.validText(text) else { throw Problem("请填写可共享的单行内容，最多 600 UTF-8 字节") }
+        let entry = DevClarification(questionId:questionId,text:text)
+        var job = self
+        switch (incoming,action) {
+        case (true,"dev_clarify"):
+            if questions?.contains(entry) == true { return self }
+            guard canAsk, questions?.contains(where:{ $0.questionId == questionId }) != true else {
+                throw Problem("仅开发中可用新问题 ID 提问。请先核对已有回复、取消请求和每单 \(DevClarification.limit) 轮上限")
+            }
+            job.questions = (questions ?? []) + [entry]
+        case (false,"dev_answer"):
+            if answers?.contains(entry) == true { return self }
+            guard canAnswer, unanswered?.questionId == questionId else { throw Problem("请核对原单当前待答的问题 ID") }
+            job.answers = (answers ?? []) + [entry]
+        default: throw Problem("仅接单方可提问，仅发单方可回复")
+        }
+        return job
+    }
+
+    // Each side owns an append-only stream. Validate their join after restoring
+    // locally owned fields, including when a reply crosses a result or cancellation.
+    private func validateClarifications() throws {
+        guard requiresClarification else { return }
+        let replies = answers ?? []
+        guard let questions, (1...DevClarification.limit).contains(questions.count),
+              [.claimed,.submitted,.completed,.blocked,.cancelled].contains(state),
+              answers?.isEmpty != true, (0...1).contains(questions.count - replies.count),
+              Set(questions.map(\.questionId)).count == questions.count,
+              questions.map(\.questionId).starts(with:replies.map(\.questionId)),
+              (questions + replies).allSatisfy({ DevLifecycle.validText($0.text) }) else {
+            throw Problem("开发单澄清记录不匹配")
+        }
+        if let id = progress?.answeredThrough, !replies.contains(where:{ $0.questionId == id }) {
+            throw Problem("进度引用了未知的澄清回复")
+        }
     }
 }

@@ -23,6 +23,8 @@ struct DevInboxItem: Identifiable {
         case claim
         case reviewCancellation = "review_cancellation"
         case checkExecution = "check_execution"
+        case answerQuestion = "answer_question"
+        case reviewAnswer = "review_answer"
         case reviewChanges = "review_changes"
         case reviewDelivery = "review_delivery"
         case close
@@ -36,6 +38,8 @@ struct DevInboxItem: Identifiable {
             case .claim: "已批准，请在对应仓库的项目会话中领取。"
             case .reviewCancellation: "请核对取消请求和会话。确认取消前请先停止执行。"
             case .checkExecution: "请核对分支、改动与会话后决定是否继续，勿重复领取。"
+            case .answerQuestion: "接单方有疑问，请核对原需求并回复。"
+            case .reviewAnswer: "发单方已回复，请核对后再继续。"
             case .reviewChanges: "请审查本机改动和测试。发布需另行授权。"
             case .reviewDelivery: "请核对交付内容和验收条件，决定是否验收。"
             case .close: "请核对结果，确认可以关闭本单。"
@@ -73,12 +77,16 @@ struct DevInboxItem: Identifiable {
                 case .pending: attention = .reviewRequest
                 case .approved: attention = .claim
                 case .claimed where execution == .needsReview: attention = .checkExecution
+                case .claimed where job.unanswered != nil: attention = nil
+                case .claimed where job.answers?.last?.questionId != job.progress?.answeredThrough: attention = .reviewAnswer
                 case .claimed where job.progress?.phase == "waiting_approval": attention = .reviewChanges
                 default: attention = nil
                 }
             }
         } else if job.state == .sending {
             attention = .checkDelivery
+        } else if job.canAnswer {
+            attention = .answerQuestion
         } else if lifecycleReady && job.permits(.accept) {
             attention = .reviewDelivery
         } else if lifecycleReady && job.permits(.close) {
@@ -109,6 +117,8 @@ struct DevInboxItem: Identifiable {
         if job.cancelRequest != nil { fields["cancelRequested"] = "true" }
         if job.accepted == true { fields["accepted"] = "true" }
         if job.closed == true { fields["closed"] = "true" }
+        if let questions = job.questions { fields["questionCount"] = String(questions.count) }
+        if job.canAnswer { fields["questionId"] = job.unanswered?.questionId.uuidString }
         fields["sync"] = sync?.rawValue
         fields["execution"] = execution?.rawValue
         fields["attention"] = attention?.rawValue
