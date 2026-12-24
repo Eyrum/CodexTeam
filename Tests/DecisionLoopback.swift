@@ -117,6 +117,9 @@ extension InviteLoopback {
         try await waitFor("stale acceptance") { worker.syncConflicts == [id] && owner.syncConflicts == [id] }
         guard owner.pendingSync[id] == acceptance, owner.jobs == [accepted], worker.jobs == [result],
               worker.pendingSync.isEmpty else { throw Problem("旧决定覆盖了关闭结果") }
+        guard owner.resumeNote.contains("待同步 1 单"), owner.resumeNote.contains("冲突 1 单"),
+              worker.resumeNote.contains("冲突 1 单"), !worker.resumeNote.contains("待同步")
+        else { throw Problem("本机待同步与接收冲突未分开提示") }
 
         // The correct copy has no outbox. Neither a new binding nor an
         // execution-only query can confirm the owner's saved decision.
@@ -131,6 +134,7 @@ extension InviteLoopback {
               (try? worker.resendDecision(result,to:reverse)) == nil else { throw Problem("连接或决定校验失效") }
         try owner.resendDecision(closed,to:target)
         guard let revision = owner.pendingSync[id], owner.syncBlocksEdits(id),
+              owner.resumeNote.contains("待同步 1 单"), !owner.resumeNote.contains("冲突"),
               (try? owner.resendDecision(closed,to:target)) == nil, owner.pendingSync[id] == revision,
               try progress().pendingCount == 1, try progress().accepted == 0,
               try owner.historyStore().pendingJobs(in:scope) == [id:revision] else {
@@ -139,6 +143,10 @@ extension InviteLoopback {
         try runSnapshot("create",ownerURL,replay)
         try await settle()
         func verify() throws {
+            for peer in [owner,worker] {
+                guard peer.resumeNote.contains("双方已绑定"), !peer.resumeNote.contains("待同步"),
+                      !peer.resumeNote.contains("冲突") else { throw Problem("回执后仍显示旧待发或冲突提示") }
+            }
             guard owner.jobs == [closed], worker.jobs == [result],
                   owner.waking == nil, worker.waking == nil, owner.intake.isEmpty, worker.intake.isEmpty,
                   try owner.historyStore().pendingJobs(in:scope).isEmpty,

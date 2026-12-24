@@ -135,6 +135,13 @@ extension InviteLoopback {
               owner.topic == nil, owner.jobs.isEmpty, owner.planTarget == nil, owner.pendingSync.isEmpty,
               worker.lifecycleBinding == nil, worker.jobs == [received], worker.syncConflicts.isEmpty
         else { throw Problem("自动恢复启用了错误的交付") }
+        guard worker.resumeNote.contains("等待对方"), !worker.resumeNote.contains("保留原库"),
+              !worker.resumeNote.contains(id.uuidString.prefix(8)), !worker.resumeNote.contains("private")
+        else { throw Problem("单端恢复时缺少等待提示或包含对方错误详情") }
+        for permission in Peer.Intake.allCases {
+            worker.setIntake(permission,enabled:true,version:worker.intakeVersion)
+        }
+        guard worker.intake.isEmpty else { throw Problem("单端恢复时允许预先接单") }
         try rejected("手动绑定") { try owner.bind(topic) }
         let other = try Topic("stored","other")
         try worker.bind(nil)
@@ -149,6 +156,11 @@ extension InviteLoopback {
         // Stand in for the operator supplying the verified original record.
         try edit(restore)
         try owner.bind(topic)
+        owner.tick()
+        guard owner.waitingForTopic, owner.resumeNote.contains("等待对方"),
+              owner.pendingSync == [id:revision], try db.pendingJobs(in:scope) == [id:revision],
+              worker.topic == nil, !worker.waitingForTopic, worker.resumeNote.isEmpty
+        else { throw Problem("对方绑定前等待提示或待发版本异常") }
         try worker.bind(topic)
         try await wait("valid replay") {
             owner.tick(); worker.tick()
@@ -157,6 +169,13 @@ extension InviteLoopback {
         guard owner.jobs == [closed], worker.jobs == [try received.receivingReview(closed,supportsPRReview:true,supportsCodeup:codeup)],
               owner.syncConflicts.isEmpty, worker.syncConflicts.isEmpty, try db.pendingJobs(in:scope).isEmpty
         else { throw Problem("恢复完整副本后未收到原决定回执") }
+        for peer in [owner,worker] {
+            guard !peer.waitingForTopic, peer.resumeNote.contains("双方已绑定"),
+                  !peer.resumeNote.contains("待同步"), peer.intake.isEmpty
+            else { throw Problem("收到原回执后仍显示等待或自动开启接单") }
+        }
+        worker.setIntake(.review,enabled:true,version:worker.intakeVersion)
+        guard worker.intake == [.review] else { throw Problem("双端就绪后不能重新开启接单") }
         if owner.member == 1 {
             owner.setIntake(.development,enabled:true,version:owner.intakeVersion)
             guard owner.intake.contains(.development) else { throw Problem("主连接未开启接单") }
@@ -165,11 +184,29 @@ extension InviteLoopback {
         try edit(changed)
         try rejected("重新绑定") { try owner.bind(topic) }
         try await wait("stored unbind") { worker.lifecycleBinding == nil }
+        guard worker.waitingForTopic, worker.resumeNote.contains("等待对方"),
+              !worker.resumeNote.contains("保留原库"), worker.intake.isEmpty
+        else { throw Problem("对方重绑失败后仍显示可同步或保留接单权限") }
         // Even text intake, which is available without a topic, needs a fresh action.
         owner.setIntake(.text,enabled:true,version:stale)
         guard owner.planTarget == nil, owner.topic == nil, owner.jobs.isEmpty,
               owner.intakeVersion != stale, owner.intake.isEmpty
         else { throw Problem("重新绑定失败后仍保留旧单与操作权限") }
+        let waiting = worker.intakeVersion
+        try edit(restore)
+        try owner.bind(topic)
+        try await wait("stored peer rebound") { owner.planTarget != nil && worker.planTarget != nil }
+        worker.setIntake(.text,enabled:true,version:waiting)
+        guard worker.intake.isEmpty, worker.resumeNote.contains("双方已绑定"),
+              worker.jobs.first?.closed == true, try db.pendingJobs(in:scope).isEmpty
+        else { throw Problem("等待期间的旧开关生效或原单未恢复") }
+        try owner.bind(nil)
+        try await wait("stored manual unbind") { worker.waitingForTopic }
+        guard owner.resumeNote.isEmpty, worker.intake.isEmpty, worker.planTarget == nil
+        else { throw Problem("主动解绑后仍显示已同步") }
+        worker.stop()
+        guard !worker.waitingForTopic, worker.resumeNote.isEmpty else { throw Problem("断线后仍显示等待") }
+        print("PASS topic readiness · \(provider) · local only, replay, blocked rebind, repair, stale intake, unbind and stop")
         print("PASS stored reviews · \(provider) · \(id.uuidString.prefix(8)) · \(cases.count) damaged copies, plan, import, binding, pending replay")
     }
 }

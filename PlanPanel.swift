@@ -315,6 +315,7 @@ private struct PlanMemberRow: View {
     private var status: String {
         guard peer.online else { return peer.status }
         guard peer.trustedMode else { return "邀请连接 · 请核对设备" }
+        if peer.waitingForTopic { return "本机已加载，等待对方绑定" }
         guard let target = peer.planTarget else { return "请双方绑定同一可信主题" }
         if let plan, target.topic != plan.topic { return "与父任务主题不同" }
         if replaced { return "可信设备已更换" }

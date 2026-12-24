@@ -30,6 +30,7 @@ import Network
         let first = host.trustedAddress
         try host.bind(topic)
         try guest.bind(topic)
+        try await wait("Bonjour topic binding") { host.lifecycleBinding != nil && guest.lifecycleBinding != nil }
         guest.setIntake(.review,enabled:true,version:guest.intakeVersion)
         guest.setIntake(.development,enabled:true,version:guest.intakeVersion)
         let review = Packet(id: UUID(), kind: "review", text: "bonjour fixture", topic: topic)
@@ -322,15 +323,20 @@ import Network
         try await wait("verified import") {
             [c,d].allSatisfy { $0.history.contains { $0.contains(note.text) } }
         }
-        for node in [c,d] { node.setIntake(.text,enabled:true,version:node.intakeVersion) }
+        try await wait("verified import binding") { c.lifecycleBinding != nil && d.lifecycleBinding != nil }
+        for node in [c,d] {
+            node.setIntake(.text,enabled:true,version:node.intakeVersion)
+            precondition(node.intake == [.text])
+        }
         c.connectionLost("test drop")
         try await wait("guest backoff") { !d.online && d.trustedMode }
         precondition(c.intake.isEmpty && d.intake.isEmpty && c.topic == nil && d.topic == nil)
         try await wait("automatic trusted reconnect") {
             d.tick(); d.tick()
-            return c.online && d.online
+            return c.online && d.online && c.lifecycleBinding != nil && d.lifecycleBinding != nil
         }
         for node in [c,d] {
+            precondition(node.resumeNote.contains("双方已绑定") && node.resumeNote.contains("接单未开启"))
             precondition(node.intake.isEmpty && node.topic == topic && node.jobs == [job])
             precondition(node.history.contains { $0.contains(note.text) } && node.waking == nil)
         }

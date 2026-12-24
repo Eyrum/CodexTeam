@@ -53,6 +53,7 @@ extension InviteLoopback {
         try await paired()
         try a.bind(topic)
         try b.bind(topic)
+        try await wait("sync topic binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
         b.setIntake(.development,enabled:true,version:b.intakeVersion)
         for id in [task, second] {
             _ = try await call(a,"dev_submit",id,["repository":repo,"text":"fixture"])

@@ -169,10 +169,11 @@ struct RuntimeInfo: Encodable, Equatable {
     private var offline: (topic: Topic, scope: String, db: HistoryStore, claimed: Set<UUID>)?
     private var syncQueue = DevSync()
     private(set) var bindingID = UUID()
-    private var remoteBinding: UUID?
+    @Published private var remoteBinding: UUID?
     private func updateRemoteBinding(_ value: UUID?) {
         guard value != remoteBinding else { return }
         if remoteBinding != nil { clearIntake(.remote) }
+        else { intakeVersion = UUID() } // Discard actions from the waiting state.
         remoteBinding = value
         lifecycleBinding = value != nil && supportsLifecycle ? UUID() : nil
     }
@@ -216,7 +217,23 @@ struct RuntimeInfo: Encodable, Equatable {
 
     private let historyURL: URL
     private var lastTopic: Topic?
-    @Published private(set) var resumeNote = ""
+    @Published private var restoreNotice = ""
+    // A matching resume scope only lets us load our own records. The other
+    // device confirms its binding after its own history has passed validation.
+    var waitingForTopic: Bool {
+        online && supportsSync && topic != nil && remoteBinding == nil
+    }
+    var resumeNote: String {
+        guard online, supportsSync, topic != nil else { return restoreNotice }
+        if waitingForTopic {
+            return "本机记录已加载，等待对方绑定同一主题。补发和接单已暂停。"
+        }
+        var note = "双方已绑定同一主题，可以同步开发单。"
+        if !pendingSync.isEmpty { note += "待同步 \(pendingSync.count) 单。" }
+        if !syncConflicts.isEmpty { note += "冲突 \(syncConflicts.count) 单，请核对原单。" }
+        if member == 1 && intake.isEmpty { note += "接单未开启。" }
+        return note
+    }
     @Published private(set) var importNote = ""
     private var localImport: (scope: String, expected: String)?
     private var remoteImport: String?
@@ -229,7 +246,7 @@ struct RuntimeInfo: Encodable, Equatable {
     let member: Int
     @Published private(set) var memberAlias = ""
     func canEnable(_ permission: Intake) -> Bool {
-        guard member == 1, online, !invites.pending else { return false }
+        guard member == 1, online, !invites.pending, !waitingForTopic else { return false }
         switch permission {
         case .text: return true
         case .review: return topic != nil && supportsHistory
@@ -346,16 +363,16 @@ struct RuntimeInfo: Encodable, Equatable {
         guard trustedMode, remoteInfo?.capabilities.contains("topicResumeV1") == true,
               lastTopic != nil || hello.resumeScope != nil else { return }
         guard let lastTopic, hello.resumeScope == lastTopic.scope(key: secret) else {
-            resumeNote = "双方上次主题不一致或有一端未绑定，请重新邀请确认。"
+            restoreNotice = "双方上次主题不一致或有一端未绑定，请重新邀请确认。"
             return
         }
         do {
             try applyBinding(lastTopic, restoring:true)
-            resumeNote = "已恢复上次主题和本机记录。接单需重新开启。"
+            restoreNotice = "已恢复上次主题和本机记录。接单需重新开启。"
         } catch let issue as HistoryStore.InvalidJob {
-            resumeNote = issue.localizedDescription
+            restoreNotice = issue.localizedDescription
         } catch {
-            resumeNote = "上次主题加载失败，请核对后手动绑定。"
+            restoreNotice = "上次主题加载失败，请核对后手动绑定。"
         }
     }
 
@@ -428,7 +445,7 @@ struct RuntimeInfo: Encodable, Equatable {
             do { loadedJobs = try store.jobs(in:key) }
             catch let issue as HistoryStore.InvalidJob {
                 clearBinding()
-                resumeNote = issue.localizedDescription
+                restoreNotice = issue.localizedDescription
                 throw issue
             }
             let pending = try store.pendingJobs(in:key)
@@ -455,12 +472,12 @@ struct RuntimeInfo: Encodable, Equatable {
         } else {
             if trustedMode { try historyStore().remember(nil, for: deviceID) }
             clearBinding()
-            resumeNote = ""
+            restoreNotice = ""
             return
         }
         if selection != topic {
             wakeNotes = [:]
-            resumeNote = ""
+            restoreNotice = ""
             clearImport()
         }
         topic = selection
@@ -668,7 +685,7 @@ struct RuntimeInfo: Encodable, Equatable {
         online = false
         wakeNotes = [:]
         lastTopic = nil
-        resumeNote = ""
+        restoreNotice = ""
         clearImport()
         remoteInfo = nil
         ephemeral = nil
@@ -824,7 +841,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     self.lastTopic = try self.historyStore().remembered(for: self.deviceID)
                     hello.resumeScope = self.lastTopic?.scope(key: self.secret)
                 } catch {
-                    self.resumeNote = "无法读取上次主题，请手动绑定。"
+                    self.restoreNotice = "无法读取上次主题，请手动绑定。"
                 }
             } else {
                 let local = Curve25519.KeyAgreement.PrivateKey()

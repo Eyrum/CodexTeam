@@ -138,7 +138,11 @@ struct TeamMenu: View {
         }
         if peer.online {
             Divider()
-            Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
+            if peer.waitingForTopic {
+                Text("等待对方绑定同一主题 · 接单已暂停")
+            } else {
+                Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
+            }
             IntakeControls(peer:peer)
             let version = peer.intakeVersion
             Button("关闭全部接单") { peer.closeIntake(version:version) }.disabled(peer.intake.isEmpty)
@@ -254,7 +258,10 @@ struct Dashboard: View {
 
     var bindingControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !peer.resumeNote.isEmpty { Text(peer.resumeNote).font(.callout).foregroundStyle(.secondary) }
+            if !peer.resumeNote.isEmpty {
+                Text(peer.resumeNote).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+            }
             if !peer.importNote.isEmpty { Text(peer.importNote).font(.callout).foregroundStyle(.secondary) }
             if let request = peer.invites.incoming, let offer = request.topic {
                 HStack {
