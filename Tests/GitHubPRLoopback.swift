@@ -304,12 +304,103 @@ extension InviteLoopback {
             print("PR CI recovery · \(replay.count) 项重跑 · failure → success · 成功后仍待确认")
         }
         print("PR CI · \(head.prefix(12)) · \(checked.ci.summary)")
-        try await a.acceptPR(checked,read:read)
-        try await wait("acceptance delivered") { b.jobs[0].accepted == true && a.pendingSync.isEmpty }
+        try await checkPRReconnect(a,b,topic:topic,checked:checked,read:read,fixtures:live == nil && replay == nil)
         try a.confirmLifecycle(.close,job:a.jobs[0],binding:a.lifecycleBinding!)
         try await wait("closure delivered") { b.jobs[0].closed == true && a.pendingSync.isEmpty }
         precondition(a.jobs[0].headSHA == head && b.jobs[0].prReplies == [fix] && b.jobs[0].originalDelivery?.headSHA == old)
         let source = replay != nil ? "CI replay" : live == nil ? "fixture" : "GitHub GET"
         print("PASS \(source) · \(repo)#\(number) · \(head.prefix(12)) · 修复、重启、重新核对、验收与关闭（本机隔离单）")
+    }
+
+    private static func checkPRReconnect(_ a: Peer, _ b: Peer, topic: Topic, checked: GitHubPR.Checked,
+                                         read: @escaping GitHubPR.Reader, fixtures: Bool) async throws {
+        let original = checked.request
+        let job = original.job
+        guard checked.ci.state.allowsReview else { throw Problem("请先处理 CI 状态并重新核对。") }
+        let forbidden: GitHubPR.Reader = { _,_ in preconditionFailure("stale read resumed") }
+        func reconnect() async throws {
+            try await wait("disconnected PR peers") { !b.online && b.trustedMode }
+            precondition(a.prRecheck == nil && b.prRecheck == nil)
+            try await wait("PR automatic reconnect",seconds:10) {
+                a.tick(); b.tick()
+                return a.online && b.online && a.topic == topic && b.topic == topic &&
+                    a.lifecycleBinding != nil && b.lifecycleBinding != nil &&
+                    a.pendingSync.isEmpty && b.pendingSync.isEmpty
+            }
+            precondition(b.prRecheck == nil)
+        }
+        let first = UUID()
+        a.openPRWindow(first,job:job,binding:original.binding)
+        // Let the last GitHub response arrive after the trusted connection drops.
+        do {
+            try await a.acceptPR(checked,read:{ request,resource in
+                let response = try await read(request,resource)
+                if resource == .metadata { await a.connectionLost("PR final read") }
+                return response
+            })
+            preconditionFailure("stale confirmation accepted")
+        } catch let error as Problem where error.localizedDescription.contains("连接、主题或原单") {}
+        a.closePRWindow(first)
+        try await reconnect()
+        guard let reminder = a.prRecheck, reminder.job == job, reminder.topic == topic,
+              reminder.binding != original.binding, a.jobs == [job], b.jobs[0].accepted == nil else {
+            throw Problem("连接恢复后未找到原单或出现提前验收")
+        }
+        do { try await a.acceptPR(checked,read:forbidden); preconditionFailure("old check after reconnect") } catch {}
+        do { try a.confirmLifecycle(.accept,job:job,binding:original.binding); preconditionFailure("stale manual acceptance") } catch {}
+        func request() throws -> GitHubPR {
+            try GitHubPR(job:job,binding:a.lifecycleBinding!,fork:original.fork,author:original.author,base:original.base)
+        }
+        if fixtures {
+            a.dismissPRRecheck(reminder)
+            precondition(a.prRecheck == nil && a.jobs == [job])
+            let second = UUID()
+            a.openPRWindow(second,job:job,binding:reminder.binding)
+            a.closePRWindow(first) // A late dismissal cannot close the new window.
+            do {
+                _ = try await a.checkPR(request(),read:{ request,resource in
+                    precondition(resource == .metadata,"CI must not start after losing the binding")
+                    let response = try await read(request,resource)
+                    await a.connectionLost("PR initial read")
+                    return response
+                })
+                preconditionFailure("disconnected initial read")
+            } catch let error as Problem where error.localizedDescription.contains("连接、主题或原单") {}
+            try await reconnect()
+            a.dismissPRRecheck(reminder)
+            precondition(a.prRecheck?.job == job && a.prRecheck?.binding != reminder.binding)
+            try a.bind(nil)
+            try await wait("clear reminder on unbind") { b.lifecycleBinding == nil }
+            try a.bind(topic)
+            try await wait("restore original topic") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+            precondition(a.prRecheck == nil)
+            a.openPRWindow(second,job:job,binding:a.lifecycleBinding!)
+            a.closePRWindow(second)
+            a.connectionLost("after closing the window")
+            try await reconnect()
+            precondition(a.prRecheck == nil && a.jobs == [job] && b.jobs[0].accepted == nil)
+            print("PR interruption: stale window, dismissal, early disconnect and unbind passed")
+        }
+        let current = try request()
+        a.openPRWindow(UUID(),job:job,binding:current.binding)
+        precondition(a.prRecheck == nil)
+        let fresh = try await a.checkPR(current,read:read)
+        var review = GitHubPR.Review()
+        review.replace(with:checked)
+        review.reviewed = true
+        review.replace(with:fresh)
+        guard !review.reviewed, review.history.entries.count == 1, review.changes.isEmpty,
+              fresh.baseSHA == checked.baseSHA, fresh.ci == checked.ci,
+              a.jobs == [job], b.jobs[0].accepted == nil else { throw Problem("请重新审查重连后的 PR 与 CI") }
+        // A separate confirmation has been saved. Drop before the ACK and
+        // require durable delivery, without offering another acceptance.
+        try await a.acceptPR(fresh,read:read)
+        let accepted = a.jobs[0]
+        precondition(accepted.accepted == true && a.pendingSync[job.id] != nil)
+        a.connectionLost("PR acceptance before ACK")
+        try await reconnect()
+        precondition(a.jobs == [accepted] && b.jobs[0].accepted == true && a.prRecheck == nil)
+        do { try await a.acceptPR(fresh,read:forbidden); preconditionFailure("duplicate acceptance") } catch {}
+        print("PR reconnect: interrupted confirmation rejected, fresh review, acceptance before ACK and resync passed")
     }
 }

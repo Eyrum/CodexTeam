@@ -1,5 +1,26 @@
 import SwiftUI
 
+struct PRRecheckBanner: View {
+    let job: DevJob
+    let reopen: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing:10) {
+            Image(systemName:"arrow.clockwise.circle").font(.title2).foregroundStyle(Color.accentColor)
+            VStack(alignment:.leading,spacing:3) {
+                Text("已重连 · 上次 PR 核对中断").fontWeight(.medium)
+                Text(verbatim:"\(job.repository) · \(job.id.uuidString.prefix(8)) · \(job.headSHA?.prefix(12) ?? "")")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Button("重新核对…",action:reopen).buttonStyle(.borderedProminent)
+            Button(action:dismiss) { Image(systemName:"xmark") }
+                .buttonStyle(.plain).help("忽略提醒，仍可从开发单打开").accessibilityLabel("忽略核对提醒")
+        }.padding(10).background(.quaternary.opacity(0.5),in:RoundedRectangle(cornerRadius:10))
+    }
+}
+
 struct GitHubCIHistory: View {
     let entries: [GitHubCI.History.Entry]
 
@@ -124,6 +145,7 @@ struct PRAcceptancePanel: View {
     let topic: Topic
     let finish: (String) -> Void
 
+    @State private var windowID = UUID()
     @State private var fork = ""
     @State private var author = ""
     @State private var base = "main"
@@ -315,7 +337,18 @@ struct PRAcceptancePanel: View {
                     }.buttonStyle(.borderedProminent).disabled(working || stale || !ready || !review.reviewed)
                 }
             }
-        }.onDisappear { review.follow(false); operation?.cancel() }
+        }.onAppear { peer.openPRWindow(windowID,job:job,binding:binding) }
+            .onChange(of:stale) { _,invalid in
+                guard invalid else { return }
+                operation?.cancel()
+                reset()
+                manualSHA = ""
+            }
+            .onDisappear {
+                peer.closePRWindow(windowID)
+                operation?.cancel()
+                reset()
+            }
             .textFieldStyle(.roundedBorder).textSelection(.enabled).padding(20).frame(width:580)
     }
 }

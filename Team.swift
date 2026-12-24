@@ -86,6 +86,7 @@ struct Dashboard: View {
     @State private var parent = ""
     @State private var review = ""
     @State private var showJobs = false
+    @State private var recheck: Peer.PRRecheck?
     @State private var showTrust = false
     @State private var showImport = false
     @State private var address = Dashboard.localIP()
@@ -301,6 +302,10 @@ struct Dashboard: View {
             if !peer.online { pairing }
             else {
                 bindingControls
+                if let target = peer.prRecheck {
+                    PRRecheckBanner(job:target.job, reopen:{ recheck = target },
+                                    dismiss:{ peer.dismissPRRecheck(target) })
+                }
                 Toggle("允许对方自动唤起本机 Codex", isOn: $peer.allow).toggleStyle(.switch)
                 Text(peer.checking ? "自检时暂不接单，结束后恢复原设置。" : "接单会使用本机 ChatGPT 额度。仅发送可共享的文本，关闭窗口后仍可接单。")
                     .font(.callout).foregroundStyle(.secondary)
@@ -353,6 +358,15 @@ struct Dashboard: View {
         }
         .sheet(isPresented:$showJobs) {
             if let topic = peer.topic { DevelopmentPanel(peer:peer, topic:topic) }
+        }
+        .sheet(item:$recheck) { target in
+            PRAcceptancePanel(peer:peer,job:target.job,binding:target.binding,topic:target.topic) { result in
+                recheck = nil
+                tip = result
+            }.id(target.id)
+        }
+        .onChange(of:peer.lifecycleBinding) { _,binding in
+            if recheck?.binding != binding { recheck = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in peer.stopWake() }
         .onChange(of: peer.topic) { _,_ in showJobs = false; showImport = false }

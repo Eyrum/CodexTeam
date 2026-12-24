@@ -204,10 +204,39 @@ private func testCIObservation(sha: String, batch: GitHubCIReplay, emptyStatuses
     precondition(entries.map(\.state) == [.pending,.failed,.pending,.passed])
     precondition(entries.map(\.source) == [.manual,.scheduled,.scheduled,.scheduled])
     precondition(entries.map(\.reruns) == [0,0,2,0] && entries.allSatisfy { $0.alreadyFinished == 0 })
+    func observe(_ reads: [Data], expectRecovery: Bool) async throws {
+        let pages = Pages(Array(repeating:valid,count:reads.count * 2),reads,emptyStatuses)
+        do {
+            let result = try await GitHubCIObservation.run(args + [String(reads.count-1),"--require-recovery"],
+                                                           fixture:{ try await pages.read($0) },pause:{})
+            precondition(expectRecovery && result.count == reads.count)
+        } catch let issue as Problem where issue.localizedDescription.contains("未连续观察") {
+            precondition(!expectRecovery)
+        }
+    }
+    func replace(_ data: Data, _ original: String, _ new: String) -> Data {
+        let text = String(decoding:data,as:UTF8.self)
+        precondition(text.contains(original))
+        return Data(text.replacingOccurrences(of:original,with:new).utf8)
+    }
+    let start = batch.initialFrames[0], failure = batch.failed, retry = batch.retryFrames[1], end = batch.recovered
+    let queued = replace(retry,"in_progress","queued")
+    try await observe([start,failure,retry,end],expectRecovery:true)
+    try await observe([start,start,failure,failure,queued,retry,end],expectRecovery:true)
+    try await observe([start,failure,queued,end],expectRecovery:false)
+    try await observe([start,failure,failure,end],expectRecovery:false)
+    try await observe([failure,failure,retry,end],expectRecovery:false)
+    try await observe([start,failure,start,replace(failure,"failure","success")],expectRecovery:false)
+    try await observe([start,failure,retry,replace(end,"success","cancelled")],expectRecovery:false)
+    try await observe([start,failure,replace(retry,"Swift","Python"),end],expectRecovery:false)
+    try await observe([start,failure,replace(retry,"Python","Other"),replace(end,"Swift","Another")],expectRecovery:false)
+    try await observe([start,failure,replace(retry,"org","other"),end],expectRecovery:false)
+    print("CI strict: same-job recovery, queued only, gaps, ambiguity and unrelated outcomes passed")
     let short = Pages([valid,valid],[batch.failed],emptyStatuses)
     let one = try await GitHubCIObservation.run(args + ["0"],fixture:{ try await short.read($0) },pause:{ preconditionFailure() })
     precondition(one.count == 1 && one.first?.state == .failed)
-    for bad in [args + ["-1"],args + ["11"],["org/..","7",sha],["org/project","0",sha],["org/project","7","bad"]] {
+    for bad in [args + ["-1"],args + ["11"],args + ["2","--require-recovery"],
+                ["org/..","7",sha],["org/project","0",sha],["org/project","7","bad"]] {
         let result = try? await GitHubCIObservation.run(bad,fixture:{ _ in preconditionFailure("invalid arguments") })
         precondition(result == nil)
     }

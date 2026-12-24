@@ -105,6 +105,10 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var pendingSync = [UUID:UUID]()
     @Published private(set) var syncConflicts = Set<UUID>()
     @Published private(set) var needsReview = Set<UUID>()
+    // Local navigation only. A disconnect drops the window, including its
+    // inputs, checked results and confirmation. Nothing goes into sync data.
+    private var prWindow: (id: UUID, binding: UUID, job: DevJob)?
+    @Published private var prReminder: (scope: String, task: UUID, sha: String, replies: Int)?
     private var offline: (topic: Topic, scope: String, db: HistoryStore, claimed: Set<UUID>)?
     private var syncQueue = DevSync()
     private var bindingID = UUID()
@@ -295,12 +299,14 @@ struct RuntimeInfo: Encodable, Equatable {
             jobs = loadedJobs
             db = store
             scope = key
+            if prReminder?.scope != key { prReminder = nil }
             history = rows.map { "\($0.kind) · \($0.id)\n\($0.text)" }
             for entry in uncertain { record("未确认 · \(entry.id) · 不自动重发") }
         } else {
             if trustedMode { try historyStore().remember(nil, for: deviceID) }
             if supportsSync { send(Packet(id:bindingID, kind:"dev_sync_end", text:"")) }
             resetSync()
+            prReminder = nil
             db = nil
             scope = nil
             jobs = []
@@ -477,6 +483,13 @@ struct RuntimeInfo: Encodable, Equatable {
             let event: Reconnect.Event = authenticationFailed
                 ? .authenticationFailed(reconnect.attempt) : .lost(reconnect.attempt)
             retryAt = reconnect.handle(event, now: now, jitter: .random(in: -0.2...0.2)).retryAt
+        }
+        if !trustedMode || authenticationFailed || (listener == nil && retryAt == nil) {
+            prReminder = nil
+        } else if let window = prWindow, window.binding == lifecycleBinding,
+                  let scope, let sha = window.job.headSHA, jobs.contains(window.job),
+                  !syncConflicts.contains(window.job.id) {
+            prReminder = (scope,window.job.id,sha,window.job.prReplies?.count ?? 0)
         }
         if !trustedMode || authenticationFailed {
             offline = nil
@@ -942,6 +955,7 @@ extension Peer {
     }
 
     private func resetSync() {
+        prWindow = nil
         remoteBinding = nil
         bindingID = UUID()
         syncQueue = DevSync()
@@ -1043,6 +1057,7 @@ extension Peer {
             jobs = try db.jobs(in:scope)
             throw error
         }
+        if prReminder?.task == item.id { prReminder = nil }
         // A clarification is not evidence that an interrupted session resumed.
         if old?.state != item.state || old?.progress != item.progress { needsReview.remove(item.id) }
         if revision != nil || pendingSync[item.id] == nil { syncConflicts.remove(item.id) }
@@ -1127,12 +1142,54 @@ extension Peer {
         return updated
     }
 
+    struct PRRecheck: Identifiable {
+        let job: DevJob
+        let topic: Topic
+        let binding: UUID
+        var id: UUID { binding }
+    }
+
+    var prRecheck: PRRecheck? {
+        guard let reminder = prReminder, reminder.scope == scope, let topic, let binding = lifecycleBinding,
+              online, trustedMode, !invites.pending, !syncConflicts.contains(reminder.task),
+              let item = jobs.first(where:{ $0.id == reminder.task }), supports(item),
+              item.state == .submitted, item.permits(.accept), item.headSHA == reminder.sha,
+              (item.prReplies?.count ?? 0) == reminder.replies else { return nil }
+        return PRRecheck(job:item,topic:topic,binding:binding)
+    }
+
+    func dismissPRRecheck(_ target: PRRecheck) {
+        guard target.binding == lifecycleBinding, prReminder?.task == target.job.id else { return }
+        prReminder = nil
+    }
+
+    func openPRWindow(_ id: UUID, job: DevJob, binding: UUID) {
+        guard job.state == .submitted, job.permits(.accept),
+              (try? validateDecision(job,binding:binding)) != nil else { return }
+        prWindow = (id,binding,job)
+        if prReminder?.task == job.id { prReminder = nil }
+    }
+
+    func closePRWindow(_ id: UUID) {
+        if prWindow?.id == id { prWindow = nil }
+    }
+
+    // A first page can arrive after disconnect. Do not start another page
+    // or the final metadata request on behalf of the old binding.
+    private func boundPRReader(_ read: @escaping GitHubPR.Reader) -> GitHubPR.Reader {
+        { request,resource in
+            try Task.checkCancellation()
+            try await self.validateDecision(request.job,binding:request.binding)
+            return try await read(request,resource)
+        }
+    }
+
     // The first read is for inspection only. A second, uncached read is required
     // for the GitHub acceptance button, even if the first response was recent.
     func checkPR(_ request: GitHubPR, read: @escaping GitHubPR.Reader = GitHubPR.read) async throws -> GitHubPR.Checked {
         try Task.checkCancellation()
         try validateDecision(request.job,binding:request.binding)
-        let checked = try await request.inspect(final:false,read:read)
+        let checked = try await request.inspect(final:false,read:boundPRReader(read))
         try Task.checkCancellation()
         try validateDecision(request.job,binding:request.binding)
         return checked
@@ -1142,7 +1199,7 @@ extension Peer {
         try Task.checkCancellation()
         try validateDecision(checked.request.job,binding:checked.request.binding)
         guard checked.ci.state.allowsReview else { throw Problem("请先处理 CI 状态并重新核对。") }
-        let latest = try await checked.request.inspect(final:true,read:read)
+        let latest = try await checked.request.inspect(final:true,read:boundPRReader(read))
         try Task.checkCancellation()
         try validateDecision(checked.request.job,binding:checked.request.binding)
         guard latest.baseSHA == checked.baseSHA else {
