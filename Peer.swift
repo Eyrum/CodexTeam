@@ -165,6 +165,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     let member: Int
+    @Published private(set) var memberAlias = ""
     private var accepting: Bool { member == 1 && allow }
 
     init(member: Int = 1, store: (any DeviceKeyStore)? = nil, historyURL: URL? = nil) {
@@ -292,8 +293,10 @@ struct RuntimeInfo: Encodable, Equatable {
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
             let loadedJobs = try store.jobs(in:key)
             let pending = try store.pendingJobs(in:key)
+            let alias = trustedMode ? try store.alias(for:deviceID) : ""
             if trustedMode { try store.remember(selection, for: deviceID) }
             resetSync()
+            memberAlias = alias
             pendingSync = pending
             if supportsSync {
                 for item in loadedJobs.reversed() where supports(item) && (item.incoming || supportsLifecycle) {
@@ -312,6 +315,7 @@ struct RuntimeInfo: Encodable, Equatable {
             if supportsSync { send(Packet(id:bindingID, kind:"dev_sync_end", text:"")) }
             resetSync()
             prReminder = nil
+            memberAlias = ""
             db = nil
             scope = nil
             jobs = []
@@ -521,6 +525,7 @@ struct RuntimeInfo: Encodable, Equatable {
         remoteConfirmed = false
         savedLocally = false
         savedRemotely = false
+        memberAlias = ""
         if listener == nil && retryAt == nil {
             stopDiscovery()
             retryTarget = nil
@@ -1240,17 +1245,23 @@ extension Peer {
     var planTarget: DevPlan.Target? {
         guard online, trustedMode, supportsDevelopment, !invites.pending,
               let binding = lifecycleBinding, let scope, let topic else { return nil }
-        return .init(member:member,topic:topic,scope:scope,binding:binding)
+        return .init(member:member,topic:topic,scope:scope,binding:binding,alias:memberAlias)
+    }
+
+    func renameMember(_ name: String, target: DevPlan.Target) throws {
+        guard target == planTarget, let db else { throw Problem("可信连接已变化，请重新选择成员") }
+        memberAlias = try db.setAlias(name,for:deviceID)
     }
 
     func assign(to target: DevPlan.Target, plan: DevPlan, repository: String, text: String,
+                replacing source: DevPlan.Child? = nil,
                 reply: @escaping (Bool,String) -> Void) throws {
         guard target == planTarget, target.topic == plan.topic, let db else {
             throw Problem("可信连接或主题已变化，请重新选择成员")
         }
         guard pending.isEmpty else { throw Problem("请等待该成员的上次回执") }
         let item = try DevJob(request:["repository":repository,"text":text])
-        try db.addChild(item,to:plan,target:target)
+        try db.addChild(item,to:plan,target:target,replacing:source)
         jobs.insert(item,at:0)
         try sendDevelopment(item,offer:true,id:UUID(),topic:target.topic,reply:reply)
     }

@@ -77,6 +77,14 @@ actor TestKeyStore: DeviceKeyStore {
 
     static func main() async throws {
         guard ProcessInfo.processInfo.environment["TEAM_BOX"] != nil else { throw Problem("Missing test inbox") }
+        if CommandLine.arguments.dropFirst().first == "--test-plan-blocks" {
+            do { try await checkPlans(mode:.enforce) }
+            catch {
+                print("FAIL plan controls · enforce · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--test-discovery" {
             try await checkBonjour()
             return

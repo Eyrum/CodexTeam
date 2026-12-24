@@ -2,7 +2,11 @@ import Foundation
 import CryptoKit
 
 extension InviteLoopback {
-    static func checkPlans() async throws {
+    // Only the negative handoff/archiving probes vary. Production writes always validate.
+    enum PlanTestMode: String { case observe, enforce }
+
+    static func checkPlans(mode: PlanTestMode = .observe) async throws {
+        try Bridge.prepare()
         let topic = try Topic("product","release")
         let repo = "fixture/project"
         let folder = Bridge.folder
@@ -41,6 +45,11 @@ extension InviteLoopback {
             try await wait("member binding") { owner.planTarget != nil && worker.lifecycleBinding != nil }
             worker.allow = member != 3
         }
+        let unnamed = owners[0].planTarget!
+        try owners[0].renameMember("  前端  ",target:unnamed)
+        try owners[1].renameMember("API",target:owners[1].planTarget!)
+        try owners[3].renameMember("QA",target:owners[3].planTarget!)
+        precondition(owners[0].memberAlias == "前端" && workers.allSatisfy { $0.memberAlias.isEmpty })
         let targets = owners.map { $0.planTarget! }
         precondition(Set(targets.map(\.scope)).count == 4)
         func check(_ ok: Bool) throws { if !ok { throw Problem("unexpected plan result") } }
@@ -75,6 +84,10 @@ extension InviteLoopback {
             }
         }
         try stale(owners[0],targets[1],plan)
+        try stale(owners[0],unnamed,plan)
+        try rejects { try owners[0].renameMember("过期",target:unnamed) }
+        try rejects { try owners[0].renameMember("a\nb",target:targets[0]) }
+        try rejects { try owners[0].renameMember(String(repeating:"x",count:21),target:targets[0]) }
         try stale(owners[0],targets[0],DevPlan(title:"other",topic:Topic("product","other")))
         try stale(owners[0],targets[0],DevPlan(title:"not saved",topic:topic))
         try check(db.children(of:plan).isEmpty)
@@ -121,6 +134,7 @@ extension InviteLoopback {
 
         owners[0].connectionLost("fixture")
         try await wait("one member offline") { !workers[0].online }
+        precondition(owners[0].memberAlias.isEmpty)
         try stale(owners[0],targets[0],plan)
         try await call(workers[0],"dev_progress",["taskId":ids[0].uuidString,"phase":"testing","message":"offline"])
         func act(_ peer: Peer, _ action: DevLifecycle.Action) throws {
@@ -144,6 +158,7 @@ extension InviteLoopback {
             return owners[0].planTarget != nil && owners[0].jobs.first?.progress?.message == "offline"
         }
         try await settle(0)
+        precondition(owners[0].memberAlias == "前端")
         try stale(owners[0],targets[0],plan)
         try act(workers[0],.cancel)
         try await settle(0)
@@ -156,6 +171,104 @@ extension InviteLoopback {
         owners[1].allow = true
         try await call(workers[1],"dev_submit",["repository":repo,"text":"reverse"],ok:false)
         precondition(owners[1].jobs.count == 1)
+
+        // Observe only reads the policy verdict. Enforce also drives the real write paths
+        // against the temporary stores, and requires the expected refusal with no changes.
+        var probes = 0
+        func probe(_ reason: String, read: () throws -> Void, write: () throws -> Void) throws {
+            let before = try db.children(of:plan)
+            let jobs = (owners + workers).map(\.jobs)
+            let plans = try db.plans()
+            do {
+                switch mode {
+                case .observe: try read()
+                case .enforce: try write()
+                }
+                throw Problem("unexpectedly allowed: " + reason)
+            } catch let error as Problem where error.localizedDescription == reason {
+                probes += 1
+            }
+            try check(db.children(of:plan) == before && db.plans() == plans)
+            precondition((owners + workers).map(\.jobs) == jobs)
+        }
+        func blocked(_ parent: DevPlan, _ source: DevPlan.Child?, _ index: Int, _ reason: String) throws {
+            let peer = owners[index], target = peer.planTarget!
+            try probe(reason,read:{
+                try db.checkAssignment(parent,target:target,replacing:source)
+            },write:{
+                try peer.assign(to:target,plan:parent,repository:repo,text:"must not send",replacing:source) { _,_ in
+                    preconditionFailure("unexpected callback")
+                }
+            })
+        }
+        func prematureArchive() throws {
+            try probe("请先关闭所有开发单并等待回执",read:{
+                try db.checkArchive(plan,archive:true)
+            },write:{ try db.setArchived(true,plan:plan) })
+        }
+        let invalid = "原单已变化或不可交接，请重新核对"
+        try prematureArchive()
+        try blocked(plan,final.children[0],1,invalid)
+        try blocked(plan,final.children[1],0,invalid)
+        try blocked(plan,final.children[2],2,"请交接给其他成员")
+        try act(owners[0],.close)
+        try act(owners[3],.close)
+        try blocked(plan,db.children(of:plan)[0],1,invalid)
+        try prematureArchive()
+        try await settle(0)
+        try await settle(3)
+        let source = try db.children(of:plan)[2]
+        let other = try DevPlan(title:"separate",topic:topic)
+        try db.createPlan(other)
+        try blocked(other,source,1,invalid)
+        workers[1].allow = false
+        var delivered: Bool?
+        let successorText = "only this new description"
+        try owners[1].assign(to:targets[1],plan:plan,repository:repo,text:successorText,replacing:source) { ok,_ in
+            delivered = ok
+        }
+        try await wait("handoff refused") { delivered != nil }
+        let uncertain = try snapshot()
+        let reservedID = uncertain.children[4].id
+        precondition(delivered == false && uncertain.total == 4 && uncertain.children.count == 5
+                     && uncertain.stage(uncertain.children[2]) == .replacing
+                     && !workers[1].jobs.contains { $0.id == reservedID })
+        workers[1].allow = true
+        for _ in 0..<2 {
+            try await call(owners[1],"dev_submit",["taskId":reservedID.uuidString,"repository":repo,"text":successorText])
+        }
+        try await settle(1)
+        let replacementJob = workers[1].jobs[0]
+        let visible = try replacementJob.json()
+        precondition(replacementJob.state == .pending && replacementJob.id != source.id && replacementJob.id == reservedID
+                     && workers[1].jobs.filter({ $0.id == reservedID }).count == 1
+                     && replacementJob.text == successorText && !visible.contains(source.id.uuidString)
+                     && !visible.contains(source.job.text) && !visible.contains(plan.title) && !visible.contains("API"))
+        let handoff = try snapshot()
+        precondition(handoff.total == 4 && handoff.children.count == 5 && handoff.exceptions == 2
+                     && handoff.children[2].successor == replacementJob.id && handoff.children[4].previous == source.id
+                     && handoff.stage(handoff.children[2]) == .replaced && handoff.accepted == 1)
+        try blocked(plan,source,1,invalid)
+        try prematureArchive()
+        try workers[1].decide(replacementJob,approve:true)
+        try await call(workers[1],"dev_claim",["taskId":replacementJob.id.uuidString,"repository":repo])
+        try await settle(1)
+        try act(workers[1],.complete)
+        try await settle(1)
+        try act(owners[1],.accept)
+        try await settle(1)
+        try act(owners[1],.close)
+        try await settle(1)
+        let closed = try snapshot()
+        precondition(closed.total == 4 && closed.accepted == 2 && closed.children[2].job == source.job)
+        let archived = try db.setArchived(true,plan:plan)
+        try check(reopened.plans().contains(archived) && archived.archived)
+        try blocked(archived,nil,1,"请先恢复已归档的父任务")
+        let restored = try reopened.setArchived(false,plan:archived)
+        try check(db.plans().contains(restored) && !restored.archived && restored != plan)
+        try blocked(plan,nil,1,"父任务已变化，请重新核对")
+        try check(probes == 11 && db.children(of:restored) == closed.children)
+        print("PASS plan controls · \(mode.rawValue) · \(probes) probes · retry and handoff 2/4 · archive and restore")
 
         // Change only the fourth saved device. Identical topic names never transfer ownership.
         let fourth = owners[3]
@@ -176,17 +289,18 @@ extension InviteLoopback {
         try fourth.bind(topic)
         try replacementWorker.bind(topic)
         try await wait("replacement binding") { fourth.planTarget != nil && replacementWorker.lifecycleBinding != nil }
-        try stale(fourth,targets[3],plan)
-        try stale(fourth,fourth.planTarget!,plan)
+        precondition(fourth.memberAlias.isEmpty)
+        try stale(fourth,targets[3],restored)
+        try stale(fourth,fourth.planTarget!,restored)
         precondition(fourth.jobs.isEmpty && replacementWorker.jobs.isEmpty)
-        try check(db.children(of:plan) == final.children)
+        try check(db.children(of:restored) == closed.children)
         let another = try DevPlan(title:"second plan",topic:topic)
         try db.createPlan(another)
         replacementWorker.allow = true
         var received = false
         try fourth.assign(to:fourth.planTarget!,plan:another,repository:repo,text:"new work") { ok,_ in received = ok }
         try await wait("new assignment only") { received }
-        try check(db.children(of:another).count == 1 && db.children(of:plan) == final.children)
+        try check(db.children(of:another).count == 1 && db.children(of:restored) == closed.children)
         precondition(replacementWorker.jobs.count == 1 && replacementWorker.jobs[0].text == "new work")
         print("PASS local plans: 4 isolated members, offline recovery, stale draft, retry, receipt-based 1/4 and replacement")
     }

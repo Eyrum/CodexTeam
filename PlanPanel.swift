@@ -10,8 +10,18 @@ import SwiftUI
     @State private var targets = [DevPlan.Target]()
     @State private var conflicts = Set<UUID>()
     @State private var creating = false
+    @State private var confirmArchive = false
+    @State private var handoff: Handoff?
     @State private var problem = ""
     @State private var notice = ""
+
+    private struct Handoff: Identifiable {
+        let id = UUID()
+        let plan: DevPlan
+        let source: DevPlan.Child
+        let target: DevPlan.Target
+        let peer: Peer
+    }
 
     private func loadPlans(select plan: DevPlan? = nil) {
         do {
@@ -19,7 +29,8 @@ import SwiftUI
             let db = try store ?? primary.historyStore()
             store = db
             plans = try db.plans()
-            selected = plan ?? selected ?? plans.first
+            let preferred = plan?.id ?? selected?.id
+            selected = plans.first { $0.id == preferred } ?? plans.first { !$0.archived } ?? plans.first
             problem = ""
             refresh()
         } catch { problem = error.localizedDescription }
@@ -40,6 +51,50 @@ import SwiftUI
         } catch { children = []; problem = error.localizedDescription }
     }
 
+    private func toggleArchive(_ plan: DevPlan) {
+        do {
+            guard let store, conflicts.isEmpty else { throw Problem("请先核对同步冲突") }
+            let updated = try store.setArchived(!plan.archived,plan:plan)
+            loadPlans(select:updated)
+            notice = updated.archived ? "已归档，仍可从父任务菜单查看或恢复。" : "已恢复，可以继续分派。"
+        } catch {
+            loadPlans()
+            notice = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder private func planMenu(_ current: DevPlan) -> some View {
+        Menu {
+            ForEach([false,true],id:\.self) { archived in
+                let group = plans.filter { $0.archived == archived }
+                if !group.isEmpty {
+                    Section(archived ? "已归档" : "进行中") {
+                        ForEach(group) { plan in
+                            Button("\(plan.title) · \(plan.topic.projectId) / \(plan.topic.conversationId) · \(plan.id.uuidString.prefix(8))") {
+                                selected = plan
+                                notice = ""
+                                refresh()
+                            }
+                        }
+                    }
+                }
+            }
+        } label: { Text(verbatim:current.title).lineLimit(1) }.frame(maxWidth:265)
+        Text(verbatim:"\(current.topic.projectId) / \(current.topic.conversationId)")
+            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+        Spacer()
+        Text(current.id.uuidString.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
+        Button(current.archived ? "恢复归档…" : "归档…") { confirmArchive = true }
+            .disabled(!problem.isEmpty || !conflicts.isEmpty)
+            .confirmationDialog(current.archived ? "恢复父任务并允许继续分派？" : "归档父任务并停止新分派？",
+                                isPresented:$confirmArchive,titleVisibility:.visible) {
+                Button(current.archived ? "恢复" : "归档") { toggleArchive(current) }
+                Button("取消",role:.cancel) {}
+            } message: {
+                Text("仅影响本机分工表。归档前需关闭所有开发单，并收到回执。历史和验收记录会保留。")
+            }
+    }
+
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             HStack {
@@ -49,21 +104,7 @@ import SwiftUI
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let selected {
-                HStack {
-                    Menu {
-                        ForEach(plans) { plan in
-                            Button("\(plan.title) · \(plan.topic.projectId) / \(plan.topic.conversationId) · \(plan.id.uuidString.prefix(8))") {
-                                self.selected = plan
-                                notice = ""
-                                refresh()
-                            }
-                        }
-                    } label: { Text(verbatim:selected.title).lineLimit(1) }.frame(maxWidth:310)
-                    Text(verbatim:"\(selected.topic.projectId) / \(selected.topic.conversationId)")
-                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                    Spacer()
-                    Text(selected.id.uuidString.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                }
+                HStack { planMenu(selected) }
             } else if problem.isEmpty {
                 Text("新建本机父任务，再为每位成员分别写一张开发单。").foregroundStyle(.secondary)
             }
@@ -75,7 +116,8 @@ import SwiftUI
                     }
                 }
             }.padding(12).background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:12))
-            Text("成员 1 是主连接，只有主连接接入本机 MCP 和自动接单。退出分工窗口后仍保持各连接。")
+            Text(selected?.archived == true ? "已归档 · 恢复后可继续分派和交接。各成员的开发单仍可独立查看。" :
+                 "成员 1 是主连接，只有主连接接入本机 MCP 和自动接单。返回后仍保持连接。")
                 .font(.callout).foregroundStyle(.secondary)
             if !problem.isEmpty {
                 HStack {
@@ -89,7 +131,7 @@ import SwiftUI
             Text("父任务和分工表仅保存在本机。成员仅收到各自的开发单，须分别批准和验收。")
                 .foregroundStyle(.secondary)
         }
-        .padding(22).frame(width:720,height:610)
+        .padding(22).frame(width:740,height:630)
         .onAppear { loadPlans() }
         .sheet(isPresented:$creating) {
             NewPlanPanel(topic:members.compactMap { $0.planTarget?.topic }.first) { plan in
@@ -99,33 +141,68 @@ import SwiftUI
                 loadPlans(select:plan)
             }
         }
+        .sheet(item:$handoff) { item in
+            AssignmentPanel(peer:item.peer,plan:item.plan,target:item.target,source:item.source,
+                            sourceConflict:conflicts.contains(item.source.id)) { result in
+                notice = result
+                refresh()
+            }
+        }
+    }
+
+    @ViewBuilder private func handoffMenu(_ child: DevPlan.Child) -> some View {
+        if let selected, !selected.archived, child.canHandOff, !conflicts.contains(child.id) {
+            let options = targets.filter { target in
+                target.topic == selected.topic && target.member != child.member && target.scope != child.scope
+                    && !children.contains { $0.member == target.member && !$0.matches(target) }
+            }
+            Menu("交接…") {
+                ForEach(options,id:\.member) { target in
+                    Button(target.label) {
+                        guard let peer = members.first(where:{ $0.planTarget == target }) else {
+                            notice = "连接已变化，请重新选择成员。"
+                            return
+                        }
+                        handoff = Handoff(plan:selected,source:child,target:target,peer:peer)
+                    }
+                }
+            }.fixedSize().disabled(options.isEmpty)
+                .help("交接给同一主题下的其他可信成员，按新单重新批准。")
+        }
     }
 
     @ViewBuilder private func summary(_ progress: DevPlan.Progress) -> some View {
         HStack {
-            Text("已验收 \(progress.accepted) / \(children.count)").font(.headline)
-            ProgressView(value:Double(progress.accepted),total:Double(max(1,children.count))).tint(.teal)
+            Text("已验收 \(progress.accepted) / \(progress.total)").font(.headline)
+            ProgressView(value:Double(progress.accepted),total:Double(max(1,progress.total))).tint(.teal)
             Text("待验收 \(progress.awaitingReview)　异常 \(progress.exceptions)").monospacedDigit()
         }
         ScrollView {
             VStack(alignment:.leading,spacing:10) {
                 if children.isEmpty {
-                    Text("选择已绑定同一可信主题的成员，点「分派」添加子任务。")
+                    Text(selected?.archived == true ? "归档时没有子任务。" : "选择已绑定同一可信主题的成员，点「分派」添加子任务。")
                         .foregroundStyle(.secondary).padding(.vertical,20)
                 }
                 ForEach(children) { child in
-                    let connected = targets.contains { child.matches($0) }
+                    let connected = targets.first { child.matches($0) }
                     VStack(alignment:.leading,spacing:5) {
                         HStack {
-                            Text("成员 \(child.member)").bold()
+                            Text(connected?.label ?? "成员 \(child.member)").bold().lineLimit(1)
                             Text(child.id.uuidString.prefix(8)).font(.caption.monospaced())
-                            if connected { Text(verbatim:child.job.repository).lineLimit(1) }
+                            if connected != nil { Text(verbatim:child.job.repository).lineLimit(1) }
                             else { Text("原连接未就绪 · 上次记录").foregroundStyle(.secondary) }
                             Spacer()
                             if child.job.closed == true { Text("已关闭").foregroundStyle(.secondary) }
                             Text(progress.stage(child).rawValue).bold()
+                            handoffMenu(child)
                         }
-                        if connected {
+                        if let previous = child.previous {
+                            Text("接续 \(previous.uuidString.prefix(8))").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let successor = child.successor {
+                            Text("转交至 \(successor.uuidString.prefix(8)) · 原单保留，不重复计数").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if connected != nil {
                             Text(verbatim:child.job.text).lineLimit(2)
                             if child.job.state == .claimed, let last = child.job.progress {
                                 Text(verbatim:"最近进度 · " + last.message).foregroundStyle(.secondary).lineLimit(2)
@@ -147,6 +224,9 @@ private struct PlanMemberRow: View {
     @State private var settings = false
     @State private var inbox = false
     @State private var draft: Draft?
+    @State private var editing: DevPlan.Target?
+    @State private var name = ""
+    @State private var problem = ""
 
     struct Draft: Identifiable {
         let id = UUID()
@@ -170,14 +250,26 @@ private struct PlanMemberRow: View {
     var body: some View {
         HStack {
             Circle().fill(peer.planTarget != nil ? Color.green : Color.secondary).frame(width:8,height:8)
-            Text("成员 \(peer.member)").bold()
+            Text(peer.planTarget?.label ?? "成员 \(peer.member)").bold().lineLimit(1)
+                .frame(maxWidth:145,alignment:.leading)
+            Button {
+                guard let target = peer.planTarget else { return }
+                name = target.alias
+                problem = ""
+                editing = target
+            } label: { Image(systemName:"pencil") }
+                .buttonStyle(.borderless).disabled(peer.planTarget == nil)
+                .help("为这台可信设备设置本机备注")
+                .popover(isPresented:Binding(get:{ editing != nil },set:{ if !$0 { editing = nil } })) {
+                    if let target = editing { aliasEditor(target) }
+                }
             Text(status).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
             Spacer()
             Button(peer.trustCode != nil ? "核对设备" : "连接设置") { settings = true }
             Button("开发单") { inbox = true }.disabled(peer.planTarget == nil)
             Button("分派…") {
                 if let plan, let target = peer.planTarget { draft = Draft(plan:plan,target:target) }
-            }.disabled(plan == nil || peer.planTarget?.topic != plan?.topic || replaced)
+            }.disabled(plan?.archived != false || peer.planTarget?.topic != plan?.topic || replaced)
         }
         .sheet(isPresented:$settings) { Dashboard(peer:peer,memberSettings:true) }
         .sheet(isPresented:$inbox) {
@@ -191,6 +283,25 @@ private struct PlanMemberRow: View {
         .sheet(item:$draft) { item in
             AssignmentPanel(peer:peer,plan:item.plan,target:item.target) { report($0) }
         }
+    }
+
+    private func aliasEditor(_ target: DevPlan.Target) -> some View {
+        VStack(alignment:.leading,spacing:10) {
+            Text("成员 \(target.member) · 本机备注").font(.headline)
+            TextField("例如前端同事，留空清除",text:$name).textFieldStyle(.roundedBorder)
+            Text("只保存在本机，跟随当前可信设备。").foregroundStyle(.secondary)
+            if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
+            HStack {
+                Spacer()
+                Button("取消") { editing = nil }
+                Button("保存") {
+                    do {
+                        try peer.renameMember(name,target:target)
+                        editing = nil
+                    } catch { problem = error.localizedDescription }
+                }.buttonStyle(.borderedProminent)
+            }
+        }.padding(16).frame(width:295)
     }
 }
 
@@ -232,35 +343,51 @@ struct AssignmentPanel: View {
     @ObservedObject var peer: Peer
     let plan: DevPlan
     let target: DevPlan.Target
+    var source: DevPlan.Child? = nil
+    var sourceConflict = false
     let report: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var repository = ""
     @State private var request = ""
     @State private var problem = ""
+    @State private var confirmed = false
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            Text("分派给成员 \(target.member)").font(.title2.bold())
+            Text((source == nil ? "分派给" : "交接给") + target.label).font(.title2.bold())
             Text(verbatim:"\(plan.title) · \(target.topic.projectId) / \(target.topic.conversationId)")
+            if let source {
+                Text("原单 · 成员 \(source.member) · \(source.id.uuidString.prefix(8)) · \(source.job.state.label)")
+                    .textSelection(.enabled)
+                Text("请重新填写可分享的内容。原单和历史仍留在原连接，新成员需重新批准。新单接替原单的进度份额。")
+                    .fixedSize(horizontal:false,vertical:true)
+            }
             TextField("GitHub 上游，如 owner/repo",text:$repository)
             TextField("仅填写该成员可见的开发目标、限制和验收要求",text:$request,axis:.vertical).lineLimit(4...9)
             Text("只发送仓库和本张开发单。未确认送达时，在该成员的「开发单」里刷新或按原 ID 重试。")
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if peer.planTarget != target { Text("连接已变化，请返回并重新选择成员。").foregroundStyle(.orange) }
+            if sourceConflict { Text("原单存在同步冲突，请先核对。").foregroundStyle(.orange) }
+            if source != nil {
+                Toggle("已核对接收成员与新单内容，确认交接",isOn:$confirmed)
+                    .onChange(of:repository) { _,_ in confirmed = false }
+                    .onChange(of:request) { _,_ in confirmed = false }
+            }
             if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
             HStack {
                 Text("\(request.utf8.count) / 6000 字节").foregroundStyle(.secondary)
                 Spacer()
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("发送给成员 \(target.member)") {
+                Button(source == nil ? "发送给成员 \(target.member)" : "确认交接并发送") {
                     do {
-                        try peer.assign(to:target,plan:plan,repository:repository,text:request) { ok, result in
-                            report("成员 \(target.member) · " + (ok ? "已送达" : result))
+                        try peer.assign(to:target,plan:plan,repository:repository,text:request,replacing:source) { ok, result in
+                            report(target.label + " · " + (ok ? "已送达" : result))
                         }
                         dismiss()
                     } catch { problem = error.localizedDescription }
                 }.buttonStyle(.borderedProminent)
-                    .disabled(peer.planTarget != target || repository.isEmpty || request.isEmpty || request.utf8.count > 6000)
+                    .disabled(peer.planTarget != target || repository.isEmpty || request.isEmpty || request.utf8.count > 6000
+                              || sourceConflict || (source != nil && !confirmed))
             }
         }.textFieldStyle(.roundedBorder).padding(22).frame(width:500)
     }

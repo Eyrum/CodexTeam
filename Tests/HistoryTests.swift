@@ -75,5 +75,24 @@ func testHistoryStore() throws {
     try db.put(event(a.id,"collision"),in:"collision",pending:false)
     try check((try? db.importConfirmed(from:source,into:"collision")) == nil,"拒绝同 ID 冲突")
     try check(db.jobs(in:"collision").isEmpty,"冲突回滚")
+    let old = dir.appendingPathComponent("build25.sqlite")
+    let parent = UUID().uuidString
+    try check(sqlite3_open(old.path,&handle) == SQLITE_OK,"旧版父任务库")
+    let schema = """
+        PRAGMA user_version=1;
+        CREATE TABLE dev_plan(id TEXT PRIMARY KEY,j TEXT NOT NULL);
+        INSERT INTO dev_plan VALUES('\(parent)','{"id":"\(parent)","title":"旧任务","topic":{"projectId":"product","conversationId":"release"}}');
+        """
+    try check(sqlite3_exec(handle,schema,nil,nil,nil) == SQLITE_OK,"旧版父任务记录")
+    sqlite3_close(handle)
+    let upgraded = try HistoryStore(url:old)
+    guard let original = try upgraded.plans().first else { throw Problem("旧版父任务丢失") }
+    try check(!original.archived && original.revision == nil && original.title == "旧任务","旧父任务默认进行中")
+    let saved = try upgraded.setArchived(true,plan:original)
+    try check(HistoryStore(url:old).plans() == [saved] && saved.archived,"重启保留归档")
+    try upgraded.setAlias("  后端  ",for:"device-A")
+    try check(HistoryStore(url:old).alias(for:"device-A") == "后端" && upgraded.alias(for:"device-B").isEmpty,"备注随设备保留")
+    try upgraded.setAlias(" ",for:"device-A")
+    try check(upgraded.alias(for:"device-A").isEmpty,"清除原备注")
     print("HistoryStore 测试通过")
 }

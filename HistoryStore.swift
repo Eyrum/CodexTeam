@@ -33,10 +33,12 @@ final class HistoryStore {
             CREATE TABLE IF NOT EXISTS help_draft_attempt(s TEXT NOT NULL,i TEXT NOT NULL,q TEXT NOT NULL,
                 PRIMARY KEY(s,i,q));
             CREATE TABLE IF NOT EXISTS remembered_topic(device TEXT PRIMARY KEY,j TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS member_alias(device TEXT PRIMARY KEY,name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS dev_plan(id TEXT PRIMARY KEY,j TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS dev_child(parent TEXT NOT NULL,member INTEGER NOT NULL,
                 s TEXT NOT NULL,i TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS dev_child_parent ON dev_child(parent);
+            CREATE TABLE IF NOT EXISTS dev_handoff(previous TEXT PRIMARY KEY,successor TEXT NOT NULL UNIQUE);
             PRAGMA user_version=1;
             COMMIT;
             """
@@ -103,6 +105,22 @@ final class HistoryStore {
         try rows("SELECT j FROM development WHERE s=? ORDER BY rowid DESC", [scope], DevJob.self)
     }
 
+    func alias(for device: String) throws -> String {
+        try rows("SELECT json_quote(name) FROM member_alias WHERE device=?", [device], String.self).first ?? ""
+    }
+
+    @discardableResult
+    func setAlias(_ input: String, for device: String) throws -> String {
+        let name = input.trimmingCharacters(in:.whitespacesAndNewlines)
+        if name.isEmpty {
+            _ = try run("DELETE FROM member_alias WHERE device=?", [device])
+        } else {
+            guard DevLifecycle.validText(name), name.count <= 20 else { throw Problem("备注限 20 个单行字符") }
+            _ = try run("INSERT OR REPLACE INTO member_alias VALUES(?,?)", [device,name])
+        }
+        return name
+    }
+
     func createPlan(_ plan: DevPlan) throws {
         let json = String(decoding:try JSONEncoder().encode(plan),as:UTF8.self)
         _ = try run("INSERT INTO dev_plan VALUES(?,?)", [plan.id.uuidString,json])
@@ -116,37 +134,94 @@ final class HistoryStore {
         // A missing or damaged job must never silently shrink the denominator.
         let result = try rows("""
             SELECT json_object('member',c.member,'scope',c.s,'id',c.i,'job',json(d.j),
+                'previous',before.previous,'successor',after.successor,
                 'pending',json(CASE WHEN p.i IS NULL THEN 'false' ELSE 'true' END))
             FROM dev_child c LEFT JOIN development d ON d.s=c.s AND d.i=c.i
             LEFT JOIN development_pending p ON p.s=c.s AND p.i=c.i
+            LEFT JOIN dev_handoff before ON before.successor=c.i
+            LEFT JOIN dev_handoff after ON after.previous=c.i
             WHERE c.parent=? ORDER BY c.rowid
             """, [plan.id.uuidString], DevPlan.Child.self)
         guard result.allSatisfy({ $0.job.id == $0.id && !$0.job.incoming && DevPlan.members.contains($0.member) })
         else { throw Problem("子任务与原开发单不匹配") }
+        let ids = Set(result.map(\.id))
+        guard result.allSatisfy({ child in
+            (child.successor.map(ids.contains) ?? true) && (child.previous.map(ids.contains) ?? true)
+        }) else { throw Problem("交接记录与父任务不匹配") }
         return result
     }
 
-    // Reserve the outgoing ID and its owner atomically, before sending anything.
-    func addChild(_ job: DevJob, to plan: DevPlan, target: DevPlan.Target) throws {
-        guard !job.incoming, job.state == .sending, DevPlan.members.contains(target.member),
-              plan.topic == target.topic else { throw Problem("请核对成员和父任务主题") }
-        let parent = plan.id.uuidString, member = String(target.member)
+    private func planTransaction<T>(_ body: () throws -> T) throws -> T {
         _ = try run("BEGIN IMMEDIATE", [])
         do {
-            guard try rows("SELECT j FROM dev_plan WHERE id=?", [parent], DevPlan.self).first == plan else {
-                throw Problem("父任务已变化，请重新核对")
-            }
-            let conflicts = try rows("""
-                SELECT 1 FROM dev_child WHERE parent=? AND
-                ((member=? AND s<>?) OR (member<>? AND s=?)) LIMIT 1
-                """, [parent,member,target.scope,member,target.scope], Int.self)
-            guard conflicts.isEmpty else { throw Problem("原成员的可信设备已变化，请核对分工") }
-            try writeJob(job,replacing:nil,in:target.scope)
-            _ = try run("INSERT INTO dev_child VALUES(?,?,?,?)", [parent,member,target.scope,job.id.uuidString])
+            let value = try body()
             _ = try run("COMMIT", [])
+            return value
         } catch {
             _ = try? run("ROLLBACK", [])
             throw error
+        }
+    }
+
+    private func checkPlan(_ plan: DevPlan) throws {
+        guard try rows("SELECT j FROM dev_plan WHERE id=?", [plan.id.uuidString], DevPlan.self).first == plan
+        else { throw Problem("父任务已变化，请重新核对") }
+    }
+
+    func checkArchive(_ plan: DevPlan, archive: Bool) throws {
+        try checkPlan(plan)
+        guard archive != plan.archived else { throw Problem("请重新核对归档状态") }
+        if archive {
+            guard try children(of:plan).allSatisfy({ $0.job.closed == true && !$0.pending })
+            else { throw Problem("请先关闭所有开发单并等待回执") }
+        }
+    }
+
+    @discardableResult
+    func setArchived(_ archive: Bool, plan: DevPlan) throws -> DevPlan {
+        try planTransaction {
+            try checkArchive(plan,archive:archive)
+            let updated = plan.settingArchive(archive)
+            let json = String(decoding:try JSONEncoder().encode(updated),as:UTF8.self)
+            _ = try run("UPDATE dev_plan SET j=? WHERE id=?", [json,plan.id.uuidString])
+            return updated
+        }
+    }
+
+    func checkAssignment(_ plan: DevPlan, target: DevPlan.Target, replacing source: DevPlan.Child?) throws {
+        try checkPlan(plan)
+        guard !plan.archived else { throw Problem("请先恢复已归档的父任务") }
+        guard DevPlan.members.contains(target.member), plan.topic == target.topic else {
+            throw Problem("请核对成员和父任务主题")
+        }
+        let member = String(target.member)
+        let conflicts = try rows("""
+            SELECT 1 FROM dev_child WHERE parent=? AND
+            ((member=? AND s<>?) OR (member<>? AND s=?)) LIMIT 1
+            """, [plan.id.uuidString,member,target.scope,member,target.scope], Int.self)
+        guard conflicts.isEmpty else { throw Problem("原成员的可信设备已变化，请核对分工") }
+        if let source {
+            guard source.member != target.member, source.scope != target.scope else {
+                throw Problem("请交接给其他成员")
+            }
+            guard source.canHandOff, try children(of:plan).contains(source) else {
+                throw Problem("原单已变化或不可交接，请重新核对")
+            }
+        }
+    }
+
+    // The outgoing ID, owner and optional replacement link commit before network I/O.
+    func addChild(_ job: DevJob, to plan: DevPlan, target: DevPlan.Target,
+                  replacing source: DevPlan.Child? = nil) throws {
+        guard !job.incoming, job.state == .sending else { throw Problem("只可分派新开发单") }
+        try planTransaction {
+            try checkAssignment(plan,target:target,replacing:source)
+            try writeJob(job,replacing:nil,in:target.scope)
+            _ = try run("INSERT INTO dev_child VALUES(?,?,?,?)",
+                        [plan.id.uuidString,String(target.member),target.scope,job.id.uuidString])
+            if let source {
+                _ = try run("INSERT INTO dev_handoff VALUES(?,?)", [source.id.uuidString,job.id.uuidString])
+            }
         }
     }
 
