@@ -46,7 +46,7 @@ extension InviteLoopback {
             precondition(list.first?["attention"] == hint)
         }
         func claim(text: String = "read only") async throws -> UUID {
-            b.allow = true
+            b.setIntake(.development,enabled:true,version:b.intakeVersion)
             let task = UUID()
             let fields = ["taskId":task.uuidString,"repository":repo]
             _ = try await call(a,"dev_submit",fields.merging(["text":text]){x,_ in x})

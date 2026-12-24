@@ -78,7 +78,13 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published var status = "未连接"
     @Published var online = false
     @Published var history = [String]()
-    @Published var allow = false
+    enum Intake: String, CaseIterable {
+        case text = "文本任务"
+        case review = "共享评审"
+        case development = "新开发单"
+    }
+    @Published private(set) var intake = Set<Intake>()
+    @Published private(set) var intakeVersion = UUID()
     @Published var busy = false
     @Published var remaining = 8
     @Published var invitation = ""
@@ -121,6 +127,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private var remoteBinding: UUID? {
         didSet {
             if remoteBinding != oldValue {
+                if oldValue != nil { clearIntake() }
                 lifecycleBinding = remoteBinding != nil && supportsLifecycle ? UUID() : nil
             }
         }
@@ -134,6 +141,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private var db: HistoryStore?
     private var scope: String?
     var testing = false
+    var testIntakeOnConnect = false
 #if LOOPBACK_TEST
     var omitCodeupCapability = false
 #endif
@@ -175,7 +183,44 @@ struct RuntimeInfo: Encodable, Equatable {
 
     let member: Int
     @Published private(set) var memberAlias = ""
-    private var accepting: Bool { member == 1 && allow }
+    func canEnable(_ permission: Intake) -> Bool {
+        guard member == 1, online, !invites.pending else { return false }
+        switch permission {
+        case .text: return true
+        case .review: return topic != nil && supportsHistory
+        case .development: return topic != nil && supportsDevelopment
+        }
+    }
+
+    // Local UI actions carry the revision they were displayed for. An old
+    // menu or toggle must not grant intake to a new binding or undo revocation.
+    func setIntake(_ permission: Intake, enabled: Bool, version: UUID) {
+        guard version == intakeVersion, enabled != intake.contains(permission) else { return }
+        if enabled {
+            guard canEnable(permission) else { return }
+            intake.insert(permission)
+        } else {
+            intake.remove(permission)
+        }
+        intakeVersion = UUID()
+    }
+
+    private func clearIntake() {
+        intake.removeAll()
+        intakeVersion = UUID()
+    }
+
+    private func accepting(_ permission: Intake) -> Bool {
+        intake.contains(permission) && canEnable(permission)
+    }
+
+    private func acceptingEvent(_ kind: String) -> Bool {
+        switch kind {
+        case "ask", "delegate": return accepting(.text)
+        case "review": return accepting(.review)
+        default: return false
+        }
+    }
 
     init(member: Int = 1, store: (any DeviceKeyStore)? = nil, historyURL: URL? = nil) {
         precondition(DevPlan.members.contains(member))
@@ -503,7 +548,6 @@ struct RuntimeInfo: Encodable, Equatable {
         trustedAddress = ""
         trustedMode = false
         secret = Data()
-        allow = false
         connectionLost(message)
     }
 
@@ -562,7 +606,6 @@ struct RuntimeInfo: Encodable, Equatable {
         db = nil
         scope = nil
         history.removeAll()
-        allow = false
         if let retryAt {
             status = "约 \(Int(ceil(retryAt - now))) 秒后重连"
         } else {
@@ -779,6 +822,12 @@ struct RuntimeInfo: Encodable, Equatable {
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
                         try self.bind(Topic("fixture", name))
                     }
+                    if self.testing && self.testIntakeOnConnect {
+                        self.testIntakeOnConnect = false
+                        for kind in Intake.allCases {
+                            self.setIntake(kind,enabled:true,version:self.intakeVersion)
+                        }
+                    }
                     self.status = self.trustedMode ? "可信设备已连接" : "已加密连接"
                     self.record("已配对")
                 } else { self.handle(msg) }
@@ -917,8 +966,9 @@ struct RuntimeInfo: Encodable, Equatable {
         case "recover":
             do {
                 try validate(msg)
-                guard accepting, let db, let scope, let ref = msg.parentTaskId,
-                      let saved = try db.get(ref, in: scope) else { throw Problem("对端没有对应记录或未开启接单") }
+                guard let db, let scope, let ref = msg.parentTaskId,
+                      let saved = try db.get(ref, in: scope), acceptingEvent(saved.kind)
+                else { throw Problem("对端没有对应记录或未开启相应接单权限") }
                 let text: String
                 if saved.kind == "review" { text = "评审已发布" }
                 else if let result = try db.get(ref + ":result", in: scope) { text = result.text }
@@ -929,7 +979,9 @@ struct RuntimeInfo: Encodable, Equatable {
             do {
                 try validate(msg)
                 guard !invites.pending else { throw Problem("对端正在确认主题") }
-                guard accepting else { throw Problem("对端未开启接单") }
+                guard acceptingEvent(msg.kind) else {
+                    throw Problem(msg.kind == "review" ? "对端未开启共享评审" : "对端未开启文本任务")
+                }
                 guard !checking, !busy else { throw Problem("对端正忙，请稍后重试") }
                 guard !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { throw Problem("消息长度无效") }
                 let context = msg.topic == nil ? "" : try localHistory(msg)
@@ -996,6 +1048,7 @@ extension Peer {
 
     private func resetSync() {
         prWindow = nil
+        if remoteBinding == nil { clearIntake() }
         remoteBinding = nil
         bindingID = UUID()
         syncQueue = DevSync()
@@ -1435,7 +1488,7 @@ extension Peer {
                     }
                     item = existing
                 } else {
-                    guard accepting else { throw Problem("对端未开启接单") }
+                    guard accepting(.development) else { throw Problem("对端未开启新开发单") }
                     guard jobs.filter({ $0.incoming && $0.state == .pending }).count < 20 else {
                         throw Problem("对端待批准开发单已满")
                     }

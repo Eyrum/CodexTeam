@@ -43,7 +43,7 @@ extension InviteLoopback {
             precondition(owner.planTarget == nil)
             try worker.bind(topic)
             try await wait("member binding") { owner.planTarget != nil && worker.lifecycleBinding != nil }
-            worker.allow = member != 3
+            worker.setIntake(.development,enabled:member != 3,version:worker.intakeVersion)
         }
         let unnamed = owners[0].planTarget!
         try owners[0].renameMember("  前端  ",target:unnamed)
@@ -103,7 +103,7 @@ extension InviteLoopback {
         precondition(owners.allSatisfy { $0.removalImpact == .init(open:1,unsynced:0) })
         let ids = initial.children.map(\.id)
         precondition(Set(ids).count == 4 && initial.accepted == 0 && initial.stage(initial.children[2]) == .delivery)
-        workers[2].allow = true
+        workers[2].setIntake(.development,enabled:true,version:workers[2].intakeVersion)
         for _ in 0..<2 {
             try await call(owners[2],"dev_submit",["taskId":ids[2].uuidString,"repository":repo,"text":messages[2]])
         }
@@ -171,7 +171,10 @@ extension InviteLoopback {
         precondition(final.children.map(\.id) == ids && final.accepted == 1 && final.exceptions == 3)
         precondition(final.children.map(final.stage) == [.cancelled,.accepted,.rejected,.blocked])
         // Additional coordinator connections cannot grant incoming execution or orders.
-        owners[1].allow = true
+        for permission in Peer.Intake.allCases {
+            owners[1].setIntake(permission,enabled:true,version:owners[1].intakeVersion)
+        }
+        precondition(owners[1].intake.isEmpty)
         try await call(workers[1],"dev_submit",["repository":repo,"text":"reverse"],ok:false)
         precondition(owners[1].jobs.count == 1)
 
@@ -224,7 +227,7 @@ extension InviteLoopback {
         let other = try DevPlan(title:"separate",topic:topic)
         try db.createPlan(other)
         try blocked(other,source,1,invalid)
-        workers[1].allow = false
+        workers[1].setIntake(.development,enabled:false,version:workers[1].intakeVersion)
         var delivered: Bool?
         let successorText = "only this new description"
         try owners[1].assign(to:targets[1],plan:plan,repository:repo,text:successorText,replacing:source) { ok,_ in
@@ -236,7 +239,7 @@ extension InviteLoopback {
         precondition(delivered == false && uncertain.total == 4 && uncertain.children.count == 5
                      && uncertain.stage(uncertain.children[2]) == .replacing
                      && !workers[1].jobs.contains { $0.id == reservedID })
-        workers[1].allow = true
+        workers[1].setIntake(.development,enabled:true,version:workers[1].intakeVersion)
         for _ in 0..<2 {
             try await call(owners[1],"dev_submit",["taskId":reservedID.uuidString,"repository":repo,"text":successorText])
         }
@@ -301,7 +304,7 @@ extension InviteLoopback {
         try check(db.children(of:restored) == closed.children)
         let another = try DevPlan(title:"second plan",topic:topic)
         try db.createPlan(another)
-        replacementWorker.allow = true
+        replacementWorker.setIntake(.development,enabled:true,version:replacementWorker.intakeVersion)
         var received = false
         try fourth.assign(to:fourth.planTarget!,plan:another,repository:repo,text:"new work") { ok,_ in received = ok }
         try await wait("new assignment only") { received }

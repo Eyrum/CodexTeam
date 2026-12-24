@@ -65,7 +65,7 @@ extension InviteLoopback {
             if a.topic == nil { try a.bind(topic); try b.bind(topic) }
             try await wait("Codeup binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
             precondition(a.supportsCodeup == !legacy && b.supportsCodeup == !legacy)
-            b.allow = true
+            b.setIntake(.development,enabled:true,version:b.intakeVersion)
         }
         func settle() async throws {
             try await wait("Codeup sync") {

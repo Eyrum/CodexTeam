@@ -34,7 +34,7 @@ import AppKit
             do {
                 if let port = env["TEAM_PORT"] { try peer.join("127.0.0.1:\(port)#\(encoded)") }
                 else { try peer.host(address: "127.0.0.1", key: key, port: 0) }
-                peer.allow = env["TEAM_TEST_ALLOW"] == "1"
+                peer.testIntakeOnConnect = env["TEAM_TEST_ALLOW"] == "1"
                 start(peer)
                 RunLoop.main.run()
             } catch { print(error.localizedDescription); exit(1) }
@@ -61,6 +61,20 @@ import AppKit
     }
 }
 
+struct IntakeControls: View {
+    @ObservedObject var peer: Peer
+
+    var body: some View {
+        let version = peer.intakeVersion
+        ForEach(Peer.Intake.allCases, id:\.self) { permission in
+            Toggle(permission.rawValue, isOn:Binding(
+                get: { peer.intake.contains(permission) },
+                set: { peer.setIntake(permission,enabled:$0,version:version) }
+            )).disabled(!peer.intake.contains(permission) && !peer.canEnable(permission))
+        }
+    }
+}
+
 struct TeamMenu: View {
     @ObservedObject var peer: Peer
     let additional: [Peer]
@@ -71,7 +85,12 @@ struct TeamMenu: View {
             openWindow(id: "team")
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
-        Toggle("允许自动接单", isOn: $peer.allow).disabled(!peer.online)
+        if peer.online {
+            Divider()
+            Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
+            IntakeControls(peer:peer)
+            Divider()
+        }
         Button("断开主连接") { peer.stop() }
         Button("断开全部连接") { for node in [peer] + additional { node.stop() } }
         Divider()
@@ -347,9 +366,14 @@ struct Dashboard: View {
                     PRRecheckBanner(job:target.job, reopen:{ recheck = target },
                                     dismiss:{ peer.dismissPRRecheck(target) })
                 }
-                Toggle("允许对方自动唤起本机 Codex", isOn: $peer.allow).toggleStyle(.switch)
-                Text(peer.checking ? "自检时暂不接单，结束后恢复原设置。" : "接单会使用本机 ChatGPT 额度。仅发送可共享的文本，关闭窗口后仍可接单。")
-                    .font(.callout).foregroundStyle(.secondary)
+                HStack(spacing:16) {
+                    Text("允许接收").font(.callout.weight(.medium))
+                    IntakeControls(peer:peer).toggleStyle(.switch)
+                }
+                Text(peer.topic == nil
+                     ? "未绑定时仅可接收文本任务，会调用本机 Codex。绑定主题后需重新开启。"
+                     : "文本任务会调用本机 Codex。新开发单仍需本人批准。关闭窗口后授权保留，换绑或断线后关闭。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             ScrollViewReader { proxy in
                 ScrollView {

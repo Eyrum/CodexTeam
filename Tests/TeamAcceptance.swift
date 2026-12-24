@@ -99,7 +99,7 @@ import Foundation
         for peer in peers { try peer.bind(topic) }
         try await wait("绑定测试主题",connecting:true) { peers.allSatisfy { $0.planTarget != nil } }
         guard peers.allSatisfy({ $0.trustedMode && $0.remoteInfo == RuntimeInfo.local &&
-            $0.jobs.isEmpty && !$0.allow && (mode != "lan" || ($0.usesLAN && PairAcceptance.native)) })
+            $0.jobs.isEmpty && $0.intake.isEmpty && (mode != "lan" || ($0.usesLAN && PairAcceptance.native)) })
         else { throw Problem("构建、测试主题或物理局域网条件不符") }
         // Use one random per-run nonce for the comparison only. Pairwise
         // transport keys remain independent, including for two guests on one Mac.
@@ -120,7 +120,7 @@ import Foundation
             try await wait("核对启动会话") { peer.checkpoints["run"] != nil }
             guard let nonce = Data(base64Encoded:peer.checkpoints["run"] ?? ""), nonce.count == 32
             else { throw Problem("缺少本次核对值") }
-            peer.allow = true
+            peer.setIntake(.development,enabled:true,version:peer.intakeVersion)
             peer.checkpoint("slot",value:"\(count)-\(slot)")
             peer.checkpoint("boot",value:try PairAcceptance.bootTag(key:nonce))
         }
@@ -134,7 +134,7 @@ import Foundation
     private func verifyReconnect(_ peer: Peer, previous: DevPlan.Target) throws {
         guard let target = peer.planTarget, target.binding != previous.binding,
               target.scope == previous.scope, target.topic == topic, target.alias == previous.alias,
-              peer.remoteInfo == RuntimeInfo.local, peer.canRetry, !peer.allow, peer.waking == nil,
+              peer.remoteInfo == RuntimeInfo.local, peer.canRetry, peer.intake.isEmpty, peer.waking == nil,
               peer.remaining == 0, mode != "lan" || peer.usesLAN else {
             throw Problem("重连后设备、主题、备注、接单权限或网络不符")
         }
@@ -145,7 +145,7 @@ import Foundation
         guard let previous = peer.planTarget, peer.jobs.first?.state == .claimed else { throw Problem("领取未确认") }
         peer.checkpoint("claimed",value:"ok")
         try await wait("单成员中断") { !peer.online }
-        guard peer.trustedMode, peer.jobs.isEmpty, peer.planTarget == nil, !peer.allow else {
+        guard peer.trustedMode, peer.jobs.isEmpty, peer.planTarget == nil, peer.intake.isEmpty else {
             throw Problem("中断后仍有活动绑定或接单权限")
         }
         // No tick until the offline writes and the durable outbox have been checked.
@@ -203,11 +203,11 @@ import Foundation
             guard let closed = peer.jobs.first, closed.id == job.id, (closed.accepted == true) == (step.result == .completed),
                   closed.state == step.result else { throw Problem("关闭结果不符") }
             if step.round == 2 { try verifyReconnect(peer,previous:binding) }
-            if step.interrupt && index+1 < mine.count { peer.allow = true }
+            if step.interrupt && index+1 < mine.count { peer.setIntake(.development,enabled:true,version:peer.intakeVersion) }
             peer.checkpoint("closed-\(step.round)",value:"ok")
             log("\(job.id.uuidString.prefix(8)) · \(closed.state.label) · 已关闭")
         }
-        peer.allow = false
+        peer.setIntake(.development,enabled:false,version:peer.intakeVersion)
         guard try peer.historyStore().plans().isEmpty, peer.memberAlias.isEmpty,
               peer.jobs.map(\.text) == mine.reversed().map(\.text),
               peer.inbox.allSatisfy({ $0.attention == nil && $0.sync == nil }) else { throw Problem("成员隔离或待办核对失败") }

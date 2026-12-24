@@ -22,7 +22,6 @@ import CryptoKit
         b.testing = true
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         try b.host(address:"127.0.0.1",key:key,port:0)
-        b.allow = true
         let poll = Task {
             while !Task.isCancelled {
                 Bridge.drain(b)
@@ -49,6 +48,7 @@ import CryptoKit
         for _ in 0..<150 where !b.online { try await Task.sleep(for:.milliseconds(50)) }
         let topic = try Topic("fixture","wake")
         try b.bind(topic)
+        b.setIntake(.development,enabled:true,version:b.intakeVersion)
         let id = UUID()
         let goal = "仅修复 labels.py 中 normalize 函数的首尾空白处理，保持内部空格。只改 labels.py。运行 python3 -B test_labels.py。不要提交或发布。"
         let fields = ["taskId":id.uuidString,"text":goal,"repository":"fixture-org/demo","projectId":"fixture","conversationId":"wake"]

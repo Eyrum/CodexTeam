@@ -4,9 +4,9 @@ cd "$(dirname "$0")"
 app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
-version=0.8.0
-suffix=-alpha.3
-build=32
+version=0.9.0
+suffix=-alpha.1
+build=33
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -62,7 +62,7 @@ if [[ "${1:-}" == "--test" ]]; then
     "$temp/check"
 fi
 if [[ "${1:-}" == "--test" || "${1:-}" == "--test-plan-blocks" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" || "${1:-}" == "--test-ci-recovery" || "${1:-}" == "--observe-pr-ci" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift -D LOOPBACK_TEST Tests/InviteLoopback.swift Tests/CodeupLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift -D LOOPBACK_TEST Tests/InviteLoopback.swift Tests/IntakeLoopback.swift Tests/CodeupLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check" "$@"
     exit 0
 fi

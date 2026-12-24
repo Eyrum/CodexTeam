@@ -53,7 +53,7 @@ extension InviteLoopback {
         try await paired()
         try a.bind(topic)
         try b.bind(topic)
-        b.allow = true
+        b.setIntake(.development,enabled:true,version:b.intakeVersion)
         for id in [task, second] {
             _ = try await call(a,"dev_submit",id,["repository":repo,"text":"fixture"])
             let received = b.jobs.first { $0.id == id }!
@@ -87,7 +87,7 @@ extension InviteLoopback {
         precondition(duplicate?.progress?.seq == 2)
         try await recover()
         precondition(a.jobs.first { $0.id == task }?.progress == duplicate?.progress)
-        precondition(!a.allow && !b.allow && b.waking == nil && b.needsReview.contains(task))
+        precondition(a.intake.isEmpty && b.intake.isEmpty && b.waking == nil && b.needsReview.contains(task))
         precondition(a.needsReview.contains(task), "replayed progress does not prove execution")
         precondition(b.inbox.count == 2 && b.inbox.allSatisfy { $0.attention == .checkExecution })
         precondition(!a.inbox.contains { $0.matches(.attention) })

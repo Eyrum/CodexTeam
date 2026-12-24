@@ -103,7 +103,7 @@ struct SessionKey: DeviceKeyStore {
 
     private func verifyConnection(_ label: String) async throws {
         guard peer.trustedMode, peer.remoteInfo == RuntimeInfo.local, peer.canRetry,
-              peer.lifecycleBinding != nil, peer.supportsHelp, peer.supportsPRReview, !peer.allow, peer.waking == nil else {
+              peer.lifecycleBinding != nil, peer.supportsHelp, peer.supportsPRReview, peer.intake.isEmpty, peer.waking == nil else {
             throw Problem("连接能力、构建、主题或接单状态不符")
         }
         let other = try await exchange(label,bootTag)
@@ -156,7 +156,7 @@ struct SessionKey: DeviceKeyStore {
     private func begin(_ number: Int) async throws {
         stage = "发送 T\(number)"
         let incoming = number == 3 ? host : !host
-        peer.allow = incoming
+        peer.setIntake(.development,enabled:incoming,version:peer.intakeVersion)
         let subject = number == 4 ? "T4 · 模拟 PR 评审，无真实提交" : "T\(number) · Codex Team 只读验收"
         guard try await exchange(stage,"ready") == "ready" else { throw Problem("对端未准备接单") }
         if !incoming {
@@ -166,7 +166,7 @@ struct SessionKey: DeviceKeyStore {
         guard let job = peer.jobs.first, job.repository == repo, job.text == subject, job.incoming == incoming,
               !ids.contains(job.id) else { throw Problem("开发单方向、内容或编号错误") }
         ids.append(job.id)
-        peer.allow = false
+        peer.setIntake(.development,enabled:false,version:peer.intakeVersion)
     }
 
     private func decide(_ action: DevLifecycle.Action, note: String = "") throws {
@@ -337,7 +337,7 @@ struct SessionKey: DeviceKeyStore {
         }
         try await check("03d",.claimed,b:"review_advice",phase:"testing")
         // Step 4 proves that a disconnect disables intake and preserves the discussion.
-        if !host { peer.allow = true }
+        if !host { peer.setIntake(.development,enabled:true,version:peer.intakeVersion) }
         try await reconnect()
         try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true)
         if !host {

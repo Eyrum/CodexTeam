@@ -30,7 +30,8 @@ import Network
         let first = host.trustedAddress
         try host.bind(topic)
         try guest.bind(topic)
-        guest.allow = true
+        guest.setIntake(.review,enabled:true,version:guest.intakeVersion)
+        guest.setIntake(.development,enabled:true,version:guest.intakeVersion)
         let review = Packet(id: UUID(), kind: "review", text: "bonjour fixture", topic: topic)
         let order = Packet(id: UUID(), kind: "dev_submit",
                            text: #"{"repository":"fixture/demo","text":"read only"}"#, topic: topic)
@@ -50,7 +51,7 @@ import Network
             guest.tick(); host.tick(); return guest.online && host.online
         }
         guard first != host.trustedAddress, guest.topic == topic && host.topic == topic,
-              !guest.allow, !host.allow else { throw Problem("restoration mismatch") }
+              guest.intake.isEmpty, host.intake.isEmpty else { throw Problem("restoration mismatch") }
         for node in [host, guest] {
             guard node.jobs.map({ $0.id }) == ids, node.jobs.first?.state == .pending,
                   node.waking == nil, node.history.contains(where: { $0.contains(review.id.uuidString) })
@@ -97,6 +98,7 @@ import Network
         try await testGitHubCI()
         try await checkGitHub(TestKeyStore(), TestKeyStore())
         try await checkPlans()
+        try await checkIntake()
         try await checkSync(TestKeyStore(), TestKeyStore())
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
         try await checkCodeup()
@@ -169,10 +171,13 @@ import Network
         b.respond(to: b.invites.incoming!.id, accept: false)
         try await wait("reject") { !a.invites.pending }
         precondition(a.topic == nil && b.topic == nil)
+        b.setIntake(.text,enabled:true,version:b.intakeVersion)
+        precondition(b.intake == [.text])
         try a.invite(topic)
         try await wait("retry") { b.invites.incoming != nil }
         b.respond(to: b.invites.incoming!.id, accept: true)
         try await wait("accept") { a.topic == topic && b.topic == topic }
+        precondition(b.intake.isEmpty, "接受主题邀请不能沿用未绑定时的接单授权")
         precondition(a.removalImpact == nil && b.removalImpact == nil, "邀请下的主题不能代表已保存的设备")
         try a.bind(nil)
         try a.invite(other)
@@ -243,7 +248,7 @@ import Network
         try await d.joinTrusted(c.trustedAddress)
         try await wait("trusted reconnect") { c.online && d.online }
         for node in [c,d] {
-            precondition(node.canRetry && node.trustedMode && node.trustCode == nil && node.topic == nil && !node.allow)
+            precondition(node.canRetry && node.trustedMode && node.trustCode == nil && node.topic == nil && node.intake.isEmpty)
         }
         let request = Packet(id: UUID(), kind: "connection_status", text: "")
         let inbox = Bridge.folder.appendingPathComponent(request.id.uuidString)
@@ -276,16 +281,16 @@ import Network
         try await wait("verified import") {
             [c,d].allSatisfy { $0.history.contains { $0.contains(note.text) } }
         }
-        c.allow = true; d.allow = true
+        for node in [c,d] { node.setIntake(.text,enabled:true,version:node.intakeVersion) }
         c.connectionLost("test drop")
         try await wait("guest backoff") { !d.online && d.trustedMode }
-        precondition(!c.allow && !d.allow && c.topic == nil && d.topic == nil)
+        precondition(c.intake.isEmpty && d.intake.isEmpty && c.topic == nil && d.topic == nil)
         try await wait("automatic trusted reconnect") {
             d.tick(); d.tick()
             return c.online && d.online
         }
         for node in [c,d] {
-            precondition(!node.allow && node.topic == topic && node.jobs == [job])
+            precondition(node.intake.isEmpty && node.topic == topic && node.jobs == [job])
             precondition(node.history.contains { $0.contains(note.text) } && node.waking == nil)
         }
         try d.bind(nil)
@@ -353,7 +358,7 @@ import Network
             return d.online && replacementHost.online
         }
         precondition(!c.online && d.topic == topic && replacementHost.topic == topic)
-        precondition(!d.allow && !replacementHost.allow && d.jobs == [job])
+        precondition(d.intake.isEmpty && replacementHost.intake.isEmpty && d.jobs == [job])
         d.stop()
         try await wait("intentional disconnect") { !replacementHost.online }
         d.updateCandidate(changed)
