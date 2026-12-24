@@ -1,4 +1,4 @@
-# Codex Team 0.8.0-alpha.1 · Codeup MR 回报、评审与人工验收
+# Codex Team 0.8.0-alpha.2 · 只读核对 Codeup MR 和 CI
 
 [项目路线图](ROADMAP.md) · [本版验收方案](验收方案.md)
 
@@ -12,7 +12,7 @@
 
 协调者在主窗口点「任务分工」。成员 1 沿用主连接，成员 2–4 各自点「连接设置」与同事配对。接单人用自己的主窗口。在绑定可信主题后，点成员编号旁的铅笔可设置最多 20 个字符的本机备注。留空保存可清除。备注跟随本机保存的可信设备，对端不可见。更换设备后需重新设置。建议先用测试主题演练。
 
-1. 按下方步骤分别保存设备信任，断开原邀请并重新建立可信连接。每对设备各用一份邀请，不复用邀请。分别绑定同一项目与主题，例如 `CodexTeam / release-30`。接单人决定是否开启接单。
+1. 按下方步骤分别保存设备信任，断开原邀请并重新建立可信连接。每对设备各用一份邀请，不复用邀请。分别绑定同一项目与主题，例如 `CodexTeam / release-31`。接单人决定是否开启接单。
 2. 点「新建父任务」，填写只留在协调者本机的名称、项目和主题。可从菜单切换父任务。协调者点目标成员旁的「分派…」，单独写上游仓库、开发目标和验收要求，核对成员编号后发送。前后端各写一张单，避免在正文中写入无关信息。
 3. 接单人按普通开发单流程批准、领取、回报进度和交付。协调者在对应成员的「开发单」中处理澄清、评审、验收和关闭。送达不确定时先刷新，再按原 ID 重试。不要重新分派同一工作。
 4. 进度按已收到验收回执的子任务数汇总。待验收、待同步、拒绝、取消和阻塞均不计入已验收，关闭失败单也不会增加进度。断线时显示上次记录，隐去原单正文和仓库。其余成员可继续工作。恢复原可信主题后再处理原单，写到一半的分派表单须重新打开。
@@ -43,7 +43,7 @@
 
 ## 核对运行版本
 
-多人联调请使用 v0.8.0-alpha.1 构建 30。配对后可在窗口标题下核对本机和对端的运行版本、构建号与共同能力。旧端未报告版本时显示「未知」，仍按握手中双方声明的能力协作。版本仅供排查，不能证明设备身份。断开后会清除对端信息。
+多人联调请使用 v0.8.0-alpha.2 构建 31。配对后可在窗口标题下核对本机和对端的运行版本、构建号与共同能力。旧端未报告版本时显示「未知」，仍按握手中双方声明的能力协作。版本仅供排查，不能证明设备身份。断开后会清除对端信息。
 
 在新版 Codex Team 和 Codex 重启后，可调用无参数的只读工具 `connection_status`。它从本机正在运行的协作应用读取 `online`、`trusted`、`local` 和已连接时的 `remote`。只有本次连接使用已保存密钥且验证通过时，`trusted` 才为真。字段 `remote.capabilities` 为双方可用的能力，未提供的版本和构建号字段会省略。该工具不访问项目、主题或模型。MCP 初始化返回的是工具进程版本，不能据此判断两台 Mac 的运行版本。
 
@@ -167,6 +167,24 @@
 仓库路径可包含代码组。[云效组织标识](https://help.aliyun.com/zh/yunxiao/user-guide/enterprise-identification-name-setting)和仓库路径必须与[合并请求详情链接](https://help.aliyun.com/zh/yunxiao/developer-reference/getchangerequestbybizid)逐字匹配，应用不转换组织 ID 与别名。本版支持的仓库标识含前缀最多 512 字节，每段以英文字母或数字开头，其余可含英文、数字、点、下划线和连字符。省略 `.git`。链接仅接受上述 HTTPS 形式和无前导零的正整数编号，不附查询参数或片段。
 
 **已回报 MR** 只表示收到符合格式的记录。应用不会向 Codeup 发布代码、评论或合并，也不在线验证 MR 或 CI。切勿在开发单或测试摘要中提供凭据。
+
+### 从终端独立核对 Codeup MR
+
+源码中的 `verify_mr.py` 供发单人在自己的 Mac 上按需运行。只支持[云效中心版接入点](https://help.aliyun.com/zh/yunxiao/developer-reference/service-access-point-domain)。请从可信的项目副本运行，事先从项目管理员或本人的平台页面确认组织 ID、作者用户 ID、来源和目标仓库的数字 ID、分支以及开发单 UUID。下例中的仓库、编号和分支仅供说明。
+
+```sh
+python3 -I -B verify_mr.py \
+  --organization "$ORG_ID" --author-id "$AUTHOR_ID" --task "$TASK_ID" \
+  --upstream codeup:demo/product/mobile --target-id 73 --base main \
+  --source-id 42 --source-branch feature/ui --sha "$HEAD_SHA" \
+  --url https://codeup.aliyun.com/demo/product/mobile/change/12
+```
+
+按终端的不回显提示输入本人获准使用的只读个人令牌。需要读取相关仓库的分支、合并请求及其版本和 CI。令牌不要放进命令行、环境变量或聊天。脚本只向固定主机 `openapi-rdc.aliyuncs.com` 发 GET 请求，不跟随跳转，不保存令牌或接口响应，不执行仓库代码。
+
+1. 核对[合并请求](https://help.aliyun.com/zh/yunxiao/developer-reference/getchangerequest-query-merge-request)的编号、链接、描述中的独立 UUID、作者、评审或待合并状态、仓库和分支。读取[两条分支的当前提交](https://help.aliyun.com/zh/yunxiao/developer-reference/getbranch-query-branch-information)。来源分支和[最高编号的源版本](https://help.aliyun.com/zh/yunxiao/developer-reference/listchangerequestpatchsets-query-the-list-of-merge-request-versions)都必须对应回报 SHA。
+2. 用该源版本的 `patchSetBizId` 读取 [MR 的 CI 检查列表](https://help.aliyun.com/zh/yunxiao/developer-reference/listchangerequestcichicklist-query-merge-request-ci-automated-check-list)。只认最新版本、汇总和明细一致的有效流水线、代码扫描及同一提交的状态。检查为空、失败、运行中、账号权限不足、重复项或存在无法逐项核对的 Check Run 时，脚本以非零状态退出。此时请回到平台核实，不能记为通过。
+3. 读取 CI 后再次核对 MR、分支与版本。首次成功时记下完整 `base`。验收前重跑并加 `--base-sha "$BASE_SHA"`。基准变化需重新审查差异。退出码 0 表示本次元数据和可核对的 CI 匹配。合并冲突和其他卡点单独显示，仍需本人检查代码与合并要求。脚本不会替你验收、关闭或合并。
 
 ## 从开发单到 GitHub fork PR
 

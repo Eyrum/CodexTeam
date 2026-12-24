@@ -1,3 +1,18 @@
+Codex Team 0.8.0-alpha.2 (31) 独立核对 Codeup MR 和 CI / 2026-12-24
+
+基线 b5a16fc（PR #37）。新增 verify_mr.py，发单人可在自己的终端用云效中心版只读权限核对开发单和当前 MR 源版本。应用仍由本人手动验收。脚本本轮使用模拟接口，不接触真实 Codeup 账号、令牌或仓库。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. Python 3.9.6 和 3.15.0a5 分别运行 python3 -B -m unittest discover -s Tests，均 10 项通过，其中 Codeup 8 项。完整模拟调用核对了 9 次 GET 的主机、路径、顺序和请求头，覆盖带斜杠的分支与乱序版本。两项模拟 CI 均通过时仍单独提示合并要求与冲突。
+2. 模拟错误包括任务、作者、来源或目标不符，检查归属错误、失效、重复、运行中、失败、无结果，核对期间源或目标提交、版本或状态变化。身份验证失败、无权限、不可见、跳转、无效响应、超限及不安全的令牌输入均停止。未发起真实 Codeup 请求。
+3. ./build.sh --test 与 ./build.sh --test-plan-blocks 通过，分工 observe 与 enforce 各覆盖 11 个负例。应用构建、严格签名、python3 -B verify.py 和搭配构建 29 的 TEAM_V070 混合版本回归通过。
+4. dist/CodexTeam-Pair-31.zip 的 SHA-256 为 3f17b425651ef1aeb0daf5859279c68c21664f20d8a31e55f2982510627ccd0c。解压后 arm64、x86_64 严格签名通过，运行 arm64。双端回环与同机 Bonjour 各 14 步通过，双方全部 4、待办 0、待同步 0、关闭 4。
+5. 同机回环 2、3、4 名成员分别验收 2/2、3/3、4/4，同机 Bonjour 四名成员验收 4/4。四名成员的交接链在回环为 FE6E6C69 → F7385820 → 5A394C06，在 Bonjour 为 6ECB9072 → 29E732BE → 0D8870DD。成员 4 退出后其余三条连接复核通过，模拟替换设备隔离，保留六条历史。
+6. ./build.sh --test-pr 只读核对 Eyrum/CodexTeam#37，提交 b5a16fcfc554ac1d228e4ae1fcb5e238cfcf49f6，隔离单 B93F96D0-E782-470B-8884-3BB368E9233D。PR reconnect 与 PASS GitHub GET 通过，未找到该提交的可见 CI 记录。
+
+待验
+仍需获准的云效中心版项目、成员账号、核对人的只读权限及真实 CI 结果。无法确认归属的 Check Run 当前不判通过。窗口点击、物理多机、真实断网、钥匙串升级与回退、Intel 实机及团队真实项目交付仍待验收。
+
 Codex Team 0.8.0-alpha.1 (30) Codeup MR 回报、评审与人工验收 / 2026-12-24
 
 基线 432448b（PR #36）。双方协商 codeupMRV1 并绑定同一可信主题后，允许手动领取 Codeup 开发单，沿用 prURL 回报 MR。仓库和链接按目标路径逐字匹配。应用不访问 Codeup、不代发 MR、不自动启动 Codeup 项目。

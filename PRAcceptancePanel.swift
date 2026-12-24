@@ -256,7 +256,7 @@ struct PRAcceptancePanel: View {
     @ViewBuilder private var verification: some View {
         if manual {
             Text(job.isCodeup
-                 ? "请在 Codeup 独立确认 MR 已开启且不在开发中，核对任务编号、作者、来源和目标仓库、分支以及最新源提交。应用不访问 Codeup。"
+                 ? "请在 Codeup 核对 MR 状态、任务编号、作者、来源和目标仓库、分支、最新源提交与 CI。可另用源码中的 verify_mr.py 只读复核。应用不访问 Codeup。"
                  : "应用不会访问 GitHub。请独立确认 PR 开放且非草稿，核对任务编号、仓库、作者、来源 fork 与目标分支。")
                 .fixedSize(horizontal:false,vertical:true)
             TextField("粘贴刚从 \(job.provider) 核对的完整 head SHA",text:$manualSHA)
