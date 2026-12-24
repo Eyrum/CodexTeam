@@ -236,5 +236,109 @@ extension InviteLoopback {
             precondition(value.answers?.last?.text == "reconnect" && node.waking == nil)
         }
         print("Trusted clarifications, pending reply recovery, stale binding and closure passed")
+
+        let support = try await claim()
+        let helpID = UUID()
+        let helpFields = ["taskId":support.uuidString,"questionId":helpID.uuidString,"text":"Suggest a test"]
+        let helpRequest = helpFields.merging(["projectId":topic.projectId,"conversationId":topic.conversationId]) { x,_ in x }
+        let askingHelp = Task.detached { try Bridge.call("dev_request_help",helpRequest) }
+        try await wait("MCP assistance request") {
+            Bridge.drain(b)
+            return b.jobs[0].unanswered?.kind == .help
+        }
+        let helpResponse = try await askingHelp.value
+        precondition(helpResponse.kind == "ok")
+        try await settle()
+        try await checkList(a,"attention",[support],hint:"respond_help")
+        _ = try await call(b,"dev_request_help",helpFields)
+        _ = try await call(a,"dev_answer",helpFields,ok:false)
+        _ = try await call(a,"dev_request_help",helpFields,ok:false)
+        _ = try await call(a,"dev_resolve_help",helpFields,ok:false)
+        precondition(a.remaining == 8 && a.pendingSync.isEmpty && b.pendingSync.isEmpty)
+        let pendingHelp = a.jobs[0]
+        let helpBinding = a.lifecycleBinding!
+        let attempted = try a.usedHelpDraft(job:pendingHelp,binding:helpBinding)
+        precondition(!attempted)
+        let never: @Sendable (String) async throws -> String = { _ in fatalError("unexpected model call") }
+        a.remaining = 0
+        let noBudget = try? await a.draftHelp(job:pendingHelp,binding:helpBinding,generate:never)
+        precondition(noBudget == nil)
+        a.remaining = 1
+        let draft = try await a.draftHelp(job:pendingHelp,binding:helpBinding) { text in
+            precondition(text == "Suggest a test")
+            return " Private\ndraft "
+        }
+        precondition(draft == "Private draft" && !a.busy && a.remaining == 0 && a.jobs[0] == pendingHelp)
+        try await settle()
+        precondition(a.pendingSync.isEmpty && b.jobs[0].answers == nil)
+        a.stop()
+        try await wait("restart after local draft") { !b.online }
+        a = Peer(store:left,historyURL:senderURL)
+        a.testing = true
+        try await connect()
+        try await settle()
+        precondition(a.jobs[0] == pendingHelp)
+        let persisted = try a.usedHelpDraft(job:pendingHelp,binding:a.lifecycleBinding!)
+        precondition(persisted)
+        let repeated = try? await a.draftHelp(job:a.jobs[0],binding:a.lifecycleBinding!,generate:never)
+        precondition(repeated == nil && a.remaining == 8)
+        precondition((try? a.resolveHelp(job:pendingHelp,binding:helpBinding,advice:draft)) == nil)
+        try a.resolveHelp(job:a.jobs[0],binding:a.lifecycleBinding!,advice:"check task identity after reconnect")
+        try await settle()
+        precondition(b.jobs[0].answers?.first?.text == "check task identity after reconnect")
+        let status = try await call(b,"dev_status",["taskId":support.uuidString])
+        precondition(!status.contains("Private") && !status.contains("draft"))
+        _ = try await call(b,"dev_progress",["taskId":support.uuidString,"phase":"testing","message":"reconnected"])
+        try await settle()
+        let secondHelp = ["taskId":support.uuidString,"questionId":UUID().uuidString,"text":"Any more tests?"]
+        _ = try await call(b,"dev_request_help",secondHelp)
+        try await settle()
+        a.remaining = 1
+        let failure = try? await a.draftHelp(job:a.jobs[0],binding:a.lifecycleBinding!) { _ in throw Problem("fixture failure") }
+        precondition(failure == nil && a.remaining == 0 && !a.busy && a.jobs[0].helpToReview != nil)
+        try a.resolveHelp(job:a.jobs[0],binding:a.lifecycleBinding!,advice:nil)
+        try await settle()
+        try await checkList(b,"attention",[support],hint:"help_declined")
+        precondition(b.jobs[0].answers?.last?.kind == .declined)
+        let finalQuestion = ["taskId":support.uuidString,"questionId":UUID().uuidString,"text":"Scope?"]
+        _ = try await call(b,"dev_clarify",finalQuestion)
+        try await settle()
+        _ = try await call(a,"dev_answer",finalQuestion)
+        try await settle()
+        _ = try await call(b,"dev_request_help",["taskId":support.uuidString,"questionId":UUID().uuidString,"text":"fourth"],ok:false)
+        try act(b,.complete,"tested")
+        try await settle()
+        try act(a,.accept)
+        try act(a,.close)
+        try await settle()
+        precondition(b.jobs[0].closed == true && b.jobs[0].answers == a.jobs[0].answers && a.jobs[0].answers?.count == 3)
+
+        // While the reviewer is drafting, a new result makes the original sheet stale.
+        let crossing = try await claim()
+        _ = try await call(b,"dev_request_help",["taskId":crossing.uuidString,"questionId":UUID().uuidString,"text":"advice?"])
+        try await settle()
+        a.remaining = 1
+        let previous = a.jobs[0]
+        let reviewer = a
+        let waitForCompletion: @MainActor @Sendable () async throws -> Void = {
+            try await wait("result before draft") { reviewer.jobs[0].state == .completed }
+        }
+        let drafting = Task { @MainActor in
+            try? await reviewer.draftHelp(job:previous,binding:reviewer.lifecycleBinding!) { _ in
+                try await waitForCompletion()
+                return "late draft"
+            }
+        }
+        try await wait("draft started") { a.busy }
+        try act(b,.complete,"finished")
+        try await settle()
+        let lateDraft = await drafting.value
+        precondition(lateDraft == nil && !a.busy && a.remaining == 0)
+        precondition((try? a.resolveHelp(job:previous,binding:a.lifecycleBinding!,advice:"late")) == nil)
+        try act(a,.accept)
+        try act(a,.close)
+        try await settle()
+        precondition(b.jobs[0].closed == true && b.jobs[0].answers == nil)
+        print("Trusted help: MCP, draft isolation, consent, quota, restart, refusal and closure passed")
     }
 }

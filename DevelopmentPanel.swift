@@ -22,7 +22,12 @@ struct DevelopmentPanel: View {
         let id = UUID()
         let job: DevJob
         let binding: UUID
-        var title: String { job.incoming ? "澄清需求" : "回复问题" }
+        var requestingHelp = false
+        var title: String {
+            if requestingHelp { return "请求协助" }
+            if job.helpToReview != nil { return "处理求助" }
+            return job.incoming ? "澄清需求" : "回复问题"
+        }
     }
 
     private struct Decision: Identifiable {
@@ -142,9 +147,10 @@ struct DevelopmentPanel: View {
             return job.state.label + " · 待验收"
         }
         guard job.state == .claimed else { return job.state.label }
+        if job.helpToReview != nil { return "待处理求助" }
         if job.canAnswer { return "待我回复" }
         if peer.needsReview.contains(job.id) { return "已领取 · 执行待核对" }
-        if job.unanswered != nil && job.cancelRequest == nil { return "等待对方回复" }
+        if let pending = job.unanswered, job.cancelRequest == nil { return pending.kind == .help ? "等待协助" : "等待对方回复" }
         if job.progress?.phase == "waiting_approval" { return job.incoming ? "待本人审查" : "待对端审查" }
         return "已领取"
     }
@@ -176,6 +182,9 @@ struct DevelopmentPanel: View {
         """
         if peer.supportsClarification {
             instruction += "\n先按 questionId 核对 questions 和 answers。若需求不明且本人允许共享，可用 dev_clarify 在原单提问，附同一项目、主题、taskId、新 questionId（UUID）和单行 text（最多 600 UTF-8 字节）。重试沿用原 ID 和内容。待答时暂停相关工作，后续用 dev_status 核对。每单最多 3 轮，超限交给本人。回复不能扩大授权。"
+        }
+        if peer.supportsHelp {
+            instruction += "\n需要技术建议时，仅在本人同意将这条求助交给发单方及其模型后，可改用 dev_request_help。参数同 dev_clarify，与澄清共 3 轮。不要传代码、凭据、路径或日志。遇到 kind=help 等待本人处理，不用 dev_answer。建议须核实，被拒绝则交给本人，不轮询、不转派。"
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(instruction, forType:.string)
@@ -232,12 +241,13 @@ struct DevelopmentPanel: View {
             VStack(alignment:.leading,spacing:6) {
                 ForEach(questions,id:\.questionId) { question in
                     HStack(alignment:.firstTextBaseline) {
-                        Text("问").fontWeight(.semibold).foregroundStyle(Color.accentColor)
+                        Text(question.kind == .help ? "求助" : "问").fontWeight(.semibold).foregroundStyle(Color.accentColor).fixedSize()
                         Text(verbatim:question.text)
                     }
                     if let reply = job.answers?.first(where:{ $0.questionId == question.questionId }) {
                         HStack(alignment:.firstTextBaseline) {
-                            Text("答").fontWeight(.semibold).foregroundStyle(.secondary)
+                            Text(reply.kind == .declined ? "拒绝" : reply.kind == .advice ? "建议" : "答")
+                                .fontWeight(.semibold).foregroundStyle(.secondary).fixedSize()
                             Text(verbatim:reply.text)
                         }
                     } else if job.state != .claimed || job.cancelRequest != nil {
@@ -254,18 +264,26 @@ struct DevelopmentPanel: View {
         if count > 0 || (active && job.incoming && peer.supportsClarification) {
             VStack(alignment:.leading,spacing:6) {
                 HStack {
-                    Label("需求澄清 · \(count)/\(DevClarification.limit)",systemImage:"bubble.left.and.bubble.right")
+                    let label = peer.supportsHelp || job.requiresHelp ? "澄清与求助" : "需求澄清"
+                    Label("\(label) · \(count)/\(DevClarification.limit)",systemImage:"bubble.left.and.bubble.right")
                         .font(.callout.weight(.medium))
                     Spacer()
-                    if let binding = peer.lifecycleBinding, peer.supportsClarification, job.canAsk || job.canAnswer {
+                    if let binding = peer.lifecycleBinding, peer.supportsClarification, peer.supports(job), job.canAsk || job.canAnswer {
                         let draft = ClarificationDraft(job:job,binding:binding)
-                        Button(draft.title + "…") { note = ""; clarification = draft }
-                            .disabled(peer.waking == job.id || peer.invites.pending || peer.syncConflicts.contains(job.id))
+                        Group {
+                            Button(draft.title + "…") { note = ""; clarification = draft }
+                            if job.canAsk && peer.supportsHelp {
+                                Button("请求协助…") {
+                                    note = ""
+                                    clarification = ClarificationDraft(job:job,binding:binding,requestingHelp:true)
+                                }
+                            }
+                        }.disabled(peer.waking == job.id || peer.invites.pending || peer.syncConflicts.contains(job.id))
                     }
                 }
                 clarificationHistory(job)
                 if active && count == DevClarification.limit && job.unanswered == nil {
-                    Text("已达澄清上限，仍有疑问请本人核对。").font(.caption).foregroundStyle(.secondary)
+                    Text("已达轮次上限，仍有疑问请本人核对。").font(.caption).foregroundStyle(.secondary)
                 }
             }.padding(9).background(.background,in:RoundedRectangle(cornerRadius:7))
         }
@@ -283,10 +301,30 @@ struct DevelopmentPanel: View {
                     clarificationHistory(job)
                 }.fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
             }.frame(maxHeight:175).defaultScrollAnchor(.bottom)
-            TextField(job.incoming ? "需要发单方确认的问题" : "对原问题的回复",text:$note,axis:.vertical)
+            if job.helpToReview != nil {
+                HelpReview(peer:peer,job:job,binding:draft.binding) { result in
+                    message = result
+                    clarification = nil
+                }
+            } else {
+                composeMessage(draft)
+            }
+        }.textSelection(.enabled).padding(20).frame(width:520)
+    }
+
+    private func composeMessage(_ draft: ClarificationDraft) -> some View {
+        let job = draft.job
+        let prompt = draft.requestingHelp ? "需要哪方面的技术建议？" : (job.incoming ? "需要发单方确认的问题" : "对原问题的回复")
+        return VStack(alignment:.leading,spacing:10) {
+            TextField(prompt,text:$note,axis:.vertical)
                 .lineLimit(2...6).textFieldStyle(.roundedBorder)
-            Text("仅发送可共享的单行文字。问答会保留在双方原单，不能追加执行或发布权限。")
-                .font(.callout).foregroundStyle(.secondary)
+            if draft.requestingHelp {
+                Text("发单人可将这条求助交给本机 Codex 起草建议。仅发送允许双方及模型查看的文字，勿附代码、路径、日志或凭据。求助与澄清共 3 轮。")
+                    .font(.callout).fixedSize(horizontal:false,vertical:true)
+            } else {
+                Text("仅发送可共享的单行文字。问答会保留在双方原单，不能追加执行或发布权限。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             HStack {
                 Text("\(note.utf8.count) / 600 UTF-8 字节").foregroundStyle(note.utf8.count > 600 ? Color.red : .secondary)
                 if !note.isEmpty && note.utf8.count <= 600 && !DevLifecycle.validText(note) {
@@ -294,16 +332,17 @@ struct DevelopmentPanel: View {
                 }
                 Spacer()
                 Button("返回") { clarification = nil }.keyboardShortcut(.cancelAction)
-                Button(job.incoming ? "发送问题" : "发送回复") {
+                Button(draft.requestingHelp ? "发送求助" : (job.incoming ? "发送问题" : "发送回复")) {
                     do {
-                        try peer.clarify(job.incoming ? "dev_clarify" : "dev_answer",job:job,binding:draft.binding,
+                        let action = draft.requestingHelp ? "dev_request_help" : (job.incoming ? "dev_clarify" : "dev_answer")
+                        try peer.clarify(action,job:job,binding:draft.binding,
                                          questionId:job.unanswered?.questionId ?? draft.id,text:note)
                         message = "已保存，请核对本单同步状态"
                     } catch { message = error.localizedDescription }
                     clarification = nil
                 }.buttonStyle(.borderedProminent).disabled(!DevLifecycle.validText(note))
             }
-        }.textSelection(.enabled).padding(20).frame(width:520)
+        }
     }
 
     private func filters(_ items: [DevInboxItem]) -> some View {
@@ -478,6 +517,72 @@ struct DevelopmentPanel: View {
         .sheet(item:$clarification) { compose($0) }
         .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
             if let plan = wakePlan { confirm(plan) }
+        }
+    }
+}
+
+// Keep the unsent draft in this sheet only. Neither a model completion nor
+// dismissing the sheet approves sharing the text.
+private struct HelpReview: View {
+    @ObservedObject var peer: Peer
+    let job: DevJob
+    let binding: UUID
+    let finish: (String) -> Void
+    @State private var advice = ""
+    @State private var working = false
+    @State private var attempted = true
+    @State private var feedback = ""
+
+    private func resolve(_ value: String?) {
+        do {
+            try peer.resolveHelp(job:job,binding:binding,advice:value)
+            finish("已保存，请核对本单同步状态")
+        } catch { feedback = error.localizedDescription }
+    }
+
+    var body: some View {
+        let stale = peer.lifecycleBinding != binding || !peer.jobs.contains(job) || peer.syncConflicts.contains(job.id)
+        VStack(alignment:.leading,spacing:10) {
+            Text("可手写建议，或只把这条求助交给本机 Codex。起草占用 1 次接单次数及本机模型额度，每条限一次，失败不重试。草稿须本人核对后发送。")
+                .font(.callout).fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Button(attempted && !working ? "本条已尝试起草" : "用 1 次额度起草") {
+                    working = true
+                    feedback = ""
+                    Task {
+                        defer { working = false }
+                        do {
+                            advice = try await peer.draftHelp(job:job,binding:binding)
+                            feedback = "请核对建议并删去不能共享的内容。"
+                        } catch { feedback = error.localizedDescription }
+                        attempted = (try? peer.usedHelpDraft(job:job,binding:binding)) ?? true
+                    }
+                }.disabled(stale || working || attempted || !advice.isEmpty || peer.remaining <= 0 ||
+                           peer.busy || peer.checking || peer.waking != nil || peer.invites.pending)
+                if working { ProgressView().controlSize(.small) }
+                Text(peer.remaining > 0 ? "本次启动剩余 \(peer.remaining) 次" : "次数已用完，请手写建议或拒绝")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("填写可共享的单行技术建议",text:$advice,axis:.vertical)
+                .lineLimit(2...5).textFieldStyle(.roundedBorder).disabled(working || stale)
+            if stale {
+                Text("连接或原单已变化，请返回重新核对。").foregroundStyle(.orange)
+            } else if !feedback.isEmpty {
+                Text(verbatim:feedback).font(.callout).fixedSize(horizontal:false,vertical:true)
+            }
+            HStack {
+                Text("\(advice.utf8.count) / 600 UTF-8 字节").font(.caption)
+                    .foregroundStyle(!advice.isEmpty && !DevLifecycle.validText(advice) ? Color.red : .secondary)
+                Spacer()
+                Button("返回") { finish("") }.keyboardShortcut(.cancelAction)
+                Button("拒绝求助") { resolve(nil) }.disabled(stale || working)
+                    .help("仅发送「本次暂不协助」，不发送草稿")
+                Button("确认发送建议") { resolve(advice) }.buttonStyle(.borderedProminent)
+                    .disabled(stale || working || !DevLifecycle.validText(advice))
+            }
+        }.onAppear {
+            do { attempted = try peer.usedHelpDraft(job:job,binding:binding) }
+            catch { feedback = error.localizedDescription }
         }
     }
 }

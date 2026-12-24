@@ -22,9 +22,28 @@ struct DevProgress: Codable, Equatable, Sendable {
 }
 
 struct DevClarification: Codable, Equatable, Sendable {
+    // No kind on either side preserves the original build 16 question/answer format.
+    enum Kind: String, Codable, Sendable { case help, advice, declined }
     let questionId: UUID
     let text: String
+    let kind: Kind?
     static let limit = 3
+    static let refusal = "本次暂不协助"
+
+    init(questionId: UUID, text: String, kind: Kind? = nil) {
+        self.questionId = questionId
+        self.text = text
+        self.kind = kind
+    }
+
+    func matches(_ request: Self) -> Bool {
+        guard questionId == request.questionId else { return false }
+        switch (request.kind, kind) {
+        case (nil,nil), (.help,.advice): return true
+        case (.help,.declined): return text == Self.refusal
+        default: return false
+        }
+    }
 }
 
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
@@ -66,6 +85,9 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
 
     var hasReview: Bool { cancelRequest != nil || accepted != nil || closed != nil || answers != nil }
     var requiresClarification: Bool { questions != nil || answers != nil || progress?.answeredThrough != nil }
+    var requiresHelp: Bool {
+        questions?.contains { $0.kind != nil } == true || answers?.contains { $0.kind != nil } == true
+    }
     var requiresLifecycle: Bool { state == .completed || state == .cancelled || hasReview || requiresClarification }
 
     func permits(_ action: DevLifecycle.Action, executing: Bool = false) -> Bool {
@@ -108,7 +130,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         return request
     }
 
-    func receivingReview(_ update: Self, supportsClarification: Bool = false) throws -> Self {
+    func receivingReview(_ update: Self, supportsClarification: Bool = false, supportsHelp: Bool = false) throws -> Self {
         guard incoming, !update.incoming, update.hasReview, update.accepted != false, update.closed != false,
               cancelRequest == nil || cancelRequest == update.cancelRequest,
               accepted == nil || update.accepted == true, closed == nil || update.closed == true,
@@ -116,6 +138,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
               DevLifecycle.validReview(state:state.rawValue, accepted:update.accepted == true, closed:update.closed == true)
         else { throw Problem("验收、关闭或取消请求冲突") }
         guard supportsClarification || (!requiresClarification && !update.requiresClarification),
+              supportsHelp || (!requiresHelp && !update.requiresHelp),
               (closed == nil && accepted == nil && cancelRequest == nil) || answers == update.answers,
               (update.answers ?? []).starts(with:answers ?? []) else { throw Problem("澄清回复冲突或对端版本不支持") }
         var merged = self
@@ -202,7 +225,9 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         return job
     }
 
-    func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false, supportsClarification: Bool = false) throws -> String {
+    func wireJSON(supportsProgress: Bool, supportsLifecycle: Bool = false, supportsClarification: Bool = false,
+                  supportsHelp: Bool = false) throws -> String {
+        guard supportsHelp || !requiresHelp else { throw Problem("对端不支持原单求助") }
         guard supportsClarification || !requiresClarification else { throw Problem("对端不支持开发单澄清") }
         guard supportsLifecycle || !requiresLifecycle else { throw Problem("此单需双方升级并使用可信连接才能同步") }
         var snapshot = executionOnly
@@ -211,10 +236,11 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     }
 
     func mirroring(_ snapshot: Self, supportsProgress: Bool = true, supportsLifecycle: Bool = false,
-                   supportsClarification: Bool = false) throws -> Self {
+                   supportsClarification: Bool = false, supportsHelp: Bool = false) throws -> Self {
         guard !snapshot.hasReview, supportsLifecycle || (!snapshot.requiresLifecycle && !requiresLifecycle)
         else { throw Problem("未协商生命周期或收到越权的发单端决定") }
         guard supportsClarification || (!requiresClarification && !snapshot.requiresClarification),
+              supportsHelp || (!requiresHelp && !snapshot.requiresHelp),
               (snapshot.questions ?? []).starts(with:questions ?? []) else { throw Problem("澄清问题冲突或对端版本不支持") }
         var merged = try executionOnly.mirroringExecution(snapshot, supportsProgress:supportsProgress)
         merged.answers = answers
@@ -297,24 +323,38 @@ extension DevJob {
     }
 
     var canAnswer: Bool { !incoming && state == .claimed && cancelRequest == nil && unanswered != nil }
+    var helpToReview: DevClarification? { canAnswer && unanswered?.kind == .help ? unanswered : nil }
 
     func clarifying(_ action: String, questionId: UUID, text: String) throws -> Self {
         guard DevLifecycle.validText(text) else { throw Problem("请填写可共享的单行内容，最多 600 UTF-8 字节") }
-        let entry = DevClarification(questionId:questionId,text:text)
+        let entry = DevClarification(questionId:questionId,text:text,kind:action == "dev_request_help" ? .help : nil)
         var job = self
         switch (incoming,action) {
-        case (true,"dev_clarify"):
+        case (true,"dev_clarify"), (true,"dev_request_help"):
             if questions?.contains(entry) == true { return self }
             guard canAsk, questions?.contains(where:{ $0.questionId == questionId }) != true else {
-                throw Problem("仅开发中可用新问题 ID 提问。请先核对已有回复、取消请求和每单 \(DevClarification.limit) 轮上限")
+                throw Problem("仅开发中可发起新问题或求助。请核对待答项、取消请求和每单共 \(DevClarification.limit) 轮上限")
             }
             job.questions = (questions ?? []) + [entry]
         case (false,"dev_answer"):
             if answers?.contains(entry) == true { return self }
+            guard helpToReview == nil else { throw Problem("求助须由发单方本人在开发单窗口处理") }
             guard canAnswer, unanswered?.questionId == questionId else { throw Problem("请核对原单当前待答的问题 ID") }
             job.answers = (answers ?? []) + [entry]
         default: throw Problem("仅接单方可提问，仅发单方可回复")
         }
+        return job
+    }
+
+    // Only the local review window can send advice or decline. No model output
+    // or unsent text is included when the reviewer declines.
+    func resolvingHelp(questionId: UUID, advice: String?) throws -> Self {
+        guard helpToReview?.questionId == questionId else { throw Problem("请重新核对待处理的求助") }
+        let entry = DevClarification(questionId:questionId, text:advice ?? DevClarification.refusal,
+                                     kind:advice == nil ? .declined : .advice)
+        guard DevLifecycle.validText(entry.text) else { throw Problem("建议限非空单行、600 UTF-8 字节") }
+        var job = self
+        job.answers = (answers ?? []) + [entry]
         return job
     }
 
@@ -327,7 +367,8 @@ extension DevJob {
               [.claimed,.submitted,.completed,.blocked,.cancelled].contains(state),
               answers?.isEmpty != true, (0...1).contains(questions.count - replies.count),
               Set(questions.map(\.questionId)).count == questions.count,
-              questions.map(\.questionId).starts(with:replies.map(\.questionId)),
+              questions.allSatisfy({ $0.kind == nil || $0.kind == .help }),
+              zip(questions,replies).allSatisfy({ $0.1.matches($0.0) }),
               (questions + replies).allSatisfy({ DevLifecycle.validText($0.text) }) else {
             throw Problem("开发单澄清记录不匹配")
         }

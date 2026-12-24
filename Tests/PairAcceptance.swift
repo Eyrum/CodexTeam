@@ -20,6 +20,8 @@ private struct SessionKey: DeviceKeyStore {
     private let repo = "fixture/inbox"
     private let start = ProcessInfo.processInfo.systemUptime
     private var ids: [UUID] = []
+    private var requests: [String] = []
+    private var replies: [String] = []
     private var stage = "启动"
     private var role: String { host ? "A" : "B" }
 
@@ -87,7 +89,7 @@ private struct SessionKey: DeviceKeyStore {
 
     private func verifyConnection(_ label: String) async throws {
         guard peer.trustedMode, peer.remoteInfo == RuntimeInfo.local, peer.canRetry,
-              peer.lifecycleBinding != nil, peer.supportsClarification, !peer.allow, peer.waking == nil else {
+              peer.lifecycleBinding != nil, peer.supportsHelp, !peer.allow, peer.waking == nil else {
             throw Problem("连接能力、构建、主题或接单状态不符")
         }
         let other = try await exchange(label,bootTag)
@@ -175,13 +177,13 @@ private struct SessionKey: DeviceKeyStore {
 
     private func check(_ label: String, _ state: DevJob.State, a: String? = nil, b: String? = nil,
                        phase: String? = nil, requested: Bool = false, accepted: Bool = false,
-                       closed: Bool = false, recovered: Bool = false, question: Bool = false, answered: Bool = false) async throws {
+                       closed: Bool = false, recovered: Bool = false) async throws {
         stage = label
         let expected = host ? a : b
         try await wait("状态推送和回执") {
             guard let row = peer.jobs.first else { return false }
             return row.state == state && row.progress?.phase == phase && (row.cancelRequest != nil) == requested
-                && (!question || row.questions?.count == 1) && (!answered || row.answers?.count == 1)
+                && (row.questions?.count ?? 0) == requests.count && (row.answers?.count ?? 0) == replies.count
                 && (row.accepted == true) == accepted && (row.closed == true) == closed && peer.pendingSync.isEmpty
         }
         guard let job = peer.jobs.first, peer.jobs.map(\.id) == Array(ids.reversed()),
@@ -191,12 +193,15 @@ private struct SessionKey: DeviceKeyStore {
               job.completion == (state == .completed ? "已核对原单和进度" : nil),
               job.reason == (state == .cancelled ? "确认未执行" : nil) else { throw Problem("原单、进度或结果不符") }
         let all = try await list(.all)
-        if question || answered {
-            guard let first = job.questions?.first, first.text == "验收覆盖哪些场景？",
-                  job.answers?.first?.text == (answered ? "核对断线恢复" : nil),
-                  job.answers?.first?.questionId == (answered ? first.questionId : nil),
-                  all.first?["questionCount"] == "1", all.first?["questionId"] == (host && !answered ? first.questionId.uuidString : nil)
-            else { throw Problem("澄清内容或摘要不符") }
+        if !requests.isEmpty {
+            let questions = job.questions ?? [], answers = job.answers ?? []
+            let pending = host && requests.count > replies.count ? questions.last?.questionId.uuidString : nil
+            guard questions.map(\.text) == requests, answers.map(\.text) == replies,
+                  questions.map(\.questionId).starts(with:answers.map(\.questionId)),
+                  questions.last?.kind == (requests.count == 2 ? .help : nil),
+                  answers.last?.kind == (replies.count == 2 ? .advice : nil),
+                  all.first?["questionCount"] == String(requests.count), all.first?["questionId"] == pending
+            else { throw Problem("澄清、求助内容或摘要不符") }
         }
         let attention = try await list(.attention)
         let sync = try await list(.sync)
@@ -242,21 +247,39 @@ private struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_progress",["taskId":id,"phase":"testing","message":"核对重连"])
         }
         try await check("03",.claimed,phase:"testing")
+        requests.append("验收覆盖哪些场景？")
         if !host {
-            let fields = ["taskId":id,"questionId":UUID().uuidString,"text":"验收覆盖哪些场景？"]
+            let fields = ["taskId":id,"questionId":UUID().uuidString,"text":requests[0]]
             _ = try await call("dev_clarify",fields)
             _ = try await call("dev_clarify",fields)
         }
-        try await check("03a",.claimed,a:"answer_question",phase:"testing",question:true)
+        try await check("03a",.claimed,a:"answer_question",phase:"testing")
+        replies.append("核对断线恢复")
         if host {
             guard let question = peer.jobs.first?.unanswered else { throw Problem("缺少待答问题") }
-            _ = try await call("dev_answer",["taskId":id,"questionId":question.questionId.uuidString,"text":"核对断线恢复"])
+            _ = try await call("dev_answer",["taskId":id,"questionId":question.questionId.uuidString,"text":replies[0]])
         }
-        try await check("03b",.claimed,b:"review_answer",phase:"testing",answered:true)
+        try await check("03b",.claimed,b:"review_answer",phase:"testing")
+        requests.append("如何判断原单恢复成功？")
+        if !host {
+            let fields = ["taskId":id,"questionId":UUID().uuidString,"text":requests[1]]
+            _ = try await call("dev_request_help",fields)
+            _ = try await call("dev_request_help",fields)
+        }
+        try await check("03c",.claimed,a:"respond_help",phase:"testing")
+        replies.append("比较原任务 ID、进度序号及两端问答")
+        if host {
+            guard let job = peer.jobs.first, let help = job.helpToReview, let binding = peer.lifecycleBinding else {
+                throw Problem("未找到原单求助")
+            }
+            _ = try await call("dev_answer",["taskId":id,"questionId":help.questionId.uuidString,"text":"跳过确认"],expect:false)
+            try peer.resolveHelp(job:job,binding:binding,advice:replies[1])
+        }
+        try await check("03d",.claimed,b:"review_advice",phase:"testing")
         // Step 4 proves that a disconnect disables intake and preserves the discussion.
         if !host { peer.allow = true }
         try await reconnect()
-        try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true,answered:true)
+        try await check("04",.claimed,b:"check_execution",phase:"testing",recovered:true)
         if !host {
             _ = try await call("dev_progress",["taskId":id,"phase":"waiting_approval","message":"核对完成"])
         }
@@ -266,8 +289,10 @@ private struct SessionKey: DeviceKeyStore {
         if host { try decide(.accept) }
         try await check("07a",.completed,a:"close",phase:"waiting_approval",accepted:true)
         if host { try decide(.close) }
-        try await check("07b",.completed,phase:"waiting_approval",accepted:true,closed:true,answered:true)
+        try await check("07b",.completed,phase:"waiting_approval",accepted:true,closed:true)
 
+        requests = []
+        replies = []
         try await begin(2)
         try await check("08a",.pending,b:"review_request")
         if host { try decide(.requestCancel,note:"无需继续") }

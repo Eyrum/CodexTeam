@@ -31,8 +31,8 @@ def call(name,tool,text=None,**fields):
     req=''.join(json.dumps(dict(jsonrpc='2.0',id=i+1,method=m,params=v))+'\n' for i,(m,v) in enumerate(seq))
     raw=sp.check_output([app,"--mcp"],input=req,text=True,cwd=root,env=dict(os.environ,TEAM_BOX=str(root/name)),timeout=145)
     handshake,tools,result=[json.loads(x)['result'] for x in raw.splitlines()]
-    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer"}
-    if tool in ("dev_clarify","dev_answer"):
+    assert {x["name"] for x in tools["tools"]} == {"connection_status","team_ask","task_delegate","context_publish","conversation_history","receipt_recover","dev_submit","dev_list","dev_status","dev_claim","dev_progress","dev_report","dev_block","dev_clarify","dev_answer","dev_request_help"}
+    if tool in ("dev_clarify","dev_answer","dev_request_help"):
         schema = next(x["inputSchema"] for x in tools["tools"] if x["name"] == tool)
         assert set(schema["required"]) == set(schema["properties"]) == {"projectId","conversationId","taskId","questionId","text"}
         assert schema["properties"]["questionId"]["format"] == "uuid" and not schema["additionalProperties"]
@@ -237,7 +237,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert job("b","dev_status",taskId=tid)["state"]=="claimed"
         assert job("b","dev_list",filter="attention")==[]
         assert scoped("b","dev_claim",taskId=tid,repository=repo)["isError"]
-        for side, tool in [("b","dev_clarify"),("a","dev_answer")]:
+        for side, tool in [("b","dev_clarify"),("a","dev_answer"),("b","dev_request_help")]:
             assert scoped(side,tool,"fixture",taskId=tid)["isError"]
             refused = scoped(side,tool,"fixture",taskId=tid,questionId=tid)
             assert refused["isError"] and "可信主题" in refused["content"][0]["text"]

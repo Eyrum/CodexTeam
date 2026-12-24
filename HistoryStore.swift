@@ -30,6 +30,8 @@ final class HistoryStore {
                 PRIMARY KEY(s,i));
             CREATE TABLE IF NOT EXISTS development_pending(s TEXT NOT NULL,i TEXT NOT NULL,r TEXT NOT NULL,
                 PRIMARY KEY(s,i));
+            CREATE TABLE IF NOT EXISTS help_draft_attempt(s TEXT NOT NULL,i TEXT NOT NULL,q TEXT NOT NULL,
+                PRIMARY KEY(s,i,q));
             CREATE TABLE IF NOT EXISTS remembered_topic(device TEXT PRIMARY KEY,j TEXT NOT NULL);
             PRAGMA user_version=1;
             COMMIT;
@@ -95,6 +97,31 @@ final class HistoryStore {
 
     func jobs(in scope: String) throws -> [DevJob] {
         try rows("SELECT j FROM development WHERE s=? ORDER BY rowid DESC", [scope], DevJob.self)
+    }
+
+    func usedHelpDraft(_ job: DevJob, in scope: String) throws -> Bool {
+        guard let request = job.helpToReview else { throw Problem("当前没有待处理的求助") }
+        return try !rows("SELECT 1 FROM help_draft_attempt WHERE s=? AND i=? AND q=?",
+                         [scope,job.id.uuidString,request.questionId.uuidString],Int.self).isEmpty
+    }
+
+    // Local only. Claim before starting the CLI, even if it later fails or the app exits.
+    func reserveHelpDraft(_ job: DevJob, in scope: String) throws {
+        guard let request = job.helpToReview else { throw Problem("当前没有待处理的求助") }
+        let key = [scope,job.id.uuidString]
+        _ = try run("BEGIN IMMEDIATE", [])
+        do {
+            guard try rows("SELECT j FROM development WHERE s=? AND i=?",key,DevJob.self).first == job else {
+                throw Problem("原单已变化，请重新核对")
+            }
+            _ = try run("INSERT INTO help_draft_attempt VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                        key + [request.questionId.uuidString])
+            guard sqlite3_changes(db) == 1 else { throw Problem("本次求助已尝试起草，请手写建议或拒绝") }
+            _ = try run("COMMIT", [])
+        } catch {
+            _ = try? run("ROLLBACK", [])
+            throw error
+        }
     }
 
     func pendingJobs(in scope: String) throws -> [UUID:UUID] {

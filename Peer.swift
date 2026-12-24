@@ -32,7 +32,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -48,11 +48,10 @@ struct RuntimeInfo: Encodable, Equatable {
         build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
         let offered = Set(hello.capabilities ?? [])
         capabilities = Self.supported.filter { name in
-            if name == "devLifecycleV1" || name == "devClarificationV1" {
-                return offered.isSuperset(of: [name,"devLifecycleV1","devSyncV1","deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
-            }
-            if name == "devSyncV1" {
-                return offered.isSuperset(of: [name,"deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
+            let stages = ["devSyncV1","devLifecycleV1","devClarificationV1","devHelpV1"]
+            if let stage = stages.firstIndex(of:name) {
+                return offered.isSuperset(of:stages[...stage]) &&
+                    offered.isSuperset(of:["deviceTrustV1","sharedHistoryV1","developmentV1","progress_v1","topicResumeV1"])
             }
             if name == "discoveryV1" {
                 return offered.contains(name) && offered.contains("trustedRetryV1") && offered.contains("deviceTrustV1")
@@ -94,8 +93,10 @@ struct RuntimeInfo: Encodable, Equatable {
     var supportsSync: Bool { trustedMode && remoteInfo?.capabilities.contains("devSyncV1") == true }
     var supportsLifecycle: Bool { supportsSync && remoteInfo?.capabilities.contains("devLifecycleV1") == true }
     var supportsClarification: Bool { supportsLifecycle && remoteInfo?.capabilities.contains("devClarificationV1") == true }
+    var supportsHelp: Bool { supportsClarification && remoteInfo?.capabilities.contains("devHelpV1") == true }
     func supports(_ job: DevJob) -> Bool {
         (!job.requiresLifecycle || supportsLifecycle) && (!job.requiresClarification || supportsClarification)
+            && (!job.requiresHelp || supportsHelp)
     }
     @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
@@ -977,9 +978,10 @@ extension Peer {
             var response = Packet(id:msg.id,kind:"dev_sync_ack",text:snapshot.id.uuidString,topic:topic,
                                   syncBinding:remoteBinding,syncRevision:revision)
             guard let current = try? job(snapshot.id), current.incoming == review,
-                  let updated = try? (review ? current.receivingReview(snapshot, supportsClarification:supportsClarification)
+                  let updated = try? (review ? current.receivingReview(snapshot, supportsClarification:supportsClarification,
+                                                                      supportsHelp:supportsHelp)
                                               : current.mirroring(snapshot, supportsLifecycle:supportsLifecycle,
-                                                                  supportsClarification:supportsClarification)) else {
+                                                                  supportsClarification:supportsClarification, supportsHelp:supportsHelp)) else {
                 if jobs.contains(where: { $0.id == snapshot.id && $0.incoming == review }) { syncConflicts.insert(snapshot.id) }
                 response.kind = "dev_sync_conflict"
                 send(response)
@@ -1059,9 +1061,45 @@ extension Peer {
         try validateDecision(item,binding:binding)
         guard supportsClarification, waking != item.id else { throw Problem("请核对双方澄清能力并等待自动会话结束") }
         let updated = try item.clarifying(action,questionId:questionId,text:text)
+        guard supports(updated) else { throw Problem("原单求助需双方升级到支持求助的版本") }
         try save(updated,enqueue:true)
         flushSync()
         return updated
+    }
+
+    func usedHelpDraft(job item: DevJob, binding: UUID) throws -> Bool {
+        try validateDecision(item,binding:binding)
+        guard let db, let scope else { throw Problem("请核对原主题") }
+        return try db.usedHelpDraft(item,in:scope)
+    }
+
+    // Only a local button can request a draft. Pass just the approved help text
+    // to a tool-free session and return the draft to the reviewer, never to sync.
+    func draftHelp(job item: DevJob, binding: UUID,
+                   generate: @Sendable (String) async throws -> String = { text in
+                       let run = await Task.detached { Codex.execute(kind:"help",text:text) }.value
+                       guard run.ok else { throw Problem(run.reply) }
+                       return run.reply
+                   }) async throws -> String {
+        try validateDecision(item,binding:binding)
+        guard supportsHelp, let request = item.helpToReview, let db, let scope else { throw Problem("当前无法处理求助") }
+        guard !checking, !busy, waking == nil else { throw Problem("本机正在处理其他任务") }
+        guard remaining > 0 else { throw Problem("本次启动的接单次数已用完，请手写建议或拒绝") }
+        try db.reserveHelpDraft(item,in:scope)
+        remaining -= 1
+        busy = true
+        defer { busy = false }
+        let text = try await generate(request.text)
+        try validateDecision(item,binding:binding)
+        return text.components(separatedBy:.newlines).joined(separator:" ").trimmingCharacters(in:.whitespaces)
+    }
+
+    func resolveHelp(job item: DevJob, binding: UUID, advice: String?) throws {
+        try validateDecision(item,binding:binding)
+        guard supportsHelp, let request = item.helpToReview else { throw Problem("当前没有待处理的求助") }
+        let changed = try item.resolvingHelp(questionId:request.questionId,advice:advice)
+        try save(changed,enqueue:true)
+        flushSync()
     }
 
     func confirmLifecycle(_ action: DevLifecycle.Action, job item: DevJob, binding: UUID, note: String = "") throws {
@@ -1111,7 +1149,7 @@ extension Peer {
         } else {
             guard let id = UUID(uuidString:fields["taskId"] ?? "") else { throw Problem("缺少有效 taskId") }
             item = try job(id)
-            if msg.kind == "dev_clarify" || msg.kind == "dev_answer" {
+            if ["dev_clarify","dev_answer","dev_request_help"].contains(msg.kind) {
                 guard let binding = lifecycleBinding, supportsClarification else { throw Problem("澄清需双方升级并确认同一可信主题") }
                 guard let questionId = UUID(uuidString:fields["questionId"] ?? ""), let text = fields["text"]
                 else { throw Problem("请提供问题 UUID 和可共享正文") }
@@ -1150,7 +1188,8 @@ extension Peer {
             do {
                 let remote = try JSONDecoder().decode(DevJob.self,from:Data(text.utf8))
                 let updated = try self.job(item.id).mirroring(remote, supportsProgress:self.supportsProgress,
-                                                            supportsLifecycle:self.supportsLifecycle, supportsClarification:self.supportsClarification)
+                                                            supportsLifecycle:self.supportsLifecycle, supportsClarification:self.supportsClarification,
+                                                            supportsHelp:self.supportsHelp)
                 try self.save(updated)
                 reply(true,try self.pendingSync[updated.id] == nil ? updated.json() : updated.queuedJSON())
             } catch { reply(false,"taskId=\(item.id) · \(error.localizedDescription)") }
@@ -1195,7 +1234,7 @@ extension Peer {
             default: return
             }
             let payload = try item.wireJSON(supportsProgress:supportsProgress, supportsLifecycle:supportsLifecycle,
-                                            supportsClarification:supportsClarification)
+                                            supportsClarification:supportsClarification, supportsHelp:supportsHelp)
             send(Packet(id:msg.id,kind:"ok",text:payload,topic:topic))
         } catch {
             if msg.kind != "dev_update" { send(Packet(id:msg.id,kind:"error",text:error.localizedDescription)) }

@@ -25,6 +25,9 @@ struct DevInboxItem: Identifiable {
         case checkExecution = "check_execution"
         case answerQuestion = "answer_question"
         case reviewAnswer = "review_answer"
+        case respondHelp = "respond_help"
+        case reviewAdvice = "review_advice"
+        case helpDeclined = "help_declined"
         case reviewChanges = "review_changes"
         case reviewDelivery = "review_delivery"
         case close
@@ -40,6 +43,9 @@ struct DevInboxItem: Identifiable {
             case .checkExecution: "请核对分支、改动与会话后决定是否继续，勿重复领取。"
             case .answerQuestion: "接单方有疑问，请核对原需求并回复。"
             case .reviewAnswer: "发单方已回复，请核对后再继续。"
+            case .respondHelp: "接单方请求协助，请本人决定是否提供建议。"
+            case .reviewAdvice: "已收到协助建议，请先核实可行性和授权范围。"
+            case .helpDeclined: "对方暂不协助，请本人决定如何继续。"
             case .reviewChanges: "请审查本机改动和测试。发布需另行授权。"
             case .reviewDelivery: "请核对交付内容和验收条件，决定是否验收。"
             case .close: "请核对结果，确认可以关闭本单。"
@@ -78,7 +84,12 @@ struct DevInboxItem: Identifiable {
                 case .approved: attention = .claim
                 case .claimed where execution == .needsReview: attention = .checkExecution
                 case .claimed where job.unanswered != nil: attention = nil
-                case .claimed where job.answers?.last?.questionId != job.progress?.answeredThrough: attention = .reviewAnswer
+                case .claimed where job.answers?.last?.questionId != job.progress?.answeredThrough:
+                    switch job.answers?.last?.kind {
+                    case .advice: attention = .reviewAdvice
+                    case .declined: attention = .helpDeclined
+                    default: attention = .reviewAnswer
+                    }
                 case .claimed where job.progress?.phase == "waiting_approval": attention = .reviewChanges
                 default: attention = nil
                 }
@@ -86,7 +97,7 @@ struct DevInboxItem: Identifiable {
         } else if job.state == .sending {
             attention = .checkDelivery
         } else if job.canAnswer {
-            attention = .answerQuestion
+            attention = job.helpToReview == nil ? .answerQuestion : .respondHelp
         } else if lifecycleReady && job.permits(.accept) {
             attention = .reviewDelivery
         } else if lifecycleReady && job.permits(.close) {

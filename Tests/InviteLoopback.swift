@@ -101,9 +101,14 @@ private actor TestKeyStore: DeviceKeyStore {
         for needed in ["devSyncV1","deviceTrustV1","progress_v1","sharedHistoryV1","developmentV1","topicResumeV1","devLifecycleV1"] {
             message.capabilities = RuntimeInfo.supported.filter { $0 != needed }
             precondition(!RuntimeInfo(hello:message).capabilities.contains("devClarificationV1"))
+            precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
         }
         message.capabilities = RuntimeInfo.supported.filter { $0 != "devClarificationV1" }
         precondition(RuntimeInfo(hello:message).capabilities.contains("devLifecycleV1"))
+        precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
+        message.capabilities = RuntimeInfo.supported.filter { $0 != "devHelpV1" }
+        precondition(RuntimeInfo(hello:message).capabilities.contains("devClarificationV1"))
+        precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
         message.appVersion = "0.4.1\n"
         message.appBuild = "8\t"
         message.capabilities = ["sharedHistoryV1", "developmentV1", "progress_v1", "progress_v1"]
