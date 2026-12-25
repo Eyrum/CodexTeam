@@ -87,7 +87,10 @@ import Network
         }
         let audit = CommandLine.arguments.dropFirst().first == "--test-inbox-sync"
         if audit || CommandLine.arguments.dropFirst().first == "--test-decision-replay" {
-            do { try await checkDecisionReplay(audit:audit) }
+            do {
+                try await checkDecisionReplay(audit:audit)
+                if audit { try await checkStoredReviews(audit:true) }
+            }
             catch {
                 print("FAIL decision replay · " + error.localizedDescription)
                 exit(1)

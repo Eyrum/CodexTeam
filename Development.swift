@@ -282,6 +282,29 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
             Self.validSHA(sha) && sha.lowercased() == headSHA?.lowercased()
     }
 
+    // Compare only shared delivery data. Direction and local UI state differ
+    // between peers. Keep field boundaries and the order of every review.
+    func deliveryFields() throws -> (current: [[String]], history: [[String]]) {
+        guard state == .submitted, let prURL, matchesDelivery(prURL),
+              let headSHA, Self.validSHA(headSHA), let tests, Self.valid(tests),
+              validStoredReview else { throw Problem("交付或评审记录不完整，请核对原单") }
+        var history: [[String]] = []
+        if let originalDelivery {
+            history.append(["original",originalDelivery.headSHA.lowercased(),originalDelivery.tests])
+        }
+        for (index,review) in (prReviews ?? []).enumerated() {
+            history.append(["review",review.reviewId.uuidString,review.reviewedSHA.lowercased(),review.text])
+            if let replies = prReplies, index < replies.count {
+                let reply = replies[index]
+                history.append(["reply",reply.reviewId.uuidString,reply.text])
+                if let fix = reply.delivery {
+                    history.append(["fix",fix.headSHA.lowercased(),fix.tests])
+                }
+            }
+        }
+        return ([[repository,prURL,headSHA.lowercased(),tests]],history)
+    }
+
     init(request: [String:String]) throws {
         if let raw = request["taskId"] {
             guard let uuid = UUID(uuidString: raw) else { throw Problem("开发单 taskId 须为 UUID") }

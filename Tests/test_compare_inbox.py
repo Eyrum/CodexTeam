@@ -14,7 +14,8 @@ class CompareInboxTests(unittest.TestCase):
         self.task = str(uuid4()).upper()
         self.row = dict(taskId=self.task, direction="outgoing", state="completed",
                         accepted="true", closed="true", repository="private/repo", text="private-text")
-        self.probe = dict(revision=str(uuid4()), pairTag="d" * 64, state="ready", overlap=0)
+        self.probe = dict(revision=str(uuid4()), pairTag="d" * 64, state="ready", overlap=0, deliveries={})
+        self.tags = dict(delivery="1" * 64, reviews="2" * 64)
         self.left, self.mapping = self.make("A")
         self.right, _ = self.make("B")
         self.key = next(iter(self.left["jobs"]))
@@ -38,7 +39,7 @@ class CompareInboxTests(unittest.TestCase):
         self.assertNotIn(self.key, fresh["jobs"])
 
     def test_direction_state_acceptance_and_close_are_independent(self):
-        for changes, label in [({"direction":"outgoing"}, "方向"), ({"state":"submitted"}, "状态"),
+        for changes, label in [({"direction":"outgoing"}, "方向"), (dict(state="submitted", **self.tags), "状态"),
                                ({"closed":False}, "关闭"), ({"accepted":False, "closed":False}, "验收")]:
             other = deepcopy(self.right)
             other["jobs"][self.key].update(changes)
@@ -47,6 +48,53 @@ class CompareInboxTests(unittest.TestCase):
                 self.assertIn(label, issue)
                 self.assertIn(self.key[:12], issue)
                 self.assertNotIn(self.task, issue)
+
+    def test_delivery_and_review_are_compared_by_task(self):
+        self.row.update(state="submitted", taskId=self.task.lower(), headSHA="private-sha")
+        item = inbox.locator(self.run, self.task)
+        self.probe["deliveries"] = {item: self.tags}
+        left, _ = self.make("A")
+        right, _ = self.make("B", run=self.run.upper())
+        self.assertEqual(inbox.differences(left, right), [])
+        for secret in ("private", self.task.lower(), item, self.run):
+            self.assertNotIn(secret, inbox.encoded(left).decode().lower())
+        for field, expected, excluded in (("delivery", "交付记录", "评审记录"), ("reviews", "评审记录", "交付记录")):
+            changed = deepcopy(right)
+            changed["jobs"][self.key][field] = "f" * 64
+            issue, = inbox.differences(left, changed)
+            self.assertIn(expected, issue)
+            self.assertNotIn(excluded, issue)
+            self.assertNotIn("f" * 64, issue)
+            self.assertIn(self.key[:12], issue)
+
+    def test_missing_stale_or_unexpected_tags_block_export(self):
+        item = inbox.locator(self.run, self.task)
+        self.probe["deliveries"] = {item: self.tags}
+        with self.assertRaisesRegex(ValueError, "清单不符"):
+            self.make("A")
+        self.row["state"] = "submitted"
+        for tags in (None, {}, {"other":self.tags}, {item:dict(delivery="a"*64)},
+                     {item:dict(self.tags, reviews="private")}, {item:dict(self.tags, text="private")}):
+            self.probe["deliveries"] = tags
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                self.make("A")
+        self.probe.update(state="waiting", pairTag=None)
+        with self.assertRaises(ValueError):
+            self.make("A")
+        del self.probe["deliveries"]
+        waiting, _ = self.make("A")
+        self.assertNotIn("reviews", waiting["jobs"][self.key])
+        self.assertIn("等待", inbox.differences(waiting, self.right)[0])
+
+    def test_old_files_and_malformed_delivery_records_fail_closed(self):
+        with self.assertRaisesRegex(ValueError, "旧文件仅含状态"):
+            inbox.differences(dict(self.left, format="CodexTeam.inbox.1"), self.right)
+        for fields in (self.tags, dict(state="submitted"), dict(state="submitted", **dict(self.tags, reviews=1)),
+                       dict(state="submitted", **dict(self.tags, delivery="abc"))):
+            record = deepcopy(self.left)
+            record["jobs"][self.key].update(fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                inbox.validate(record)
 
     def test_same_prefix_different_originals_and_missing_records(self):
         other = self.task[:8] + str(uuid4()).upper()[8:]

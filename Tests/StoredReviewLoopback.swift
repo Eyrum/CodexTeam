@@ -25,15 +25,35 @@ extension InviteLoopback {
         return revision
     }
 
-    static func checkStoredReviews() async throws {
+    static func checkStoredReviews(audit: Bool = false) async throws {
         try Bridge.prepare()
-        try await checkStoredReview(codeup:false)
-        try await checkStoredReview(codeup:true)
+        try await checkStoredReview(codeup:false,audit:audit)
+        try await checkStoredReview(codeup:true,audit:audit)
+    }
+
+    private static func readDeliveryTags(_ peer: Peer, topic: Topic, round: UUID) throws -> [String:String]? {
+        let fields = ["projectId":topic.projectId,"conversationId":topic.conversationId,"roundId":round.uuidString]
+        let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+        var response: (Bool,String)?
+        peer.submit(Packet(id:UUID(),kind:"dev_sync_status",text:text,topic:topic)) { response = ($0,$1) }
+        guard let (ok,result) = response, ok,
+              let value = try JSONSerialization.jsonObject(with:Data(result.utf8)) as? [String:Any]
+        else { throw Problem("读取交付核对值失败") }
+        if peer.waitingForTopic {
+            guard value["deliveries"] == nil, value["pairTag"] == nil else { throw Problem("未就绪时返回了核对值") }
+            return nil
+        }
+        guard let tags = value["deliveries"] as? [String:[String:String]], tags.count == 1,
+              let item = tags.values.first, Set(item.keys) == ["delivery","reviews"],
+              item["delivery"] != item["reviews"], !result.contains("private-"),
+              !peer.jobs.contains(where:{ result.contains($0.id.uuidString) })
+        else { throw Problem("交付核对值异常或包含原文") }
+        return item
     }
 
     // Damage only a disposable local database. The other device must never
     // receive the bad decision, even when a real revision is waiting to send.
-    private static func checkStoredReview(codeup: Bool) async throws {
+    private static func checkStoredReview(codeup: Bool, audit: Bool) async throws {
         let provider = codeup ? "Codeup" : "GitHub"
         let repo = codeup ? "codeup:demo/product/mobile" : "fixture/mobile"
         let url = codeup ? "https://codeup.aliyun.com/demo/product/mobile/change/12" : "https://github.com/fixture/mobile/pull/12"
@@ -44,7 +64,7 @@ extension InviteLoopback {
         let topic = try Topic("stored",provider)
         let scope = topic.scope(key:key)
         let plan = try DevPlan(title:"stored review",topic:topic)
-        let owner = Peer(member:codeup ? 2 : 1,store:TestKeyStore(key:key),historyURL:left)
+        let owner = Peer(member:codeup && !audit ? 2 : 1,store:TestKeyStore(key:key),historyURL:left)
         let worker = Peer(store:TestKeyStore(key:key),historyURL:right)
         owner.testing = true
         worker.testing = true
@@ -205,6 +225,47 @@ extension InviteLoopback {
                   !peer.resumeNote.contains("待同步"), peer.intake.isEmpty
             else { throw Problem("收到原回执后仍显示等待或自动开启接单") }
         }
+        let round = UUID()
+        guard let tags = try readDeliveryTags(owner,topic:topic,round:round),
+              try readDeliveryTags(worker,topic:topic,round:round) == tags,
+              let fresh = try readDeliveryTags(owner,topic:topic,round:UUID()),
+              Set(tags.values).isDisjoint(with:fresh.values)
+        else { throw Problem("交付核对值未匹配两端或跨轮次复用") }
+        if audit {
+            // Keep both records individually valid, accepted and closed.
+            // Reload just the owner's disposable copy without queuing a send.
+            func reload(_ expression: String) async throws {
+                try edit(expression)
+                let previous = worker.lifecycleBinding
+                try owner.bind(topic)
+                try await wait("delivery audit rebound") {
+                    owner.planTarget != nil && worker.planTarget != nil && worker.lifecycleBinding != previous
+                }
+            }
+            func compare(delivery: Bool, reviews: Bool) async throws {
+                let round = UUID().uuidString
+                let a = try await exportInbox(owner,topic:topic,scope:scope,side:"A",round:round)
+                let b = try await exportInbox(worker,topic:topic,scope:scope,side:"B",round:round)
+                let args = ["Tests/compare_inbox.py","compare",a,b]
+                let text = try await runInboxTool(owner,topic:topic,arguments:args,expectFailure:!delivery || !reviews)
+                guard text.contains("PR/MR 交付与评审记录一致 1 单") == (delivery && reviews),
+                      text.contains("交付记录不一致") == !delivery, text.contains("评审记录不一致") == !reviews,
+                      !text.contains("private-"), !text.contains(repo), !text.contains("retest-"),
+                      !text.contains("状态不一致"), owner.pendingSync.isEmpty, worker.pendingSync.isEmpty
+                else { throw Problem("同状态交付核对异常 · " + provider) }
+                print("PASS inbox delivery · \(provider) · \(id.uuidString.prefix(8)) · delivery=\(delivery) reviews=\(reviews)")
+            }
+            try await compare(delivery:true,reviews:true)
+            try await reload("json_set(\(restore),'$.prURL','\(url)3')")
+            try await compare(delivery:false,reviews:true)
+            try await reload("json_set(\(restore),'$.prReplies[1].text','private-alternate')")
+            try await compare(delivery:true,reviews:false)
+            let other = String(repeating:"d",count:40)
+            try await reload("json_set(\(restore),'$.headSHA','\(other)','$.prReplies[2].delivery.headSHA','\(other)')")
+            try await compare(delivery:false,reviews:false)
+            try await reload(restore)
+            guard owner.jobs == [closed] else { throw Problem("核对后原交付未恢复") }
+        }
         worker.setIntake(.review,enabled:true,version:worker.intakeVersion)
         let previous = try checkSyncStatus(worker,topic:topic,state:"ready")
         guard worker.intake == [.review] else { throw Problem("双端就绪后不能重新开启接单") }
@@ -217,6 +278,7 @@ extension InviteLoopback {
         try rejected("重新绑定") { try owner.bind(topic) }
         try await wait("stored unbind") { worker.lifecycleBinding == nil }
         let paused = try checkSyncStatus(worker,topic:topic,state:"waiting")
+        _ = try readDeliveryTags(worker,topic:topic,round:round)
         guard worker.waitingForTopic, worker.resumeNote.contains("等待对方"),
               !worker.resumeNote.contains("保留原库"), worker.intake.isEmpty
         else { throw Problem("对方重绑失败后仍显示可同步或保留接单权限") }
@@ -230,6 +292,9 @@ extension InviteLoopback {
         try owner.bind(topic)
         try await wait("stored peer rebound") { owner.planTarget != nil && worker.planTarget != nil }
         let rebound = try checkSyncStatus(worker,topic:topic,state:"ready")
+        guard let reboundTags = try readDeliveryTags(worker,topic:topic,round:round),
+              Set(tags.values).isDisjoint(with:reboundTags.values)
+        else { throw Problem("重新绑定后仍复用旧交付核对值") }
         guard previous != rebound, previous != paused, paused != rebound else {
             throw Problem("相同清单和主题重绑后未更换核对标记")
         }

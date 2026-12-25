@@ -22,7 +22,8 @@ class TestInboxCheck(unittest.TestCase):
         return out.getvalue()
 
     def test_empty_list_rebind_and_changed_readiness(self):
-        for changed in (dict(revision=str(uuid4())), dict(state="waiting"), dict(pending=1)):
+        for changed in (dict(revision=str(uuid4())), dict(state="waiting"), dict(pending=1),
+                        dict(deliveries={"changed": {}})):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "主题绑定"):
                 self.audit(self.sync, dict(self.sync, **changed))
 
@@ -67,7 +68,7 @@ class TestInboxCheck(unittest.TestCase):
 
     def test_round_only_goes_to_both_scoped_probes(self):
         run = str(uuid4())
-        status = dict(self.status, local={"build": "47"})
+        status = dict(self.status, local={"build": "48"})
         topic = dict(projectId="fixture", conversationId="inbox")
         header = ({"dev_sync_status"}, status)
         replies = [self.sync, [], [], [], [], [], self.sync, status]
@@ -77,9 +78,9 @@ class TestInboxCheck(unittest.TestCase):
             self.assertEqual([fields for name, fields in calls if name == "dev_sync_status"],
                              [dict(topic, roundId=run)] * 2)
             self.assertFalse(any("roundId" in fields for name, fields in calls if name != "dev_sync_status"))
-        old = ({"dev_sync_status"}, dict(status, local={"build": "46"}))
+        old = ({"dev_sync_status"}, dict(status, local={"build": "47"}))
         with patch.object(check_inbox, "query", side_effect=[old]) as query:
-            with self.assertRaisesRegex(ValueError, "构建 47"):
+            with self.assertRaisesRegex(ValueError, "构建 48"):
                 check_inbox.read_lists("fixture", "inbox", run)
             self.assertEqual(query.call_count, 1)
 

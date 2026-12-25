@@ -13,8 +13,8 @@ extension InviteLoopback {
         print("PASS inbox script · " + expect)
     }
 
-    private static func runInboxTool(_ peer: Peer, topic: Topic, arguments: [String],
-                                     rebind: Bool = false, expectFailure: Bool = false) async throws -> String {
+    static func runInboxTool(_ peer: Peer, topic: Topic, arguments: [String],
+                             rebind: Bool = false, expectFailure: Bool = false) async throws -> String {
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath:"/usr/bin/env")
         process.arguments = ["python3","-B"] + arguments
@@ -46,6 +46,22 @@ extension InviteLoopback {
               !text.contains("fixture/project"), !peer.jobs.contains(where:{ text.contains($0.id.uuidString) })
         else { throw Problem("收件箱脚本退出状态或脱敏异常，请先构建本版应用") }
         return text
+    }
+
+    static func exportInbox(_ peer: Peer, topic: Topic, scope: String, side: String, round: String) async throws -> String {
+        let file = Bridge.folder.appendingPathComponent(UUID().uuidString + ".json")
+        let args = ["Tests/compare_inbox.py","export",topic.projectId,topic.conversationId,side,round,file.path]
+        let output = try await runInboxTool(peer,topic:topic,arguments:args)
+        let json = try String(contentsOf:file,encoding:.utf8)
+        var restricted = [round,topic.projectId,topic.conversationId,peer.bindingID.uuidString,scope,"private-","retest-"]
+        for job in peer.jobs {
+            restricted += [job.id.uuidString,job.repository]
+            restricted += [job.prURL,job.headSHA,job.tests,job.originalDelivery?.headSHA].compactMap { $0 }
+            restricted += (job.prReviews ?? []).map { $0.reviewId.uuidString }
+        }
+        guard output.contains("已导出"), !restricted.contains(where:{ json.contains($0) || output.contains($0) })
+        else { throw Problem("交换文件或终端输出包含不应导出的内容") }
+        return file.path
     }
 
     // Both providers exercise the same local replay after a reviewed fix.
@@ -132,20 +148,13 @@ extension InviteLoopback {
             .init(children:try owner.historyStore().children(of:plan),conflicts:owner.syncConflicts)
         }
         func export(_ peer: Peer, _ side: String, _ round: String) async throws -> String {
-            let file = dir.appendingPathComponent(UUID().uuidString + ".json")
-            let args = ["Tests/compare_inbox.py","export",topic.projectId,topic.conversationId,side,round,file.path]
-            let output = try await runInboxTool(peer,topic:topic,arguments:args)
-            let json = try String(contentsOf:file,encoding:.utf8)
-            let restricted = [repo,round,topic.projectId,topic.conversationId,peer.bindingID.uuidString,scope]
-                + peer.jobs.map { $0.id.uuidString }
-            guard output.contains("已导出"), !restricted.contains(where:{ json.contains($0) })
-            else { throw Problem("交换文件包含不应导出的内容") }
-            return file.path
+            try await exportInbox(peer,topic:topic,scope:scope,side:side,round:round)
         }
         func compare(_ a: String, _ b: String, _ expected: [String] = []) async throws {
             let args = ["Tests/compare_inbox.py","compare",a,b]
             let text = try await runInboxTool(owner,topic:topic,arguments:args,expectFailure:!expected.isEmpty)
             guard text.contains("两份收件箱记录一致") == expected.isEmpty,
+                  text.contains("仅核对状态，无 PR/MR 交付") == expected.isEmpty,
                   expected.allSatisfy({ text.contains($0) }) else { throw Problem("双端核对结果与原单不符") }
             print("PASS inbox compare · " + (expected.isEmpty ? "matched" : expected.joined(separator:" / ")))
         }

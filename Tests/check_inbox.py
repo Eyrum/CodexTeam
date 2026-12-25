@@ -40,8 +40,8 @@ def read_lists(project, conversation, round_id=None):
     if not start["online"]:
         raise ValueError("尚未连接，请连接并绑定同一主题后重试")
     scoped = "dev_sync_status" in tools and int(start["local"].get("build", 0)) >= 46
-    if round_id and (not scoped or int(start["local"]["build"]) < 47):
-        raise ValueError("双端导出需升级本机应用和 MCP 至构建 47 或更高版本")
+    if round_id and (not scoped or int(start["local"]["build"]) < 48):
+        raise ValueError("双端导出需升级本机应用和 MCP 至构建 48 或更高版本")
     probe_fields = dict(topic, roundId=round_id) if round_id else topic
     probe = [("dev_sync_status", probe_fields)] if scoped else []
     calls = [("dev_list", topic)]

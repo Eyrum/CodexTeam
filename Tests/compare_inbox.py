@@ -1,5 +1,6 @@
 """Export one scoped snapshot or compare two redacted inbox files offline."""
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -16,7 +17,7 @@ else:
     import check_inbox
 
 
-FORMAT = "CodexTeam.inbox.1"
+FORMAT = "CodexTeam.inbox.2"
 LIMIT = 1024 * 1024
 STATES = {"sending", "pending", "approved", "claimed", "rejected", "submitted",
           "blocked", "completed", "cancelled"}
@@ -35,9 +36,17 @@ def digest(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
+def locator(run, task):
+    # Local lookup only. The exchange file keeps its existing topic-scoped labels.
+    data = f"CodexTeam/inbox/item/1|{str(run).upper()}|{task}"
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
 def validate(record):
     require(isinstance(record, dict) and set(record) == {
         "format", "round", "topic", "side", "pair", "state", "overlap", "jobs"})
+    require(record["format"] != "CodexTeam.inbox.1",
+            "旧文件仅含状态，请双方用构建 48 或更新版本重新导出")
     require(record["format"] == FORMAT and record["side"] in ("A", "B"))
     require(digest(record["round"]) and digest(record["topic"]))
     require((record["state"] == "ready" and digest(record["pair"])) or
@@ -45,8 +54,13 @@ def validate(record):
     jobs = record["jobs"]
     require(isinstance(jobs, dict))
     for key, row in jobs.items():
-        require(digest(key) and isinstance(row, dict) and set(row) == {
-            "direction", "state", "accepted", "closed", "sync"})
+        require(digest(key) and isinstance(row, dict))
+        fields = {"direction", "state", "accepted", "closed", "sync"}
+        if record["state"] == "ready" and row.get("state") == "submitted":
+            fields.update(("delivery", "reviews"))
+            require(digest(row.get("delivery")) and digest(row.get("reviews")),
+                    "交付或评审核对值无效，请重新导出")
+        require(set(row) == fields)
         state, accepted, closed = row["state"], row["accepted"], row["closed"]
         require(row["direction"] in ("incoming", "outgoing") and state in STATES)
         require(row["sync"] in ("pending", "conflict", None))
@@ -72,6 +86,10 @@ def snapshot(project, conversation, side, round_id):
     status, probe, rows, *_ = check_inbox.checked_lists(project, conversation, str(run))
     require(status["trusted"] and probe and probe["state"] in ("waiting", "ready"),
             "请使用支持同步的可信连接并绑定同一主题")
+    ready = probe["state"] == "ready"
+    require((isinstance(probe.get("deliveries"), dict) if ready else "deliveries" not in probe),
+            "交付核对回执异常，请检查构建版本和绑定")
+    deliveries = dict(probe.get("deliveries", {}))
 
     # Domain-separated labels for this round only. The shared round value,
     # topic names, original UUIDs and local binding revision stay off disk.
@@ -89,7 +107,13 @@ def snapshot(project, conversation, side, round_id):
         require(all(row.get(field) in (None, "true") for field in ("accepted", "closed")))
         jobs[key] = dict(direction=row["direction"], state=row["state"], sync=row.get("sync"),
                          accepted=row.get("accepted") == "true", closed=row.get("closed") == "true")
+        if ready and row["state"] == "submitted":
+            tags = deliveries.pop(locator(run, task), None)
+            require(isinstance(tags, dict) and set(tags) == {"delivery", "reviews"},
+                    "缺少完整的交付与评审核对值，请核对原单")
+            jobs[key].update(tags)
         local.append((key[:12], task[:8]))
+    require(not deliveries, "交付核对回执与清单不符，请重新导出")
     record = dict(format=FORMAT, side=side, round=tag("round"), topic=topic,
                   pair=probe.get("pairTag"), state=probe["state"], overlap=probe["overlap"], jobs=jobs)
     validate(record)
@@ -128,7 +152,8 @@ def differences(first, second):
     for item in (a, b):
         if item["state"] != "ready":
             issues.append(item["side"] + " 端仍在等待对方绑定")
-    if a["state"] == b["state"] == "ready":
+    ready = a["state"] == b["state"] == "ready"
+    if ready:
         require(a["pair"] == b["pair"], "两份记录来自不同绑定，请核对原设备并重新导出")
     for item in (a, b):
         if item["overlap"]:
@@ -150,6 +175,10 @@ def differences(first, second):
             for field, name in (("state", "状态"), ("accepted", "验收"), ("closed", "关闭")):
                 if left[field] != right[field]:
                     reasons.append(name + "不一致")
+            if ready and left["state"] == right["state"] == "submitted":
+                for field, name in (("delivery", "交付记录"), ("reviews", "评审记录")):
+                    if left[field] != right[field]:
+                        reasons.append(name + "不一致")
         if reasons:
             issues.append(key[:12] + " · " + "、".join(reasons))
     return issues
@@ -181,7 +210,9 @@ def main():
         for issue in issues:
             print("待核对 ·", issue)
         return 1
-    print(f"两份收件箱记录一致 · {len(first['jobs'])} 单 · 设备身份、交付和现场验收仍需独立核对")
+    count = sum(row["state"] == "submitted" for row in first["jobs"].values())
+    result = f"PR/MR 交付与评审记录一致 {count} 单" if count else "仅核对状态，无 PR/MR 交付"
+    print(f"两份收件箱记录一致 · {len(first['jobs'])} 单 · {result} · 设备身份、平台提交和 CI 仍需独立核对")
     return 0
 
 
