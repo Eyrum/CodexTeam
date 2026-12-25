@@ -87,8 +87,8 @@ func testDevInbox() throws {
     defer { try? fm.removeItem(at:folder) }
     let tags = InboxTags(round:UUID(),pair:String(repeating:"d",count:64),deliveries:[:])
     func export(_ rows: [Item], pending: Set<UUID> = [], conflicts: Set<UUID> = []) throws -> MemberInboxExport {
-        try MemberInboxExport(folder:folder,side:.coordinator,topic:Topic("private","member"),tags:tags,items:rows,
-                              pending:pending,conflicts:conflicts)
+        try MemberInboxPayload(side:.coordinator,topic:Topic("private","member"),tags:tags,items:rows,
+                               pending:pending,conflicts:conflicts).save(in:folder)
     }
     let overlap = [item(closed,.conflict)]
     let both: Set<UUID> = [original.id]
@@ -108,4 +108,31 @@ func testDevInbox() throws {
     let after = try String(contentsOf:saved,encoding:.utf8)
     precondition(raw == after)
     print("PASS member export file · overlap, missing tags, invalid lists, exclusive creation and symlink")
+
+    let owner = folder.appendingPathComponent("本机 清单")
+    try fm.createDirectory(at:owner,withIntermediateDirectories:false)
+    let target = owner.appendingPathComponent("batch")
+    let data = Data(raw.utf8)
+    let docs = [("a.json",data),("b.json",data)]
+    for invalid in [[docs[0],docs[0]], [docs[0],("../escape.json",data)], [docs[0],("bad\0.json",data)]] {
+        precondition((try? PrivateExport.publish(invalid,to:target)) == nil)
+    }
+    let leftovers = try fm.contentsOfDirectory(atPath:owner.path)
+    precondition(leftovers.isEmpty && !fm.fileExists(atPath:owner.appendingPathComponent("escape.json").path))
+    try fm.createDirectory(at:target,withIntermediateDirectories:false)
+    precondition((try? PrivateExport.publish(docs,to:target)) == nil)
+    let files = try fm.contentsOfDirectory(atPath:target.path)
+    precondition(files.isEmpty)
+    let link = owner.appendingPathComponent("link")
+    try fm.createSymbolicLink(at:link,withDestinationURL:target)
+    precondition((try? PrivateExport.publish(docs,to:link)) == nil)
+    precondition((try? PrivateExport.publish(docs,to:link.appendingPathComponent("new"))) == nil)
+    try fm.removeItem(at:target)
+    precondition((try? PrivateExport.publish(docs,to:link)) == nil)
+    try PrivateExport.publish(docs,to:target)
+    precondition((try? PrivateExport.publish([("a.json",Data())],to:target)) == nil)
+    let finalNames = try fm.contentsOfDirectory(atPath:owner.path).sorted()
+    let copies = try docs.map { try Data(contentsOf:target.appendingPathComponent($0.0)) }
+    precondition(finalNames == ["batch","link"] && copies == [data,data])
+    print("PASS private export · atomic set, duplicate and unsafe names, existing paths and failure cleanup")
 }

@@ -42,8 +42,18 @@ struct MemberInboxExport {
               id.uuid.6 & 0xf0 == 0x40, id.uuid.8 & 0xc0 == 0x80 else { return nil }
         return id
     }
+}
 
-    init(folder: URL, side: Side, topic: Topic, tags: InboxTags, items: [DevInboxItem],
+// Build the same canonical bytes for a single export or a batch. Keep
+// the unredacted mapping and the round UUID out of the output directory.
+struct MemberInboxPayload {
+    let side: MemberInboxExport.Side
+    let round: UUID
+    let filename: String
+    let mapping: [String]
+    let data: Data
+
+    init(side: MemberInboxExport.Side, topic: Topic, tags: InboxTags, items: [DevInboxItem],
          pending: Set<UUID>, conflicts: Set<UUID>) throws {
         guard !items.isEmpty else { throw Problem("当前主题没有可核对的开发单") }
         let ids = Set(items.map(\.id))
@@ -82,12 +92,20 @@ struct MemberInboxExport {
         }
         let record = InboxRecord(format:InboxRecord.version,side:side,round:roundTag,topic:topicTag,
                                  pair:tags.pair,state:"ready",overlap:pending.intersection(conflicts).count,jobs:rows)
-        let data = try record.encoded()
+        data = try record.encoded()
         self.side = side
         round = tags.round
         mapping = labels
-        file = folder.appendingPathComponent("CodexTeam-\(side.rawValue)-\(roundTag.prefix(12)).json")
-        let fd = open(file.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
+        filename = "CodexTeam-\(side.rawValue)-\(roundTag.prefix(12)).json"
+    }
+
+    fileprivate func result(in folder: URL) -> MemberInboxExport {
+        .init(side:side,round:round,file:folder.appendingPathComponent(filename),mapping:mapping)
+    }
+
+    func save(in folder: URL) throws -> MemberInboxExport {
+        let output = result(in:folder)
+        let fd = open(output.file.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw Problem("无法新建文件，请检查目录权限或选择其他文件夹") }
         let handle = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
         do {
@@ -96,5 +114,51 @@ struct MemberInboxExport {
         } catch {
             throw Problem("写入未完成，请勿使用本次文件。请选择其他文件夹重新导出。")
         }
+        return output
+    }
+}
+
+@MainActor struct InboxSelection {
+    let peer: Peer
+    let target: DevPlan.Target
+    private let jobs: [DevJob]
+    private let pending: [UUID:UUID]
+    private let conflicts: Set<UUID>
+
+    init?(_ peer: Peer) {
+        guard let target = peer.planTarget, !peer.jobs.isEmpty else { return nil }
+        self.peer = peer
+        self.target = target
+        jobs = peer.jobs
+        pending = peer.pendingSync
+        conflicts = peer.syncConflicts
+    }
+
+    var isCurrent: Bool {
+        peer.planTarget == target && peer.jobs == jobs && peer.pendingSync == pending && peer.syncConflicts == conflicts
+    }
+
+    struct Result {
+        let target: DevPlan.Target
+        let output: MemberInboxExport
+    }
+
+    // No suspension between checking the user's selections and publishing.
+    static func export(_ selection: [Self], in folder: URL) throws -> [Result] {
+        let ordered = selection.sorted { $0.target.member < $1.target.member }
+        guard (2...4).contains(ordered.count), Set(ordered.map { $0.target.member }).count == ordered.count,
+              Set(ordered.map { $0.target.scope }).count == ordered.count
+        else { throw Problem("请选择 2–4 条不同的可信连接") }
+        for item in ordered where !item.isCurrent {
+            throw Problem("成员 \(item.target.member) 的连接或开发单已变化，请重新选择")
+        }
+        let payloads = try ordered.map { try $0.peer.prepareMemberInbox($0.target,request:.start) }
+        let destination = folder.appendingPathComponent("CodexTeam-Inboxes-" + UUID().uuidString,isDirectory:true)
+        do {
+            try PrivateExport.publish(payloads.map { ($0.filename,$0.data) },to:destination)
+        } catch {
+            throw Problem("未导出本批清单，请选择本人可写的本机文件夹重试")
+        }
+        return zip(ordered,payloads).map { Result(target:$0.target,output:$1.result(in:destination)) }
     }
 }

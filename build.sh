@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.29
-build=61
+suffix=-alpha.30
+build=62
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -22,7 +22,7 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
 flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
-flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift InboxExport.swift InboxComparison.swift DevPlan.swift GitHubCI.swift GitHubPR.swift ModelQuota.swift IntakeHistory.swift)
+flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift PrivateExport.swift InboxExport.swift InboxComparison.swift DevPlan.swift GitHubCI.swift GitHubPR.swift ModelQuota.swift IntakeHistory.swift)
 if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" || "${1:-}" == "--test-pair-kit" ]]; then
     compile_pair_test() {
         swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor struct PlanPanel: View {
     let members: [Peer]
@@ -9,6 +10,7 @@ import SwiftUI
     @State private var progress = DevPlan.Progress(children:[],conflicts:[])
     @State private var targets = [DevPlan.Target]()
     @State private var creating = false
+    @State private var exporting = false
     @State private var confirmArchive = false
     @State private var handoff: Handoff?
     @State private var opened: OpenJob?
@@ -115,6 +117,7 @@ import SwiftUI
             HStack {
                 Label("任务分工",systemImage:"person.3").font(.title2.bold())
                 Spacer()
+                Button("批量导出清单…") { exporting = true }
                 Button("新建父任务") { creating = true }.disabled(store == nil)
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -156,6 +159,7 @@ import SwiftUI
         .sheet(item:$opened) { item in
             DevelopmentPanel(peer:item.peer,topic:item.target.topic,initialTask:item.id)
         }
+        .sheet(isPresented:$exporting) { BatchExportPanel(members:members) }
         .sheet(isPresented:$creating) {
             NewPlanPanel(topic:members.compactMap { $0.planTarget?.topic }.first) { plan in
                 guard let store else { throw Problem("无法读取本机历史") }
@@ -291,6 +295,137 @@ import SwiftUI
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
         }
+    }
+}
+
+private struct BatchExportPanel: View {
+    let members: [Peer]
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = [Int:InboxSelection]()
+    @State private var results = [InboxSelection.Result]()
+    @State private var choosing = false
+    @State private var issue = ""
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("批量导出 A 端清单").font(.title2.bold())
+            if results.isEmpty {
+                Text("选择 2–4 条可信连接。每组导出当前主题的全部开发单，含其他父任务、已关闭和筛选隐藏的单。")
+                    .fixedSize(horizontal:false,vertical:true)
+                VStack(alignment:.leading,spacing:10) {
+                    ForEach(members,id:\.member) { peer in
+                        BatchSelectionRow(peer:peer,selected:selection[peer.member]) { enabled in
+                            selection[peer.member] = enabled ? InboxSelection(peer) : nil
+                            issue = ""
+                        }
+                    }
+                }.padding(12).background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:12))
+                    .disabled(choosing)
+                Text("每组生成独立轮次。清单包含状态、回执和交付核对值，未签名或加密。请选择本人控制的非同步本机文件夹。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
+            } else {
+                Label("已保存 \(results.count) 份清单",systemImage:"checkmark.circle").font(.headline)
+                Text("请私下把每个轮次只交给对应成员。收到 B 端文件后，在主窗口选择「离线核对…」→「多组连接」。")
+                    .fixedSize(horizontal:false,vertical:true)
+                ScrollView {
+                    VStack(alignment:.leading,spacing:12) {
+                        ForEach(results,id:\.target.member) { item in
+                            if let source = selection[item.target.member] {
+                                BatchResultRow(peer:source.peer,source:source,item:item)
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:300)
+                Text("清单没有自动发送。轮次和单号对照表仅在本窗口显示，请勿分享截图。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                if results.isEmpty {
+                    Text("已选 \(selection.count) 组").foregroundStyle(.secondary)
+                } else {
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting(results.map { $0.output.file }) }
+                }
+                Spacer()
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+                if results.isEmpty {
+                    Button("选择文件夹…") {
+                        issue = ""
+                        choosing = true
+                    }.buttonStyle(.borderedProminent).disabled(!(2...4).contains(selection.count) || choosing)
+                }
+            }
+        }.padding(22).frame(width:560)
+        .fileImporter(isPresented:$choosing,allowedContentTypes:[.folder]) { response in
+            guard case .success(let folder) = response else {
+                issue = "无法打开文件夹，请重新选择"
+                return
+            }
+            let access = folder.startAccessingSecurityScopedResource()
+            defer { if access { folder.stopAccessingSecurityScopedResource() } }
+            do { results = try InboxSelection.export(Array(selection.values),in:folder) }
+            catch let error as Problem { issue = error.localizedDescription }
+            catch { issue = "导出失败，请重新核对成员和文件夹" }
+        }
+    }
+}
+
+private struct BatchSelectionRow: View {
+    @ObservedObject var peer: Peer
+    let selected: InboxSelection?
+    let change: (Bool) -> Void
+
+    var body: some View {
+        let target = selected?.target ?? peer.planTarget
+        Toggle(isOn:Binding(get:{ selected != nil },set:change)) {
+            VStack(alignment:.leading,spacing:3) {
+                HStack {
+                    Text(verbatim:target?.label ?? "成员 \(peer.member)").bold()
+                    Spacer()
+                    if let selected, !selected.isCurrent {
+                        Text("已变化，请取消勾选后重选").foregroundStyle(.orange)
+                    } else if target != nil {
+                        Text("\(peer.jobs.count) 单").monospacedDigit()
+                    }
+                }
+                if let target {
+                    Text(verbatim:"\(target.topic.projectId) / \(target.topic.conversationId)")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    Text("请先连接可信设备并绑定主题").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }.toggleStyle(.checkbox).disabled(selected == nil && (target == nil || peer.jobs.isEmpty))
+    }
+}
+
+private struct BatchResultRow: View {
+    @ObservedObject var peer: Peer
+    let source: InboxSelection
+    let item: InboxSelection.Result
+    var body: some View {
+        let output = item.output
+        VStack(alignment:.leading,spacing:5) {
+            Text(verbatim:"\(item.target.label) · \(output.mapping.count) 单").font(.headline)
+            Text(verbatim:"\(item.target.topic.projectId) / \(item.target.topic.conversationId)")
+            Text(verbatim:output.file.lastPathComponent).font(.callout.monospaced()).foregroundStyle(.secondary)
+            if peer.planTarget == item.target && source.isCurrent {
+                HStack {
+                    Text(verbatim:output.round.uuidString).font(.callout.monospaced()).textSelection(.enabled)
+                    Spacer()
+                    Button("复制轮次") {
+                        guard source.isCurrent else { return }
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(output.round.uuidString,forType:.string)
+                    }
+                }
+                DisclosureGroup("核对码与本机单号前缀") {
+                    Text(verbatim:output.mapping.joined(separator:"\n")).font(.callout.monospaced()).textSelection(.enabled)
+                }
+            } else {
+                Text("连接或开发单已变化，请重新导出这一组。").foregroundStyle(.orange)
+            }
+        }.padding(10).background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:10))
     }
 }
 

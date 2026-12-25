@@ -150,6 +150,8 @@ extension InviteLoopback {
         try rejects { _ = try participant.exportMemberInbox(workers[2].planTarget!,request:.reply(round),to:exports) }
         try check(FileManager.default.contentsOfDirectory(atPath:exports.path).isEmpty)
         if audit {
+            let beforeUpdate = owners.compactMap { InboxSelection($0) }
+            try check(beforeUpdate.count == 4)
             // Keep all pairs live. Each worker exports from the primary
             // connection using both the app action and Python/MCP.
             let sha = String(repeating:"a",count:40)
@@ -224,13 +226,63 @@ extension InviteLoopback {
             var mismatched = batchFiles
             mismatched[3] = wrongMember
             try await compareBatch(mismatched,4,"不同绑定",blocked:true)
+            let selected = owners.compactMap { InboxSelection($0) }
+            try check(selected.count == 4 && !beforeUpdate[1].isCurrent)
+            let batches = folder.appendingPathComponent("batches")
+            let replies = folder.appendingPathComponent("replies")
+            let fm = FileManager.default
+            try fm.createDirectory(at:batches,withIntermediateDirectories:false)
+            try fm.createDirectory(at:replies,withIntermediateDirectories:false)
+            for invalid in [beforeUpdate, [selected[0]], [selected[0],selected[0]]] {
+                try rejects { _ = try InboxSelection.export(invalid,in:batches) }
+            }
+            try rejects { _ = try InboxSelection.export(selected,in:batches.appendingPathComponent("absent")) }
+            try check(fm.contentsOfDirectory(atPath:batches.path).isEmpty)
+            var issued = Set<UUID>()
+            for indices in [[3,1],[1,0,3],[3,2,1,0]] {
+                let chosen = indices.map { selected[$0] }
+                let results = try InboxSelection.export(chosen,in:batches)
+                try check(results.map(\.target.member) == indices.sorted().map { $0+1 })
+                let directory = results[0].output.file.deletingLastPathComponent()
+                let names = try fm.contentsOfDirectory(atPath:directory.path)
+                try check(Set(names) == Set(results.map { $0.output.file.lastPathComponent }))
+                try check(fm.attributesOfItem(atPath:directory.path)[.posixPermissions] as? Int == 0o700)
+                var paths = [URL]()
+                for item in results {
+                    let i = item.target.member-1, a = item.output
+                    try check(a.side == .coordinator && issued.insert(a.round).inserted)
+                    try check(fm.attributesOfItem(atPath:a.file.path)[.posixPermissions] as? Int == 0o600)
+                    let raw = try String(contentsOf:a.file,encoding:.utf8)
+                    let sensitive = [repo,topic.projectId,topic.conversationId,plan.title,sha,fix.headSHA,"private-",
+                                     item.target.scope,item.target.binding.uuidString] + results.map { $0.output.round.uuidString }
+                        + owners.flatMap { $0.jobs.map { $0.id.uuidString } }
+                    try check(!sensitive.contains { raw.contains($0) } && !raw.contains(item.target.label))
+                    let b = try workers[i].exportMemberInbox(workers[i].planTarget!,request:.reply(a.round.uuidString),to:replies)
+                    try check(Set(a.mapping) == Set(b.mapping) && a.mapping.count == owners[i].jobs.count)
+                    paths += [a.file,b.file]
+                }
+                let report = try InboxBatchComparison(files:paths,expected:indices.count)
+                try check(report.matched && report.lines.contains { $0.contains("交付与评审记录一致 1 单") })
+                let args = ["Tests/compare_inbox.py","compare-many",String(indices.count)] + paths.reversed().map(\.path)
+                let text = try await runInboxTool(participant,topic:topic,arguments:args)
+                try check(text.hasPrefix(([report.summary]+report.lines).joined(separator:"\n") + "\n"))
+                try check(selected.allSatisfy { $0.isCurrent } && owners.allSatisfy { $0.intake.isEmpty })
+                print("PASS batch export · members \(results.map(\.target.member)) · independent rounds, Swift and Python")
+            }
+            try check(issued.count == 9)
+            let savedBatches = try fm.contentsOfDirectory(atPath:batches.path).sorted()
+            try check(savedBatches.count == 3)
             let staleTarget = targets[1]
             try owners[1].bind(nil)
             try await wait("export unbind") { participant.waitingForTopic }
+            try rejects { _ = try InboxSelection.export(selected,in:batches) }
             try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
             try rejects { _ = try participant.exportMemberInbox(participantTarget,request:.reply(round),to:exports) }
             try owners[1].bind(topic)
             try await wait("export rebound") { owners[1].planTarget != nil && participant.planTarget != nil }
+            try rejects { _ = try InboxSelection.export(selected,in:batches) }
+            let reboundSelections = owners.compactMap { InboxSelection($0) }
+            try check(reboundSelections.count == 4)
             try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
             try rejects { _ = try participant.exportMemberInbox(participantTarget,request:.reply(round),to:exports) }
             let rebound = participant.planTarget!
@@ -239,6 +291,9 @@ extension InviteLoopback {
             try rejects { _ = try participant.exportMemberInbox(rebound,request:.reply(round),to:exports) }
             try participant.bind(topic)
             try await wait("export reverse rebound") { owners[1].planTarget != nil && participant.planTarget != nil }
+            try rejects { _ = try InboxSelection.export(reboundSelections,in:batches) }
+            try check(fm.contentsOfDirectory(atPath:batches.path).sorted() == savedBatches)
+            print("PASS batch selection · changed jobs, duplicate, missing parent, local and remote rebind")
             try rejects { _ = try participant.exportMemberInbox(rebound,request:.reply(round),to:exports) }
             try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 4)
             print("PASS member inbox isolation · main only, wrong member, same round, local and remote rebind")
@@ -411,7 +466,10 @@ extension InviteLoopback {
 
         // Change only the fourth saved device. Identical topic names never transfer ownership.
         let fourth = owners[3], former = workers[3].planTarget!
+        let previousBatch = owners.compactMap { InboxSelection($0) }
+        try check(previousBatch.count == 4)
         try await fourth.revokeTrust()
+        try rejects { _ = try InboxSelection.export(previousBatch,in:exports) }
         try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         precondition(fourth.removalImpact == nil)
         try await wait("revoke one") { !workers[3].online }
@@ -435,6 +493,7 @@ extension InviteLoopback {
         try stale(fourth,targets[3],restored)
         try stale(fourth,fourth.planTarget!,restored)
         precondition(fourth.jobs.isEmpty && replacementWorker.jobs.isEmpty)
+        try check(InboxSelection(fourth) == nil)
         try check(db.children(of:restored) == closed.children)
         let another = try DevPlan(title:"second plan",topic:topic)
         try db.createPlan(another)
@@ -444,6 +503,8 @@ extension InviteLoopback {
         try await wait("new assignment only") { received }
         try check(db.children(of:another).count == 1 && db.children(of:restored) == closed.children)
         precondition(replacementWorker.jobs.count == 1 && replacementWorker.jobs[0].text == "new work")
+        try rejects { _ = try InboxSelection.export(previousBatch,in:exports) }
+        print("PASS batch replacement · revoked, empty and replaced connections isolated")
         try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         let newExport = try fourth.exportMemberInbox(fourth.planTarget!,to:exports)
         try check(newExport.mapping.count == 1 && newExport.mapping[0].hasSuffix(fourth.jobs[0].id.uuidString.prefix(8)))

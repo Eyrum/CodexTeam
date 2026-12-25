@@ -47,55 +47,15 @@ extension AcceptanceReceipt {
         guard !records.isEmpty, path.hasPrefix("/"), !path.utf8.contains(0),
               !path.split(separator:"/").contains(where:{ $0 == "." || $0 == ".." }) else { throw invalid }
         let target = URL(fileURLWithPath:path,isDirectory:true)
-        let parent = target.deletingLastPathComponent()
-        let name = target.lastPathComponent
-        guard !name.isEmpty, name != "/" else { throw invalid }
-        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let fd = open(parent.path,flags)
-        guard fd >= 0 else { throw invalid }
-        defer { close(fd) }
-        var volume = statfs()
-        guard fstatfs(fd,&volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else { throw invalid }
-        let stage = ".CodexTeam-" + UUID().uuidString
-        guard mkdirat(fd,stage,0o700) == 0 else { throw invalid }
-        let dir = openat(fd,stage,flags)
-        guard dir >= 0 else {
-            unlinkat(fd,stage,AT_REMOVEDIR)
-            throw failed
-        }
-        var written = [String]()
-        var published = false
-        defer {
-            if !published {
-                for file in written { unlinkat(dir,file,0) }
-                unlinkat(fd,stage,AT_REMOVEDIR)
-            }
-            close(dir)
-        }
-        // Re-encode only validated fields, never copy a source directory or use
-        // an input filename. Recheck the bytes before publishing the whole set.
-        for record in records {
+        let files = try records.map { record -> (String,Data) in
             try record.validate()
             guard let data = try? record.encoded(), data.count <= byteLimit else { throw failed }
-            let file = openat(dir,record.filename,O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,0o600)
-            guard file >= 0 else { throw failed }
-            written.append(record.filename)
-            let handle = FileHandle(fileDescriptor:file,closeOnDealloc:true)
-            defer { try? handle.close() }
-            do {
-                try handle.write(contentsOf:data)
-                try handle.synchronize()
-                try handle.seek(toOffset:0)
-                guard try handle.readToEnd() == data else { throw failed }
-            } catch { throw failed }
+            return (record.filename,data)
         }
-        guard renameatx_np(fd,stage,fd,name,UInt32(RENAME_EXCL)) == 0 else {
-            if errno == EEXIST || errno == ENOTEMPTY {
-                throw Problem("未另存 · 目标已存在，请换用新目录。临时记录已保留。")
-            }
-            throw failed
-        }
-        published = true
+        do { try PrivateExport.publish(files,to:target) }
+        catch PrivateExport.Failure.invalid { throw invalid }
+        catch PrivateExport.Failure.occupied { throw Problem("未另存 · 目标已存在，请换用新目录。临时记录已保留。") }
+        catch { throw failed }
         print("已另存 \(records.count) 份脱敏 JSON · 临时记录已保留")
     }
 

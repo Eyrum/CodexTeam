@@ -1512,6 +1512,10 @@ extension Peer {
     // No bridge request, cross-member lookup or suspension before writing.
     func exportMemberInbox(_ target: DevPlan.Target, request: MemberInboxExport.Request = .start,
                            to folder: URL) throws -> MemberInboxExport {
+        try prepareMemberInbox(target,request:request).save(in:folder)
+    }
+
+    func prepareMemberInbox(_ target: DevPlan.Target, request: MemberInboxExport.Request) throws -> MemberInboxPayload {
         let side: MemberInboxExport.Side
         let round: UUID
         switch request {
@@ -1529,8 +1533,8 @@ extension Peer {
         guard DevPlan.members.contains(member), target == planTarget, let tags = try inboxTags(round:round) else {
             throw Problem("成员连接或主题已变化，请重新打开该成员的开发单")
         }
-        return try MemberInboxExport(folder:folder,side:side,topic:target.topic,tags:tags,items:inbox,
-                                     pending:Set(pendingSync.keys),conflicts:syncConflicts)
+        return try MemberInboxPayload(side:side,topic:target.topic,tags:tags,items:inbox,
+                                      pending:Set(pendingSync.keys),conflicts:syncConflicts)
     }
 
     private func inboxTags(round: UUID) throws -> InboxTags? {
