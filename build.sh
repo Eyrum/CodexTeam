@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.19
-build=51
+suffix=-alpha.20
+build=52
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -51,6 +51,60 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
     echo "dist/$name.zip"
     exit 0
 fi
+if [[ $# == 0 || "${1:-}" == "--app-kit" || "${1:-}" == "--test-app-kit" ]]; then
+    if [[ $# -gt 1 ]]; then echo "应用打包不接受额外参数" >&2; exit 2; fi
+    compile_app() {
+        swiftc "${flags[@]}" -target "$1-apple-macos14.0" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift PRAcceptancePanel.swift DevelopmentPanel.swift PlanPanel.swift Team.swift -o "$2"
+    }
+    if [[ $# -gt 0 ]]; then
+        # Build from scratch. Never package files from an existing installation.
+        mkdir -m 700 "$temp/inbox"
+        app="$temp/inbox/$app"
+    fi
+    mkdir -p "$app/Contents/MacOS"
+    binary="$app/Contents/MacOS/CodexTeam"
+    if [[ $# == 0 ]]; then
+        compile_app "$(uname -m)" "$binary"
+    else
+        for arch in arm64 x86_64; do compile_app "$arch" "$temp/inbox/$arch"; done
+        lipo -create "$temp/inbox/arm64" "$temp/inbox/x86_64" -output "$binary"
+    fi
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>CodexTeam</string>
+<key>CFBundleIdentifier</key><string>local.codexteam.mac</string>
+<key>CFBundleName</key><string>Codex Team</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>$build</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CodexTeamVersion</key><string>$version$suffix</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSBonjourServices</key><array><string>_codexteam._tcp</string></array>
+<key>NSLocalNetworkUsageDescription</key><string>在局域网发现和连接已配对的 Mac，交换协作任务和回执。</string>
+</dict></plist>
+PLIST
+    codesign --force --sign - "$app"
+    codesign --verify --strict --all-architectures "$app"
+    if [[ $# -gt 0 ]]; then
+        name="CodexTeam-App-$build.zip"
+        archive="$temp/inbox/$name"
+        ditto -c -k --norsrc --keepParent "$app" "$archive"
+        unpacked="$temp/inbox/unpacked"
+        python3 -I -B Tests/check_app_kit.py "$archive" "$version$suffix" "$build" "$unpacked"
+        if [[ "$1" == "--test-app-kit" ]]; then
+            # Both scripts resolve their executable relative to their own paths.
+            mkdir "$unpacked/Tests"
+            cp verify.py "$unpacked/"
+            cp Tests/check_inbox.py "$unpacked/Tests/"
+            python3 -I -B "$unpacked/verify.py"
+        fi
+        mkdir -p dist
+        mv -f "$archive" "dist/$name"
+        LC_ALL=C shasum -a 256 "dist/$name"
+    fi
+    exit 0
+fi
 flags+=(-target "$(uname -m)-apple-macos14.0")
 if [[ "${1:-}" == "--test-wake" ]]; then
     swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeLoopback.swift -o "$temp/check"
@@ -66,21 +120,5 @@ if [[ "${1:-}" == "--test" || "${1:-}" == "--test-restore" || "${1:-}" == "--tes
     TEAM_BOX="$temp/inbox" "$temp/check" "$@"
     exit 0
 fi
-mkdir -p "$app/Contents/MacOS"
-swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift PRAcceptancePanel.swift DevelopmentPanel.swift PlanPanel.swift Team.swift -o "$app/Contents/MacOS/CodexTeam"
-cat > "$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>CodexTeam</string>
-<key>CFBundleIdentifier</key><string>local.codexteam.mac</string>
-<key>CFBundleName</key><string>Codex Team</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>$build</string>
-<key>CFBundleShortVersionString</key><string>$version</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSBonjourServices</key><array><string>_codexteam._tcp</string></array>
-<key>NSLocalNetworkUsageDescription</key><string>在局域网发现和连接已配对的 Mac，交换协作任务和回执。</string>
-</dict></plist>
-PLIST
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+echo "未知构建参数 $1" >&2
+exit 2

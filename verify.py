@@ -105,6 +105,8 @@ with tempfile.TemporaryDirectory() as temp:
         bundle = plistlib.loads((Path(app).parents[1]/"Info.plist").read_bytes())
         assert offline["local"]["version"].split("-")[0] == bundle["CFBundleShortVersionString"]
         assert offline["local"]["build"] == bundle["CFBundleVersion"]
+        assert offline["local"]["version"] == bundle["CodexTeamVersion"]
+        print("PASS running app", bundle["CodexTeamVersion"], bundle["CFBundleVersion"], flush=True)
         assert call("a", "connection_status", text="invalid")["isError"]
         assert call("a", "dev_sync_status", projectId="fixture", conversationId="login")["isError"]
         bad=node("bad",port,False,base64.b64encode(os.urandom(32)).decode())

@@ -1,3 +1,20 @@
+Codex Team 0.9.0-alpha.20 (52) Apple Silicon 与 Intel 通用应用包 / 2026-12-25
+
+基线 cfe022a（PR #58）。新增 ./build.sh --app-kit 和 ./build.sh --test-app-kit。独立目录编译两个架构，合并并临时签名。两种入口都校验压缩包文件清单、解压后的应用信息、架构和签名，后者还运行解压副本。源码构建与应用包共用编译参数和完整预览版本。独立演练包保留。未改变网络协议、MCP 工具或数据库格式。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. 两个打包入口均通过。先打包，后单独运行普通构建。两次打包前后，源码目录中构建 51 可执行文件 SHA-256 均为 e147ce48158b9c52d9fa5f88af63569edfae754189b2afaa3862d11f5c7e6ac9。误拼参数和打包时输入额外参数均返回 2。最终保留 --test-app-kit 输出 dist/CodexTeam-App-52.zip，SHA-256 为 2608eed4b72896480d181c6b476a1366e31fa2dd5e38cd2e261e92523b002e09。仅含应用的 Info.plist、可执行文件和签名资源及所在目录。
+2. 最终 ZIP 另行解压，系统 Python 再验通过。arm64 和 x86_64 的最低系统版本均为 14.0，两个架构严格签名校验通过。可执行文件 SHA-256 为 7eac84abb967397742d8f593b751970ef4fa7bd9808db5c9c2fa469090785199。负例使用临时副本，分别拦截构建 51 的旧包、只有 arm64 的构建 52 和改写 Info.plist 后签名失效的双架构包。原 ZIP 未改变。
+3. --test-app-kit 从解压副本运行 verify.py 和 Tests/check_inbox.py。MCP 读到的运行版本为 0.9.0-alpha.20 (52)，与包信息一致。普通构建及其签名、verify.py 均通过。两种应用各自完成构建 29 的 TEAM_V070 混合回归，两份 MCP 工具清单均为 19 项。纠正 README 旧计数。Python 3.15.0a5、3.9.6 各 52 项单测通过。七段文档命令通过 bash 和 zsh 语法检查，三段应用包核对命令分别在两个 shell 实跑，69 处本地链接可定位。
+4. 从最终 ZIP 解压副本演练临时普通邀请升级、回退和重开。51 → 52 原单 80D461D4、新单 613C4F47，29 → 52 原单 7F7A7A70、新单 C975B41C。两组均恢复原评审回执，拒绝未来版本和损坏副本。回退后 1 单，新版重开后 2 单，待同步均为 1。
+5. Swift 全量回归通过。分工 observe、enforce 各 11 个负例。分工恢复 EF461259 → B16C4EC6，接收冲突 DB8BB024，重发原决定 F8996323，修复交付恢复 GitHub BB8FA005、Codeup 90BF2AE3，历史评审 635CA2B9、D992A532。重发专项 EB8064EF，历史评审专项 88FCAE01、30204398。同机 Bonjour 换端口、主题恢复和主动停止通过。唤醒程序仅做类型检查。
+6. 两套 Python 环境各运行 --test-member-inbox 和 --test-inbox-sync。每套四对可信连接分别 1、9、1、1 单，每套 5 + 12 次比较，合计 34 次 Swift 与脚本结论一致。默认 Python 的状态、GitHub 和 Codeup 模拟单分别为 8911E557、8E50B89D、18AF9DB8，系统 Python 对应 32CD0384、682DD0EA、8F0EBCCD。
+7. dist/CodexTeam-Pair-52.zip 的 SHA-256 为 1cb1a1e50ff04982afe61bb92a58cf432d29a15f4f702ab70cad3c1a90b95f9a。两个架构严格签名通过。双端回环和同机 Bonjour 各 14 步、26 个检查点通过，全部 4、待办 0、待同步 0、关闭 4。多人回环 2、3、4 名成员和同机 Bonjour 4 名成员通过。四名成员交接链 4C8407D0 → 749235BB → 5A2F8DB1 和 08FF778C → A985F9FF → 92D49205。两组均从 3/4 恢复至 4/4，成员 4 退出后保留三条连接。
+8. ./build.sh --test-pr 只读核对 Eyrum/CodexTeam#58，提交 cfe022a56de81bb550c8562b8d1fea6b45304039，隔离单 F5DE42DF-FED6-4171-9CF5-D711B0EE5CAC。PR reconnect、PASS delivery replay 和 PASS GitHub GET 通过，未找到该提交的可见 CI。
+
+待验
+应用与演练程序均仅在 arm64 本机执行。应用未做 Developer ID 签名、公证、外部分发或 Release。未切换日常安装、操作日常历史库或调用真实模型。现场分发、Intel 实机、窗口交互、日常钥匙串、实际升级回退、物理多机与真实断网、现场成员退出、真实 Codeup MR 和 CI、3–5 人实际项目交付仍待验。
+
 Codex Team 0.9.0-alpha.19 (51) 主连接发起核对与应用内离线比较 / 2026-12-25
 
 基线 1f7e18f（PR #57）。主连接可选择 A 端发起或 B 端输入轮次。成员 2–4 仍只发起。主窗口可分别读取两份原始 JSON，离线逐单核对，显示差异和核对码。读写共用 CodexTeam.inbox.2 格式校验。未改变网络报文、MCP 权限或数据库格式。
