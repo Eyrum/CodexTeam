@@ -66,7 +66,7 @@ struct TeamReceipt: AcceptanceReceipt {
         return "team-\(run.uuidString)-\(name).json"
     }
 
-    static func verify(in folder: URL) throws -> String {
+    static func verify(in folder: URL, savingTo destination: String? = nil) throws -> String {
         let records = try load(in:folder,maximumRoles:5).sorted { $0.slot < $1.slot }
         let first = records[0]
         guard records.allSatisfy({ $0.run == first.run && $0.count == first.count && $0.mode == first.mode })
@@ -80,6 +80,7 @@ struct TeamReceipt: AcceptanceReceipt {
             guard member.jobs == host.jobs.filter({ $0.member == member.slot })
             else { throw Problem("待验 · 成员 \(member.slot) 与协调者记录不一致") }
         }
+        if let destination { try saveCopies(records,to:destination) }
         let kind = host.mode == "lan" ? "多机局域网记录一致 · 现场仍需人工核对"
             : (host.mode == "bonjour" ? "同机 Bonjour " : "本机回环") + "记录一致 · 多机待验"
         return "\(kind) · 构建 \(host.build) · 轮次 \(host.run.uuidString) · \(host.count) 名成员 · 启动会话 \(summary.distinctBoots)\n"

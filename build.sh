@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.26
-build=58
+suffix=-alpha.27
+build=59
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -69,12 +69,16 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
                     return 1
                 fi
             }
-            printf '3\n' | ./双机验收.command
+            printf '3\n%s\n' "$TMPDIR/pair-copy" | ./双机验收.command
             check_kit_receipts 双机验收.command 双机 "$TMPDIR"/CodexTeam-PairRecords.*
-            printf '3\n4\n' | ./多人验收.command
+            diff -rq "$TMPDIR"/CodexTeam-PairRecords.* "$TMPDIR/pair-copy"
+            check_kit_receipts 双机验收.command 双机 "$TMPDIR/pair-copy"
+            printf '3\n4\n%s\n' "$TMPDIR/team-copy" | ./多人验收.command
             check_kit_receipts 多人验收.command 多机 "$TMPDIR"/CodexTeam-Records.*
+            diff -rq "$TMPDIR"/CodexTeam-Records.* "$TMPDIR/team-copy"
+            check_kit_receipts 多人验收.command 多机 "$TMPDIR/team-copy"
         )
-        echo "PASS pair kit loopback · 双机、多人入口本机演练及离线核对通过 · 物理多机待验"
+        echo "PASS pair kit loopback · 双机、多人入口本机演练、另存及离线核对通过 · 物理多机待验"
     fi
     mkdir -p dist
     mv -f "$archive" "dist/$name.zip"

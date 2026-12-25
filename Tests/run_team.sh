@@ -1,6 +1,7 @@
 #!/bin/bash
 # Launch one process per role. Pass temporary keys over stdin only.
 set -eu
+unset CODEXTEAM_RECEIPT_DESTINATION
 if [[ $# == 0 ]]; then
     binary="$(cd "$(dirname "$0")" && pwd)/CodexTeamPair"
     printf 'Codex Team · 多人分工自动验收\n仅使用临时数据。请在可信局域网内运行，勿分享验收码、终端截图或日志。\n'
@@ -16,6 +17,9 @@ if [[ $# == 0 ]]; then
     if [[ "$mode" != join ]]; then
         read -r -p '成员人数（不含协调者，2–4，默认 2） > ' count
         count=${count:-2}
+    fi
+    if IFS= read -r -p '可选：保存本轮 JSON 的本机新目录完整路径（无需引号，回车跳过） > ' destination && [[ -n "$destination" ]]; then
+        export CODEXTEAM_RECEIPT_DESTINATION="$destination"
     fi
 else
     binary=$1
@@ -43,7 +47,7 @@ trap cleanup_team_test EXIT
 base=${TMPDIR:-/tmp}
 records=$(mktemp -d "${base%/}/CodexTeam-Records.XXXXXXXX")
 export TEAM_RECEIPTS="$records"
-printf '本轮脱敏记录临时目录 %s\n完成后请单独保存 JSON，缺少任一端记录时仍待验。\n' "$records"
+printf '本轮脱敏记录临时目录 %s\n如未另存，请及时备份 JSON。缺少任一端记录时仍待验。\n' "$records"
 
 if [[ "$mode" == join ]]; then
     read -rs -p '请输入协调者分给本机的完整验收码（输入隐藏）并回车：' code < /dev/tty
@@ -76,4 +80,4 @@ for i in "${!pids[@]}"; do
     wait "${pids[$i]}"
     unset 'pids[i]'
 done
-if [[ "$mode" != lan ]]; then "$binary" verify-team "$records"; fi
+if [[ "$mode" != lan ]]; then "$binary" verify-team "$records" ${CODEXTEAM_RECEIPT_DESTINATION:+--save}; fi

@@ -36,10 +36,13 @@ struct SessionKey: DeviceKeyStore {
                 return
             }
             if let action = args.dropFirst().first, ["verify-team","verify-pair"].contains(action) {
-                guard args.count == 3, !args[2].isEmpty else { throw Problem("待验 · 请指定本轮记录目录") }
+                let save = args.count == 4 && args[3] == "--save"
+                guard (args.count == 3 || save), !args[2].isEmpty else { throw Problem("待验 · 请指定本轮记录目录") }
+                let destination = save ? ProcessInfo.processInfo.environment["CODEXTEAM_RECEIPT_DESTINATION"] : nil
+                if save && destination == nil { throw Problem("未另存 · 请指定本机新目录") }
                 let folder = URL(fileURLWithPath:args[2],isDirectory:true)
-                if action == "verify-pair" { print(try PairReceipt.verify(in:folder)) }
-                else { print(try TeamReceipt.verify(in:folder)) }
+                if action == "verify-pair" { print(try PairReceipt.verify(in:folder,savingTo:destination)) }
+                else { print(try TeamReceipt.verify(in:folder,savingTo:destination)) }
                 return
             }
             if let role = CommandLine.arguments.dropFirst().first, ["coordinator","member"].contains(role) {
@@ -433,7 +436,7 @@ struct SessionKey: DeviceKeyStore {
             try await wait("主持端主动停止") { !peer.online && !peer.trustedMode }
         }
         stage = "保存本端脱敏记录"
-        try PairReceipt(run:runID,mode:mode,role:role,distinctBoots:distinctBoots,points:points).save(in:receipts)
+        try PairReceipt(run:runID,mode:mode,role:role,distinctBoots:distinctBoots,points:points).saveLive(in:receipts)
         let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
         let result = mode == "lan" ? "双机局域网协议" : "本机双进程（非双机）"
         log("PASS \(result) · \(mode) · 14 步 · 全部 4 / 待办 0 / 待同步 0 / 关闭 4 · \(elapsed)s")

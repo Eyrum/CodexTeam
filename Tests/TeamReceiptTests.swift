@@ -26,11 +26,28 @@ func testTeamReceipts() throws {
     require(report.contains("本机回环") && report.contains("多机待验"),"receipt mode")
     let all = try files.contentsOfDirectory(at:root,includingPropertiesForKeys:nil).sorted { $0.path < $1.path }
     let original = try all.map { try Data(contentsOf:$0) }
+    let copy = root.appendingPathComponent("副本")
+    let saved = try TeamReceipt.verify(in:root,savingTo:copy.path)
+    let verified = try TeamReceipt.verify(in:copy)
+    let copies = try all.map { try Data(contentsOf:copy.appendingPathComponent($0.lastPathComponent)) }
+    require(saved == report && verified == report && copies == original,"save full local team")
+    try files.removeItem(at:copy)
+    let memberFixture = TeamReceipt(run:id,mode:"lan",count:2,slot:1,jobs:jobs.filter { $0.member == 1 },
+                                    pending:0,exitCheck:.bindingRetained,summary:nil)
+    let source = root.appendingPathComponent("source")
+    try files.createDirectory(at:source,withIntermediateDirectories:false)
+    try host.save(in:source)
+    try memberFixture.saveLive(in:source,destination:copy.path)
+    let names = try files.contentsOfDirectory(atPath:copy.path)
+    require(names == [memberFixture.filename],"LAN fixture excludes unrelated records")
+    try files.removeItem(at:copy)
+    print("PASS team save · verified local set and single LAN member fixture")
     func reject(_ label: String, missing: String? = nil, repeated: String? = nil, conflict: String? = nil) {
         do {
-            _ = try TeamReceipt.verify(in:root)
+            _ = try TeamReceipt.verify(in:root,savingTo:copy.path)
             require(false,label)
         } catch {
+            require(!files.fileExists(atPath:copy.path),label + " published")
             let message = error.localizedDescription
             require(message.contains("待验") && !message.contains("private") && !message.contains(root.path)
                     && !message.contains(id.uuidString) && !jobs.contains { message.contains($0.prefix) },label)

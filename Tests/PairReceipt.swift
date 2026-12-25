@@ -112,7 +112,7 @@ struct PairReceipt: AcceptanceReceipt {
         }
     }
 
-    static func verify(in folder: URL) throws -> String {
+    static func verify(in folder: URL, savingTo destination: String? = nil) throws -> String {
         let records = try load(in:folder,maximumRoles:2).sorted { $0.role < $1.role }
         let first = records[0]
         guard records.allSatisfy({ $0.run == first.run && $0.mode == first.mode })
@@ -123,6 +123,7 @@ struct PairReceipt: AcceptanceReceipt {
             guard left.prefix == right.prefix, left.review == right.review, left.reply == right.reply
             else { throw Problem("待验 · 步骤 \(left.label) 的两端单号或评审编号不一致") }
         }
+        if let destination { try saveCopies(records,to:destination) }
         let kind = a.mode == "lan" ? "双机局域网记录一致 · 现场仍需人工核对"
             : (a.mode == "bonjour" ? "同机 Bonjour " : "本机回环") + "记录一致 · 双机待验"
         let ids = a.points.filter { ["01","08a","10a","11a"].contains($0.label) }.map(\.prefix)

@@ -249,7 +249,7 @@ import Foundation
         try TeamReceipt(run:run,mode:mode,count:count,slot:slot,
                         jobs:old.reversed().map { .init(member:slot,job:$0) },
                         pending:db.pendingJobs(in:target.scope).count,
-                        exitCheck:slot == count ? .trustRemoved : .bindingRetained,summary:nil).save(in:receipts)
+                        exitCheck:slot == count ? .trustRemoved : .bindingRetained,summary:nil).saveLive(in:receipts)
         log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · 本人 \(mine.count) 单 · 待办 0 · 待同步 0")
     }
 
@@ -434,7 +434,7 @@ import Foundation
         try TeamReceipt(run:run,mode:mode,count:count,slot:slot,
                         jobs:saved.children.map { .init(member:$0.member,job:$0.job) },
                         pending:saved.children.filter(\.pending).count,
-                        exitCheck:.replacementIsolated,summary:summary).save(in:receipts)
+                        exitCheck:.replacementIsolated,summary:summary).saveLive(in:receipts)
         log("PASS \(mode == "lan" ? "多机局域网" : "同机多进程（非多机）") · \(mode) · \(count) 名成员 · 已验收 \(count)/\(count) · 交接 2 次 · 历史 \(count+2) · 已归档")
     }
 
