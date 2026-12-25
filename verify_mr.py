@@ -282,6 +282,20 @@ def check_ci(ci, args, observed=None):
     return count
 
 
+def ci_snapshot(ci):
+    # check_ci has validated unique identities. Preserve all fields (including
+    # run IDs and timestamps) but ignore the display order of these three lists.
+    ordered = dict(ci)
+    if ci.get("checkList"):
+        ordered["checkList"] = sorted(ci["checkList"], key=lambda row: (row["ciTestCheckType"], row["taskName"]))
+    if ci.get("commitStatuses"):
+        ordered["commitStatuses"] = sorted(ci["commitStatuses"], key=lambda row: row["id"])
+    runs = ci.get("checkRuns")
+    if runs and runs.get("tiledCheckRuns"):
+        ordered["checkRuns"] = dict(runs, tiledCheckRuns=sorted(runs["tiledCheckRuns"], key=lambda row: row["id"]))
+    return json.dumps(ordered, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 @dataclass(frozen=True)
 class Snapshot:
     version: int
@@ -330,14 +344,16 @@ def verify(args, get):
         ci_summary(ci)  # No extra repository reads for an outdated or failed MR.
         project = args.source_id if args.checks_in == "source" else args.target_id
         runs = load_runs(get, root, project, args.sha)
-        count = check_ci(ci, args, runs)
+    count = check_ci(ci, args, runs)
+    first = ci_snapshot(ci)
+    if args.checks_in:
         require(load_runs(get, root, project, args.sha) == runs, "两次读取的 Check Run 已变化，请重新核对")
-        refreshed = get(ci_path)
-        check_ci(refreshed, args, runs)
-        require(ci == refreshed, "读取 Check Run 期间 MR 的 CI 已变化，请重新核对")
-    else:
-        count = check_ci(ci, args)
+    # The same source patch can be rerun without changing the MR or its head.
+    # Recheck metadata after paging, then read the original patch's CI again.
     require(snapshot() == before, "核对期间 MR、版本或基准已变化，请重新核对")
+    refreshed = get(ci_path)
+    check_ci(refreshed, args, runs)
+    require(ci_snapshot(refreshed) == first, "两次读取的 MR 检查明细已变化，请重新核对 CI")
     return before, count, len(runs)
 
 
@@ -362,7 +378,7 @@ def main(argv=None):
     if runs:
         location = "来源库" if args.checks_in == "source" else "目标库"
         print(f"{location}该提交可见的 {runs} 项 Check Run 均成功，两次读取一致。")
-    print(f"当前版本可核对的 {count} 项 CI 均通过。{result.merge_summary()}。")
+    print(f"当前版本可核对的 {count} 项 CI 两次读取一致，均已通过。{result.merge_summary()}。")
     print(f"请独立审查差异、测试与合并要求，验收前复核并传入 --base-sha {result.base}")
     return 0
 

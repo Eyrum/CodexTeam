@@ -78,13 +78,72 @@ class TestCodeup(unittest.TestCase):
 
             conn.request.side_effect = respond
             self.assertEqual(mr.main(self.argv + ["--base-sha", "C"*40]), 0)
-            self.assertEqual(calls, list(self.responses) + list(self.responses)[:4])
+            self.assertEqual(calls, list(self.responses) * 2)
             for call in client.call_args_list:
                 self.assertEqual(call.args, ("openapi-rdc.aliyuncs.com",))
-            self.assertEqual(conn.close.call_count, 9)
+            self.assertEqual(conn.close.call_count, 10)
             self.assertIn("源版本 3", out.getvalue())
-            self.assertIn("2 项 CI", out.getvalue())
+            self.assertIn("2 项 CI 两次读取一致", out.getvalue())
             self.assertNotIn("fake-test-value", out.getvalue())
+
+    def test_plain_ci_rerun_never_reports_success(self):
+        for status in ("RUNNING", "FAIL"):
+            calls = []
+
+            def get(path, token):
+                calls.append(path)
+                if "/ciCheckList?" in path and calls.count(path) == 2:
+                    return dict(self.ci, status=status)
+                return self.responses[path]
+
+            with self.subTest(status=status), patch("verify_mr.read_json", side_effect=get), \
+                    patch("verify_mr.getpass.getpass", return_value="fixture"), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(mr.main(self.argv), 1)
+                self.assertEqual(calls, list(self.responses) * 2)
+                self.assertIn("尚未完成" if status == "RUNNING" else "失败", err.getvalue())
+                self.assertEqual(out.getvalue(), "")
+
+    def test_plain_ci_revalidates_details_and_identity(self):
+        def changed(group, **fields):
+            ci = copy.deepcopy(self.ci)
+            ci[group][0].update(fields)
+            return ci
+
+        for second in [
+            dict(self.ci, latest=False), dict(self.ci, itemCount=3), dict(self.ci, commitStatuses=[]),
+            changed("checkList", state="RUNNING"), changed("checkList", invalid=True),
+            changed("checkList", taskName="replacement"), changed("checkList", ciTestCheckType="CODE_SCAN"),
+            changed("checkList", runId=77), changed("commitStatuses", state="failed"),
+            changed("commitStatuses", sha="d"*40), changed("commitStatuses", projectId=42),
+            changed("commitStatuses", id=18), changed("commitStatuses", context="other"),
+        ]:
+            with self.subTest(second=second), self.assertRaises(mr.Unverified):
+                replies = iter([self.ci, second])
+                mr.verify(self.args, lambda path: next(replies) if "/ciCheckList?" in path else self.responses[path])
+
+    def test_ci_list_order_does_not_change_result(self):
+        ci = self.ci
+        ci["itemCount"] = ci["checkStatInfo"]["successCount"] = 4
+        ci["checkList"].append(dict(ci["checkList"][0], ciTestCheckType="CODE_SCAN"))
+        ci["commitStatuses"].append(dict(ci["commitStatuses"][0], id=19, context="lint"))
+        reordered = copy.deepcopy(ci)
+        reordered["checkList"].reverse()
+        reordered["commitStatuses"].reverse()
+        answers = iter([ci, reordered])
+        result = mr.verify(self.args, lambda path: next(answers) if "/ciCheckList?" in path else self.responses[path])
+        self.assertEqual(result[1:], (4, 0))
+        self.assertEqual(list(answers), [])
+
+    def test_ci_second_read_failure_stops_confirmation(self):
+        replies = list(self.responses.values()) * 2
+        replies[-1] = mr.Unverified("只读权限不足")
+        with patch("verify_mr.getpass.getpass", return_value="fixture"), \
+                patch("verify_mr.read_json", side_effect=replies), \
+                redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(mr.main(self.argv), 1)
+            self.assertIn("只读权限不足", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
 
     def test_merge_requirements_are_separate_from_ci(self):
         for fields, message in [
@@ -245,6 +304,23 @@ class TestCodeup(unittest.TestCase):
         self.ci["latest"] = False
         with self.assertRaisesRegex(mr.Unverified, "最新 MR 版本"):
             mr.verify(args, self.responses.__getitem__)
+
+    def test_mr_changes_on_second_check_run_page_scan(self):
+        args = mr.arguments(self.argv + ["--checks-in", "target"])
+        scans = 0
+
+        def get(path, *, paged=False):
+            nonlocal scans
+            if paged:
+                scans += 1
+                if scans == 2:
+                    self.patches[0]["patchSetBizId"] = "new-patch"
+                return [run_item(1)], page_headers(1, 1)
+            return self.responses[path]
+
+        with self.assertRaisesRegex(mr.Unverified, "版本或基准已变化"):
+            mr.verify(args, get)
+        self.assertEqual(scans, 2)
 
     def test_invalid_inputs_rejected_before_prompt(self):
         invalid = [("--url", self.url + suffix) for suffix in ("?key=value", "#diff", "/", "\n")]
