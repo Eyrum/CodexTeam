@@ -81,6 +81,7 @@ struct PairReceipt: AcceptanceReceipt {
     let points: [Point]
 
     var filename: String { "pair-\(run.uuidString)-\(role).json" }
+    var roleDescription: String { "\(role) 端" }
 
     func validate() throws {
         guard version == AppVersion.version, build == AppVersion.build, ["A","B"].contains(role),

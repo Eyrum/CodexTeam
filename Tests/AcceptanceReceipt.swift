@@ -6,6 +6,8 @@ import Foundation
 protocol AcceptanceReceipt: Codable {
     static var byteLimit: Int { get }
     var filename: String { get }
+    var run: UUID { get }
+    var roleDescription: String { get }
     var mode: String { get }
     func validate() throws
 }
@@ -112,6 +114,22 @@ extension AcceptanceReceipt {
               try record.encoded() == data else { throw invalid }
         try record.validate()
         return record
+    }
+
+    // Parse exactly the requested file. A single role cannot establish agreement
+    // with peers, even if this happens to be a coordinator's summary.
+    static func inspect(path: String) throws -> String {
+        guard path.hasPrefix("/"), !path.utf8.contains(0), path.lowercased().hasSuffix(".json")
+        else { throw Problem("待验 · 请输入一份 JSON 文件的完整路径") }
+        let record = try read(URL(fileURLWithPath:path,isDirectory:false))
+        let mode: String
+        switch record.mode {
+        case "local": mode = "本机回环"
+        case "bonjour": mode = "同机 Bonjour"
+        case "lan": mode = "局域网"
+        default: throw Problem("待验 · 未知记录模式")
+        }
+        return "单份记录 · 整轮待验 · 构建 \(AppVersion.build) · 轮次 \(record.run.uuidString) · \(record.roleDescription) · \(mode)"
     }
 
     static func load(in folder: URL, maximumRoles: Int) throws -> [Self] {

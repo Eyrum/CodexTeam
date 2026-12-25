@@ -6,13 +6,15 @@ if [[ $# == 0 ]]; then
     binary="$(cd "$(dirname "$0")" && pwd)/CodexTeamPair"
     printf 'Codex Team · 自动验收\n使用临时数据和测试密钥，不读取现有任务，不会运行模型或发布代码。\n'
     printf '双机请在同一可信局域网内分别选择 1 和 2。请勿分享终端截图或验收码。\n'
-    read -r -p '1 主持  /  2 加入  /  3 本机自测  /  4 离线核对记录  > ' choice
+    read -r -p '1 主持  /  2 加入  /  3 本机自测  /  4 核对整轮  /  5 检查单份记录  > ' choice
     case "$choice" in
         1) mode=host ;;
         2) mode=join ;;
         3) mode=local ;;
         4) read -r -p '本轮 A、B 两份 JSON 所在文件夹的完整路径（无需引号） > ' folder
            exec "$binary" verify-pair "$folder" ;;
+        5) IFS= read -r -p '单份 JSON 文件的完整路径（无需引号） > ' file
+           exec "$binary" inspect-pair "$file" ;;
         *) echo '已取消'; exit 2 ;;
     esac
     if IFS= read -r -p '可选：保存本轮 JSON 的本机新目录完整路径（无需引号，回车跳过） > ' destination && [[ -n "$destination" ]]; then
@@ -22,6 +24,7 @@ else
     binary=$1
     mode=$2
     if [[ "$mode" == verify ]]; then exec "$binary" verify-pair "${3:-}"; fi
+    if [[ "$mode" == inspect ]]; then exec "$binary" inspect-pair "${3:-}"; fi
 fi
 umask 077
 TEAM_BOX=$(mktemp -d)
@@ -63,7 +66,7 @@ case "$mode" in
         "$binary" join lan "$TEAM_BOX" <<< "$key"
         ;;
     *)
-        echo "用法：./build.sh --test-pair [local|bonjour|host|join] 或 verify 目录" >&2
+        echo "用法：./build.sh --test-pair [local|bonjour|host|join] 或 verify 目录 或 inspect 文件" >&2
         exit 2
         ;;
 esac

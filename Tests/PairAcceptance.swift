@@ -35,6 +35,12 @@ struct SessionKey: DeviceKeyStore {
                 print("CodexTeamPair \(AppVersion.version) \(AppVersion.build)")
                 return
             }
+            if let action = args.dropFirst().first, ["inspect-team","inspect-pair"].contains(action) {
+                guard args.count == 3 else { throw Problem("待验 · 请指定一份 JSON 文件") }
+                if action == "inspect-pair" { print(try PairReceipt.inspect(path:args[2])) }
+                else { print(try TeamReceipt.inspect(path:args[2])) }
+                return
+            }
             if let action = args.dropFirst().first, ["verify-team","verify-pair"].contains(action) {
                 let save = args.count == 4 && args[3] == "--save"
                 guard (args.count == 3 || save), !args[2].isEmpty else { throw Problem("待验 · 请指定本轮记录目录") }

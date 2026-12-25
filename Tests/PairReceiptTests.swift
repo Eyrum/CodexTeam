@@ -92,6 +92,30 @@ func testPairReceipts() throws {
     let single = try files.contentsOfDirectory(atPath:copy.path)
     let bytes = try Data(contentsOf:copy.appendingPathComponent(lan.filename))
     require(single == [lan.filename] && bytes == retained,"LAN fixture keeps one role and original")
+    let header = "单份记录 · 整轮待验 · 构建 \(AppVersion.build) · 轮次 \(id.uuidString) · "
+    let lanReport = try PairReceipt.inspect(path:temporary.path)
+    require(lanReport == header + "A 端 · 局域网","single LAN fixture cannot confirm a pair")
+    require((try? PairReceipt.verify(in:copy)) == nil,"single LAN file is not a set")
+    let renamed = copy.appendingPathComponent("private-A.JSON")
+    try original.write(to:renamed)
+    let invalid = copy.appendingPathComponent("private.json")
+    try Data("private".utf8).write(to:invalid)
+    let renamedReport = try PairReceipt.inspect(path:renamed.path)
+    require(renamedReport == header + "B 端 · 本机回环","inspect only selected file by content")
+    let alias = copy.appendingPathComponent("private-link.json")
+    try files.createSymbolicLink(at:alias,withDestinationURL:renamed)
+    for path in [alias.path,invalid.path,renamed.lastPathComponent,log.path] {
+        do {
+            _ = try PairReceipt.inspect(path:path)
+            require(false,"invalid single pair file")
+        } catch {
+            let message = error.localizedDescription
+            require(message.contains("待验") && !message.contains("private") && !message.contains(root.path)
+                    && !message.contains(id.uuidString),"redacted single file failure")
+        }
+    }
+    require((try? TeamReceipt.inspect(path:renamed.path)) == nil,"wrong single receipt type")
+    print("PASS pair inspect · role from content, redaction, isolation and incomplete LAN fixture")
     try files.removeItem(at:copy)
     print("PASS pair save · local set, LAN fixture, redacted failures, no overwrite or partial copies")
     let text = String(decoding:original,as:UTF8.self)
@@ -118,6 +142,7 @@ func testPairReceipts() throws {
     try change("\"accepted\":true","\"accepted\":false")
     try change("\"closed\":4","\"closed\":3")
     try change("\"role\":\"B\"","\"role\":\"B\",\"private\":1")
+    require((try? PairReceipt.inspect(path:second.path)) == nil,"extra field in single file")
     let host = try Data(contentsOf:first)
     try files.removeItem(at:first)
     try original.write(to:second)

@@ -40,6 +40,26 @@ func testTeamReceipts() throws {
     try memberFixture.saveLive(in:source,destination:copy.path)
     let names = try files.contentsOfDirectory(atPath:copy.path)
     require(names == [memberFixture.filename],"LAN fixture excludes unrelated records")
+    let header = "单份记录 · 整轮待验 · 构建 \(AppVersion.build) · 轮次 \(id.uuidString) · "
+    let lanReport = try TeamReceipt.inspect(path:copy.appendingPathComponent(memberFixture.filename).path)
+    require(lanReport == header + "成员 1 · 2 名成员 · 局域网","inspect single LAN fixture")
+    require((try? TeamReceipt.verify(in:copy)) == nil,"one member cannot confirm a team")
+    for (index,file) in all.enumerated() {
+        let role = index == 0 ? "协调者" : "成员 \(index)"
+        let result = try TeamReceipt.inspect(path:file.path)
+        require(result == header + role + " · 2 名成员 · 本机回环","inspect team role")
+    }
+    require((try? PairReceipt.inspect(path:all[0].path)) == nil,"team summary used as a pair")
+    let malformed = copy.appendingPathComponent("private.json")
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    for wrong in [[jobs[0]], [jobs[3],jobs[0]], [jobs[0],jobs[1]], [jobs[0],jobs[3],jobs[2]]] {
+        let item = TeamReceipt(run:id,mode:"local",count:2,slot:1,jobs:wrong,pending:0,
+                               exitCheck:.bindingRetained,summary:nil)
+        try encoder.encode(item).write(to:malformed)
+        require((try? TeamReceipt.inspect(path:malformed.path)) == nil,"invalid member sequence")
+    }
+    print("PASS team inspect · coordinator and member roles, missing, reordered and foreign jobs")
     try files.removeItem(at:copy)
     print("PASS team save · verified local set and single LAN member fixture")
     func reject(_ label: String, missing: String? = nil, repeated: String? = nil, conflict: String? = nil) {

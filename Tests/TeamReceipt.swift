@@ -44,18 +44,23 @@ struct TeamReceipt: AcceptanceReceipt {
               jobs.allSatisfy({ $0.closed && $0.accepted == ($0.state == .completed) &&
                   Self.validPrefix($0.prefix) })
         else { throw Problem("待验 · 单号、关闭状态或回执不符") }
+        // A member inspecting just their own file must also see exactly the
+        // assigned steps, including any handoffs, in the original order.
+        let members = Array(1...count) + [2,count == 2 ? 1 : 3]
+        let states: [DevJob.State] = [.cancelled] + Array(repeating:.completed,count:count-1) + [.rejected,.completed]
+        let steps = members.indices.filter { slot == 0 || members[$0] == slot }
+        guard jobs.map(\.member) == steps.map({ members[$0] }),
+              jobs.map(\.state) == steps.map({ states[$0] })
+        else { throw Problem("待验 · 分派或交接单据的数量、顺序或状态不符") }
         if slot == 0 {
             guard let summary, summary.distinctBoots == (mode == "lan" ? count+1 : 1)
             else { throw Problem("待验 · 模式与系统启动会话数不符") }
-            guard jobs.count == count+2,
-                  jobs.map(\.member) == Array(1...count) + [2,count == 2 ? 1 : 3],
-                  jobs.map(\.state) == [.cancelled] + Array(repeating:.completed,count:count-1) + [.rejected,.completed],
-                  summary.handoff == [jobs[0].prefix,jobs[count].prefix,jobs[count+1].prefix],
+            guard summary.handoff == [jobs[0].prefix,jobs[count].prefix,jobs[count+1].prefix],
                   summary.beforeACK == count-1, summary.afterACK == count, summary.archived,
                   exitCheck == .replacementIsolated, summary.departed == count, summary.retained == Array(1..<count)
             else { throw Problem("待验 · 交接、验收回执、归档或退出记录不符") }
         } else {
-            guard summary == nil, !jobs.isEmpty, jobs.allSatisfy({ $0.member == slot }),
+            guard summary == nil,
                   exitCheck == (slot == count ? .trustRemoved : .bindingRetained)
             else { throw Problem("待验 · 成员单据或退出记录不符") }
         }
@@ -64,6 +69,11 @@ struct TeamReceipt: AcceptanceReceipt {
     var filename: String {
         let name = slot == 0 ? "coordinator" : "member-\(slot)"
         return "team-\(run.uuidString)-\(name).json"
+    }
+
+    var roleDescription: String {
+        let role = slot == 0 ? "协调者" : "成员 \(slot)"
+        return "\(role) · \(count) 名成员"
     }
 
     static func verify(in folder: URL, savingTo destination: String? = nil) throws -> String {

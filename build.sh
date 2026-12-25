@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.27
-build=59
+suffix=-alpha.28
+build=60
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -57,7 +57,7 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
             cd "$unpacked/$name"
             export TMPDIR="$temp/inbox"
             check_kit_receipts() {
-                local launcher=$1 kind=$2 report
+                local launcher=$1 kind=$2 report run file single
                 shift 2
                 if [[ $# != 1 || ! -d "$1" ]]; then
                     echo "验收包自测未生成唯一的记录目录" >&2
@@ -68,6 +68,17 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
                     echo "验收包自测未能离线核对本轮${kind}记录" >&2
                     return 1
                 fi
+                run=${report##* · 轮次 }
+                run=${run%% *}
+                for file in "$1"/*.json; do
+                    single=$(printf '5\n%s\n' "$file" | "./$launcher")
+                    # The interactive launcher prints its safety notice before the result.
+                    single=${single##*$'\n'}
+                    if [[ "$single" != "单份记录 · 整轮待验 · 构建 $build · 轮次 $run · "*" · 本机回环" ]]; then
+                        echo "验收包自测未能检查本轮${kind}单份记录" >&2
+                        return 1
+                    fi
+                done
             }
             printf '3\n%s\n' "$TMPDIR/pair-copy" | ./双机验收.command
             check_kit_receipts 双机验收.command 双机 "$TMPDIR"/CodexTeam-PairRecords.*
@@ -78,7 +89,7 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
             diff -rq "$TMPDIR"/CodexTeam-Records.* "$TMPDIR/team-copy"
             check_kit_receipts 多人验收.command 多机 "$TMPDIR/team-copy"
         )
-        echo "PASS pair kit loopback · 双机、多人入口本机演练、另存及离线核对通过 · 物理多机待验"
+        echo "PASS pair kit loopback · 双机、多人入口本机演练、另存、单份检查及整轮核对通过 · 物理多机待验"
     fi
     mkdir -p dist
     mv -f "$archive" "dist/$name.zip"
