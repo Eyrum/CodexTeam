@@ -3,6 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 import plistlib
 import sqlite3
 import subprocess as sp, tempfile, os, base64, json, time, sys, select, shutil
+if not __debug__:
+    sys.exit("本机验收需要启用 Python 断言")
+
 app = str((Path(__file__).resolve().parent / "Codex Team.app/Contents/MacOS/CodexTeam").resolve())
 key = base64.b64encode(os.urandom(32)).decode()
 procs = []
@@ -90,6 +93,56 @@ def project_check(tid):
     assert (repo/"test_labels.py").read_bytes()==original_test
     sp.run(["python3","-B","test_labels.py"],cwd=repo,check=True)
 
+def check_inbox_owner(status, offline):
+    # Race two copies on a fresh directory. A third copy uses a different
+    # inbox and must stay available throughout the failed launches.
+    def launched(proc):
+        if not select.select([proc.stdout], [], [], 12)[0]:
+            raise RuntimeError("收件箱启动检查超时")
+        line = proc.stdout.readline().decode()
+        if line.startswith("LISTEN "):
+            return True
+        assert "已有一份 Codex Team" in line and str(root) not in line
+        assert proc.wait(timeout=5) == 1
+        return False
+
+    box = root / "contest"
+    contenders = [node("contest"), node("contest")]
+    owners = [proc for proc in contenders if launched(proc)]
+    assert len(owners) == 1
+    first = owners[0]
+    (root / "alias").symlink_to(box, target_is_directory=True)
+    marker = box / "untouched"
+    marker.write_bytes(b"fixture")
+    assert not launched(node("alias"))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(status, ["contest", "alias", "a"] * 6))
+    assert results == [offline] * 18 and first.poll() is None
+    assert marker.read_bytes() == b"fixture"
+    print("PASS inbox race · one owner, alias refused, independent inbox, 18 concurrent client queries", flush=True)
+
+    first.kill()
+    first.wait(timeout=5)
+    successor = node("contest")
+    assert launched(successor) and status("contest") == offline
+    assert marker.read_bytes() == b"fixture"
+    successor.terminate()
+    successor.wait(timeout=5)
+    last = node("contest")
+    assert launched(last) and status("contest") == offline
+    box.rename(root / "moved")
+    box.mkdir()
+    expect(last, "收件箱目录已变化")
+    assert not launched(node("moved"))
+    replacement = node("contest")
+    assert launched(replacement) and status("contest") == offline
+    assert status("a") == offline and (root / "moved/untouched").read_bytes() == b"fixture"
+    for proc in (last, replacement):
+        proc.terminate()
+        proc.wait(timeout=5)
+    print("PASS inbox takeover · SIGKILL, SIGTERM, moved directory and replacement", flush=True)
+
+
 with tempfile.TemporaryDirectory() as temp:
     root=Path(temp)
     try:
@@ -108,6 +161,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert offline["local"]["version"] == bundle["CodexTeamVersion"]
         assert offline["mcp"] == dict(version=bundle["CodexTeamVersion"], build=bundle["CFBundleVersion"], state="matched")
         print("PASS running app", bundle["CodexTeamVersion"], bundle["CFBundleVersion"], flush=True)
+        check_inbox_owner(status, offline)
         assert call("a", "connection_status", text="invalid")["isError"]
         assert call("a", "dev_sync_status", projectId="fixture", conversationId="login")["isError"]
         bad=node("bad",port,False,base64.b64encode(os.urandom(32)).decode())

@@ -109,3 +109,39 @@ func testMCPVersionCheck() throws {
     print("PASS MCP versions · tool identity, application version, build and unknown fields")
 }
 try testMCPVersionCheck()
+
+func testInboxOwner() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let inbox = folder.appendingPathComponent("inbox")
+    let alias = folder.appendingPathComponent("alias")
+    let moved = folder.appendingPathComponent("moved")
+    defer { try? fm.removeItem(at:folder) }
+
+    try withExtendedLifetime(InboxOwner(directory:inbox)) { first in
+        try fm.createSymbolicLink(at:alias, withDestinationURL:inbox)
+        for path in [inbox, alias] {
+            do {
+                _ = try InboxOwner(directory:path)
+                throw Problem("重复打开了收件箱")
+            } catch let problem as Problem {
+                precondition(problem.localizedDescription.contains("已有一份"))
+            }
+        }
+        precondition(first.isCurrent)
+        try fm.moveItem(at:inbox, to:moved)
+        precondition(!first.isCurrent)
+        let replacement = try InboxOwner(directory:inbox)
+        precondition(!first.isCurrent && replacement.isCurrent)
+        precondition((try? InboxOwner(directory:moved)) == nil)
+    }
+    let reopened = try InboxOwner(directory:moved)
+    precondition(reopened.isCurrent)
+    let file = folder.appendingPathComponent("private-file")
+    try Data("fixture".utf8).write(to:file)
+    precondition((try? InboxOwner(directory:file)) == nil)
+    let original = try Data(contentsOf:file)
+    precondition(original == Data("fixture".utf8))
+    print("PASS inbox ownership · alias, directory replacement, release and invalid path")
+}
+try testInboxOwner()

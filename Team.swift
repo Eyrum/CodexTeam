@@ -4,12 +4,23 @@ import AppKit
 import UniformTypeIdentifiers
 
 @main enum Team {
+    // Initialized only by an app or loopback launch, before creating any Peer.
+    @MainActor private static let inboxOwner = Result { try InboxOwner(directory:Bridge.folder) }
+
     @MainActor static func start(_ peer: Peer, additional: [Peer] = []) {
-        do { try Bridge.prepare() } catch { peer.record("MCP 目录不可用") }
+        guard case .success(let owner) = inboxOwner else { return }
         peer.refreshLogin()
         Task {
+            var receiving = true
             while !Task.isCancelled {
-                Bridge.drain(peer)
+                if receiving {
+                    if owner.isCurrent {
+                        Bridge.drain(peer)
+                    } else {
+                        receiving = false
+                        peer.record("收件箱目录已变化，已停止接收本机 MCP 请求。请核对目录后重启应用。")
+                    }
+                }
                 peer.tick()
                 for member in additional { member.tick() }
                 try? await Task.sleep(for: .milliseconds(350))
@@ -30,16 +41,27 @@ import UniformTypeIdentifiers
         case "--loopback":
             guard let encoded = env["TEAM_TEST_KEY"], let key = Data(base64Encoded: encoded), key.count == 32,
                   env["TEAM_BOX"] != nil else { exit(2) }
-            let peer = Peer()
-            peer.testing = true
             do {
+                _ = try inboxOwner.get()
+                let peer = Peer()
+                peer.testing = true
                 if let port = env["TEAM_PORT"] { try peer.join("127.0.0.1:\(port)#\(encoded)") }
                 else { try peer.host(address: "127.0.0.1", key: key, port: 0) }
                 peer.testIntakeOnConnect = env["TEAM_TEST_ALLOW"] == "1"
                 start(peer)
                 RunLoop.main.run()
             } catch { print(error.localizedDescription); exit(1) }
-        default: TeamApp.main()
+        default:
+            if case .failure(let error) = inboxOwner {
+                NSApplication.shared.activate()
+                let alert = NSAlert()
+                alert.messageText = "无法启动 Codex Team"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle:"关闭")
+                alert.runModal()
+                exit(1)
+            }
+            TeamApp.main()
         }
     }
 }

@@ -1,4 +1,42 @@
+import Darwin
 import Foundation
+
+// The application consuming requests owns the directory. MCP clients only
+// create requests and read replies, so they never acquire this lock.
+final class InboxOwner {
+    private let directory: URL
+    private let descriptor: Int32
+
+    init(directory: URL) throws {
+        let unavailable = Problem("无法打开或锁定本机收件箱，请检查目录权限和文件系统。")
+        guard directory.isFileURL else { throw unavailable }
+        do { try Bridge.prepare(directory:directory) }
+        catch { throw unavailable }
+        // Lock the directory itself so aliases share one lock and no stale
+        // PID file needs to be removed after a crash. Never pass it to exec.
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw unavailable }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let busy = errno == EWOULDBLOCK
+            close(fd)
+            if busy {
+                throw Problem("已有一份 Codex Team 在使用此收件箱。请回到原应用，或结束工作并按 ⌘Q 退出原应用后再试。")
+            }
+            throw unavailable
+        }
+        self.directory = directory
+        descriptor = fd
+    }
+
+    // A replacement directory at the same path belongs to a different lock.
+    var isCurrent: Bool {
+        var held = stat(), current = stat()
+        return fstat(descriptor, &held) == 0 && stat(directory.path, &current) == 0 &&
+            held.st_dev == current.st_dev && held.st_ino == current.st_ino
+    }
+
+    deinit { close(descriptor) }
+}
 
 // This compares two local processes. The remote Mac and its capabilities
 // do not participate in the comparison or any authorization decision.
@@ -43,8 +81,8 @@ enum Bridge {
     static let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEAM_BOX"] ??
         NSHomeDirectory() + "/Library/Application Support/CodexTeam/Inbox", isDirectory: true)
 
-    static func prepare() throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    static func prepare(directory: URL = folder) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
 
     private static func url(_ id: UUID, _ ext: String) -> URL {
