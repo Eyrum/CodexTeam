@@ -321,6 +321,36 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertFalse(self.copy.exists())
         self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (2,))
 
+    def use_build_15_layout(self):
+        for name in ("help_draft_attempt", "member_alias", "dev_plan", "dev_child", "dev_handoff"):
+            self.db.execute(f"DROP TABLE {name}")
+        self.db.commit()
+
+    def test_build_15_round_trip(self):
+        self.use_build_15_layout()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(output.getvalue().count("父任务 旧库未记录"), 3)
+        restored = snapshot.describe(self.destination / snapshot.DATABASE)
+        self.assertEqual(restored, snapshot.verify(self.copy))
+        self.assertEqual(restored["counts"], dict(e=1, development=1, development_pending=1,
+                                                  remembered_topic=0, unconfirmed=1))
+
+    def test_build_15_rejects_partial_upgrade_and_orphan(self):
+        self.use_build_15_layout()
+        self.db.execute("CREATE TABLE dev_plan(id,j)")
+        with self.assertRaisesRegex(ValueError, "表结构"):
+            snapshot.backup(self.source, self.copy)
+        self.db.execute("DROP TABLE dev_plan")
+        self.db.execute("DELETE FROM development")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "缺少原单"):
+            snapshot.backup(self.source, self.copy)
+        self.assertFalse(self.copy.exists())
+
     def test_wrong_schema_and_orphan_revision(self):
         self.db.execute("UPDATE development_pending SET s='other'")
         self.db.commit()

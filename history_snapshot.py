@@ -32,6 +32,9 @@ TABLES = {
 }
 
 
+BUILD_15_TABLES = {"e", "development", "development_pending", "remembered_topic"}
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -52,6 +55,9 @@ def check_schema(db):
     # Builds through 38 have no inbound markers. Keep their original manifest
     # counts intact so existing backups still verify without modification.
     schema = TABLES.copy()
+    # Match the complete pre-planning layout, never a partial modern schema.
+    if tables == BUILD_15_TABLES:
+        schema = {name: columns for name, columns in TABLES.items() if name in tables}
     if INBOUND in tables:
         schema[INBOUND] = ("s", "i")
     for name, expected in schema.items():
@@ -190,7 +196,8 @@ def describe(path):
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
             raise ValueError("待同步记录缺少原单")
         check_jobs(db)
-        check_plans(db)
+        if "dev_plan" in schema:
+            check_plans(db)
         if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
                                               LEFT JOIN development d ON d.s=c.s AND d.i=c.i
                                               WHERE d.i IS NULL LIMIT 1""").fetchone():
@@ -418,8 +425,9 @@ def main(args=None):
     counts = result["counts"]
     print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
           f" · 接收冲突 {counts.get(INBOUND, '旧库未记录')}"
-          f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts['dev_plan']}"
-          f" · 分工单 {counts['dev_child']} · 交接 {counts['dev_handoff']} · SHA-256 {result['sha256']}")
+          f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts.get('dev_plan', '旧库未记录')}"
+          f" · 分工单 {counts.get('dev_child', '旧库未记录')} · 交接 {counts.get('dev_handoff', '旧库未记录')}"
+          f" · SHA-256 {result['sha256']}")
 
 
 if __name__ == "__main__":
