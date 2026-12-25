@@ -246,6 +246,17 @@ import Foundation
         guard let target = peer.planTarget else { throw Problem("核对摘要前已断开") }
         let digest = try PairAcceptance.digest(peer.jobs)
         peer.checkpoint("digest",value:digest)
+        if slot != TeamSession.Phase.acceptance.member(count:count) {
+            try await wait("其他成员等待验收回执") { peer.checkpoints["during-ack"] == "check" }
+            let db = try peer.historyStore()
+            guard peer.planTarget == target, peer.pendingSync.isEmpty, peer.syncConflicts.isEmpty,
+                  peer.jobs.allSatisfy({ $0.closed == true }),
+                  try db.jobs(in:target.scope) == peer.jobs, try db.pendingJobs(in:target.scope).isEmpty,
+                  try PairAcceptance.digest(peer.jobs) == digest else {
+                throw Problem("其他成员等待验收回执期间本端绑定或已关闭单据变化")
+            }
+            peer.checkpoint("during-ack",value:digest)
+        }
         try await wait("汇总确认") { peer.checkpoints["summary"] == "ok" }
         peer.checkpoint("done",value:"ok")
         if slot != count {
@@ -352,15 +363,43 @@ import Foundation
                 guard try progress().accepted == ready.accepted else { throw Problem("回执到达前误计验收") }
                 if round == 2 {
                     // Stay on the main actor from acceptance through disconnect, before the ACK is processed.
-                    guard peer.pendingSync[current.id] != nil else { throw Problem("缺少待确认的验收") }
+                    guard let revision = peer.pendingSync[current.id] else { throw Problem("缺少待确认的验收") }
+                    let others = peers.filter { $0 !== peer }
+                    let bindings = others.compactMap(\.planTarget)
+                    let closed = others.map(\.jobs)
+                    func checkOthers() throws {
+                        guard bindings.count == count-1, others.compactMap(\.planTarget) == bindings,
+                              others.map(\.jobs) == closed else { throw Problem("未中断成员的绑定或单据变化") }
+                        for (other,target) in zip(others,bindings) {
+                            guard !other.jobs.isEmpty, other.jobs.allSatisfy({ $0.closed == true }),
+                                  other.pendingSync.isEmpty, other.syncConflicts.isEmpty,
+                                  try db.jobs(in:target.scope) == other.jobs, try db.pendingJobs(in:target.scope).isEmpty
+                            else { throw Problem("未中断成员的已关闭单据或回执不符") }
+                        }
+                    }
+                    try checkOthers()
+                    peer.holdTestReconnect = true
                     peer.connectionLost("验收回执前中断")
                     let pending = try progress()
                     beforeACK = pending.accepted
                     guard pending.accepted == count-1, let latest = pending.chains.first?.current,
                           latest.id == current.id, latest.pending,
                           latest.job.accepted == true else { throw Problem("断线后验收计数错误") }
+                    // Require a fresh response while the interrupted listener is still held.
+                    for other in others { other.checkpoint("during-ack",value:"check") }
+                    try await wait("未中断成员复核") { others.allSatisfy { $0.checkpoints["during-ack"] != nil } }
+                    try checkOthers()
+                    // Disconnect clears the live queue. Compare the original durable revision.
+                    guard !peer.online, peer.planTarget == nil,
+                          try db.pendingJobs(in:previous.scope)[current.id] == revision
+                    else { throw Problem("中断期间原验收回执状态变化") }
+                    guard try others.allSatisfy({ try PairAcceptance.digest($0.jobs) == $0.checkpoints["during-ack"] })
+                    else { throw Problem("验收回执中断期间其他成员核对失败") }
+                    peer.holdTestReconnect = false
                     try await wait("恢复验收回执") { peer.planTarget != nil && peer.pendingSync.isEmpty }
                     try await verifyReconnect(peer,previous:previous,phase:.acceptance)
+                    try checkOthers()
+                    log("验收回执恢复 · 其余 \(others.count) 条原连接在线 · 已关闭单据与两端回执一致")
                     guard try progress().accepted == count, peer.jobs.first?.id == current.id,
                           peer.inbox.first?.attention == .close else { throw Problem("验收补发失败") }
                     log("验收回执前中断 · \(current.id.uuidString.prefix(8)) · 恢复前 \(count-1)/\(count) · 回执后 \(count)/\(count)")
