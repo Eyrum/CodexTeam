@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.35
-build=67
+suffix=-alpha.36
+build=68
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -25,7 +25,7 @@ flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam
 flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift PrivateExport.swift InboxExport.swift InboxComparison.swift DevPlan.swift GitHubCI.swift GitHubPR.swift ModelQuota.swift IntakeHistory.swift)
 if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" || "${1:-}" == "--test-pair-kit" ]]; then
     compile_pair_test() {
-        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"
+        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamSession.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"
     }
     if [[ "$1" == "--test-pair" || "$1" == "--test-team" ]]; then
         if [[ "$1" == "--test-team" && "${2:-}" == field && $# -gt 3 ]]; then
@@ -167,7 +167,7 @@ if [[ "${1:-}" == "--test-wake" ]]; then
     exit 0
 fi
 if [[ "${1:-}" == "--test" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/InboxComparisonTests.swift Tests/PRReviewTests.swift Tests/AcceptanceReceipt.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift Tests/TeamReceiptTests.swift Tests/PairReceiptTests.swift Tests/main.swift -o "$temp/check"
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/InboxComparisonTests.swift Tests/PRReviewTests.swift Tests/AcceptanceReceipt.swift Tests/TeamSession.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift Tests/TeamReceiptTests.swift Tests/PairReceiptTests.swift Tests/main.swift -o "$temp/check"
     "$temp/check"
 fi
 if [[ "${1:-}" == "--test" || "${1:-}" == "--test-restore" || "${1:-}" == "--test-decision-replay" || "${1:-}" == "--test-inbox-sync" || "${1:-}" == "--test-member-inbox" || "${1:-}" == "--test-review-restore" || "${1:-}" == "--test-stored-reviews" || "${1:-}" == "--test-plan-blocks" || "${1:-}" == "--test-plan-restore" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" || "${1:-}" == "--test-ci-recovery" || "${1:-}" == "--observe-pr-ci" ]]; then

@@ -1,6 +1,45 @@
 import Foundation
 
+private func testTeamSessions() throws {
+    let nonce = Data(repeating:9,count:32)
+    let tags = (0...5).map { Data(repeating:UInt8($0),count:32).base64EncodedString() }
+    for n in 2...4 {
+        let last = n == 2 ? 1 : 3
+        let peers = Dictionary(uniqueKeysWithValues:(1...n).map { ($0,tags[$0]) })
+        let host = try TeamSession(count:n,slot:0,lan:true,nonce:nonce,local:tags[0],remotes:peers)
+        require(host.distinctBoots == n+1,"initial roster")
+        for (phase,slot) in [(TeamSession.Phase.progress,1),(.acceptance,last)] {
+            let before = host.verified
+            let wrong: TeamSession.Phase = phase == .acceptance ? .progress : .acceptance
+            require((try? host.confirm(wrong,peer:slot,local:tags[0],remote:tags[slot])) == nil,"wrong stage")
+            require((try? host.confirm(phase,peer:2,local:tags[0],remote:tags[2])) == nil,"wrong slot")
+            require((try? host.confirm(phase,peer:slot,local:tags[5],remote:tags[slot])) == nil,"host changed")
+            for value in [nil, "private", tags[2], tags[5]] {
+                require((try? host.confirm(phase,peer:slot,local:tags[0],remote:value)) == nil,"member changed")
+            }
+            require(host.verified == before,"failed check recorded")
+            try host.confirm(phase,peer:slot,local:tags[0],remote:tags[slot])
+            require((try? host.confirm(phase,peer:slot,local:tags[0],remote:tags[slot])) == nil,"duplicate stage")
+        }
+        require(host.verified == [.progress,.acceptance],"both interruptions")
+        for slot in 1...n {
+            let member = try TeamSession(count:n,slot:slot,lan:true,nonce:nonce,local:tags[slot],remotes:[0:tags[0]])
+            for phase in TeamSession.Phase.allCases {
+                require((try? member.confirm(phase,peer:0,local:tags[slot],remote:tags[5])) == nil,"coordinator changed")
+                let involved = slot == (phase == .progress ? 1 : last)
+                let accepted = (try? member.confirm(phase,peer:0,local:tags[slot],remote:tags[0])) != nil
+                require(accepted == involved,"member phase")
+            }
+        }
+    }
+    for invalid in [[0:tags[1]],[0:"private"],[2:tags[2]],[:]] {
+        require((try? TeamSession(count:2,slot:1,lan:true,nonce:nonce,local:tags[1],remotes:invalid)) == nil,"initial host")
+    }
+    print("PASS team sessions · 2–4 members, both stages, changed host, slot, boot, missing and repeated checks")
+}
+
 func testTeamReceipts() throws {
+    try testTeamSessions()
     let files = FileManager.default
     let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
     try files.createDirectory(at:root,withIntermediateDirectories:false)
@@ -14,11 +53,12 @@ func testTeamReceipts() throws {
     ]
     let summary = TeamReceipt.Summary(distinctBoots:1,handoff:["AB012345","CB012345","DB012345"],
                                      beforeACK:1,afterACK:2,archived:true,departed:2,retained:[1])
-    let host = TeamReceipt(run:id,mode:"local",count:2,slot:0,jobs:jobs,pending:0,
+    let host = TeamReceipt(run:id,mode:"local",count:2,slot:0,reconnects:[.progress,.acceptance],jobs:jobs,pending:0,
                            exitCheck:.replacementIsolated,summary:summary)
     try host.save(in:root)
     for slot in 1...2 {
-        try TeamReceipt(run:id,mode:"local",count:2,slot:slot,jobs:jobs.filter { $0.member == slot },
+        try TeamReceipt(run:id,mode:"local",count:2,slot:slot,reconnects:slot == 1 ? [.progress,.acceptance] : [],
+                        jobs:jobs.filter { $0.member == slot },
                         pending:0,exitCheck:slot == 2 ? .trustRemoved : .bindingRetained,summary:nil).save(in:root)
     }
     require((try? host.save(in:root)) == nil,"receipt overwrite")
@@ -59,7 +99,8 @@ func testTeamReceipts() throws {
     let copies = try all.map { try Data(contentsOf:copy.appendingPathComponent($0.lastPathComponent)) }
     require(saved == report && verified == report && copies == original,"save full local team")
     try files.removeItem(at:copy)
-    let memberFixture = TeamReceipt(run:id,mode:"lan",count:2,slot:1,jobs:jobs.filter { $0.member == 1 },
+    let memberFixture = TeamReceipt(run:id,mode:"lan",count:2,slot:1,reconnects:[.progress,.acceptance],
+                                    jobs:jobs.filter { $0.member == 1 },
                                     pending:0,exitCheck:.bindingRetained,summary:nil)
     let source = root.appendingPathComponent("source")
     try files.createDirectory(at:source,withIntermediateDirectories:false)
@@ -81,7 +122,7 @@ func testTeamReceipts() throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     for wrong in [[jobs[0]], [jobs[3],jobs[0]], [jobs[0],jobs[1]], [jobs[0],jobs[3],jobs[2]]] {
-        let item = TeamReceipt(run:id,mode:"local",count:2,slot:1,jobs:wrong,pending:0,
+        let item = TeamReceipt(run:id,mode:"local",count:2,slot:1,reconnects:[.progress,.acceptance],jobs:wrong,pending:0,
                                exitCheck:.bindingRetained,summary:nil)
         try encoder.encode(item).write(to:malformed)
         require((try? TeamReceipt.inspect(path:malformed.path)) == nil,"invalid member sequence")
@@ -120,6 +161,12 @@ func testTeamReceipts() throws {
     try change(2,"\"build\":\"\(AppVersion.build)\"","\"build\":\"0\"")
     try change(0,"\"count\":2","\"count\":9223372036854775807")
     try change(0,"\"distinctBoots\":1","\"distinctBoots\":3")
+    for index in 0...1 {
+        for wrong in ["[]","[\"progress\"]","[\"acceptance\",\"progress\"]","[\"progress\",\"progress\"]"] {
+            try change(index,"[\"progress\",\"acceptance\"]",wrong)
+        }
+    }
+    try change(2,"\"reconnects\":[]","\"reconnects\":[\"progress\"]")
     for index in all.indices {
         try Data(String(decoding:original[index],as:UTF8.self).replacingOccurrences(of:"local",with:"lan").utf8).write(to:all[index])
     }

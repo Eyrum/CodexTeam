@@ -31,6 +31,7 @@ struct TeamReceipt: AcceptanceReceipt {
     let mode: String
     let count: Int
     let slot: Int  // 0 is the coordinator
+    let reconnects: [TeamSession.Phase]
     let jobs: [Job]  // insertion order, including both handoffs
     let pending: Int
     let exitCheck: ExitCheck
@@ -40,6 +41,8 @@ struct TeamReceipt: AcceptanceReceipt {
         guard version == AppVersion.version, build == AppVersion.build,
               ["local","bonjour","lan"].contains(mode), (2...4).contains(count), (0...count).contains(slot)
         else { throw Problem("待验 · 构建、模式或角色无效") }
+        guard reconnects == TeamSession.Phase.expected(count:count,slot:slot)
+        else { throw Problem("待验 · 重连启动会话的复核阶段与角色不符") }
         guard pending == 0, Set(jobs.map(\.prefix)).count == jobs.count,
               jobs.allSatisfy({ $0.closed && $0.accepted == ($0.state == .completed) &&
                   Self.validPrefix($0.prefix) })
@@ -100,7 +103,8 @@ struct TeamReceipt: AcceptanceReceipt {
         let kind = host.mode == "lan" ? "多机局域网记录一致 · 现场仍需人工核对"
             : (host.mode == "bonjour" ? "同机 Bonjour " : "本机回环") + "记录一致 · 多机待验"
         return "\(kind) · 构建 \(host.build) · 轮次 \(host.run.uuidString) · \(host.count) 名成员 · 启动会话 \(summary.distinctBoots)\n"
-            + "交接 \(summary.handoff.joined(separator:" → ")) · 回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 已归档 · 成员 \(summary.departed) 退出 · 保留 \(summary.retained.count) 条连接"
+            + "交接 \(summary.handoff.joined(separator:" → ")) · 回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 已归档 · 成员 \(summary.departed) 退出 · 保留 \(summary.retained.count) 条连接\n"
+            + "重连启动会话复核 · 进度补发与验收回执两端记录一致"
     }
 
     // A complete LAN exercise still uses simulated jobs. Never infer a field
@@ -115,6 +119,7 @@ struct TeamReceipt: AcceptanceReceipt {
             exercise = """
             \(mode) · \(records.count) 份角色记录一致 · 启动会话 \(summary.distinctBoots) · \(next)
             模拟单回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 成员 \(summary.departed) 退出后保留 \(summary.retained.count) 条连接
+            模拟中断后已核对两次启动会话，实际断网仍待验。
             """
         } else {
             exercise = "未载入多人记录。用菜单 1 和 2 跨机演练，收齐同一轮全部 JSON 后再选 6。"

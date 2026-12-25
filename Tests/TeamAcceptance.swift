@@ -15,7 +15,7 @@ import Foundation
     private let repository = "fixture/team"
     private let count: Int
     private let slot: Int
-    private var distinctBoots: Int?
+    private var session: TeamSession?
     private var role: String { coordinator ? "协调者" : "成员 \(slot)" }
     private var address: URL { folder.appendingPathComponent("listener-\(slot)") }
 
@@ -113,27 +113,30 @@ import Foundation
             let local = try PairAcceptance.bootTag(key:nonce)
             for peer in peers {
                 peer.checkpoint("receipt-\(mode)",value:run.uuidString)
+                peer.checkpoint("boot",value:local)
                 peer.checkpoint("run",value:nonce.base64EncodedString())
             }
             try await wait("核对所有成员") { peers.allSatisfy { $0.checkpoints["boot"] != nil } }
-            var systems: Set<String> = [local]
+            var remotes = [Int:String]()
             for peer in peers {
-                guard let tag = peer.checkpoints["boot"], Data(base64Encoded:tag)?.count == 32,
+                guard let tag = peer.checkpoints["boot"],
                       peer.checkpoints["slot"] == "\(count)-\(peer.member)" else { throw Problem("成员编号或系统核对错误") }
-                systems.insert(tag)
+                remotes[peer.member] = tag
             }
-            guard systems.count == (mode == "lan" ? count + 1 : 1) else { throw Problem("启动会话数量不符，不能判为多机通过") }
-            distinctBoots = systems.count
+            session = try TeamSession(count:count,slot:slot,lan:mode == "lan",nonce:nonce,local:local,remotes:remotes)
             return run
         } else {
             let peer = peers[0]
             try await wait("核对启动会话") { peer.checkpoints["run"] != nil }
             guard let run = UUID(uuidString:peer.checkpoints["receipt-\(mode)"] ?? ""),
+                  let host = peer.checkpoints["boot"],
                   let nonce = Data(base64Encoded:peer.checkpoints["run"] ?? ""), nonce.count == 32
             else { throw Problem("缺少本次核对值") }
+            let local = try PairAcceptance.bootTag(key:nonce)
+            session = try TeamSession(count:count,slot:slot,lan:mode == "lan",nonce:nonce,local:local,remotes:[0:host])
             peer.setIntake(.development,enabled:true,version:peer.intakeVersion)
             peer.checkpoint("slot",value:"\(count)-\(slot)")
-            peer.checkpoint("boot",value:try PairAcceptance.bootTag(key:nonce))
+            peer.checkpoint("boot",value:local)
             return run
         }
     }
@@ -143,13 +146,25 @@ import Foundation
         try peer.confirmLifecycle(action,job:job,binding:binding,note:action == .cancel ? "核对中断，交接样例" : "样例核对完成")
     }
 
-    private func verifyReconnect(_ peer: Peer, previous: DevPlan.Target) throws {
-        guard let target = peer.planTarget, target.binding != previous.binding,
+    private func verifyReconnect(_ peer: Peer, previous: DevPlan.Target, phase: TeamSession.Phase) async throws {
+        guard let session, let target = peer.planTarget, target.binding != previous.binding,
               target.scope == previous.scope, target.topic == topic, target.alias == previous.alias,
               peer.remoteInfo == RuntimeInfo.local, peer.canRetry, peer.intake.isEmpty, peer.waking == nil,
-              peer.remaining == 0, mode != "lan" || peer.usesLAN else {
+              peer.remaining == 0, mode != "lan" || (peer.usesLAN && PairAcceptance.native) else {
             throw Problem("重连后设备、主题、备注、接单权限或网络不符")
         }
+        // With two members, both interruptions happen on slot 1. A second
+        // check must never consume the progress checkpoint from that peer.
+        let name = "boot-" + phase.rawValue
+        let local = try PairAcceptance.bootTag(key:session.nonce)
+        peer.checkpoint(name,value:local)
+        try await wait("重连启动会话") { peer.checkpoints[name] != nil || peer.planTarget != target }
+        guard peer.planTarget == target, mode != "lan" || peer.usesLAN else {
+            throw Problem("复核启动会话时连接已变化")
+        }
+        try session.confirm(phase,peer:coordinator ? peer.member : 0,local:local,remote:peer.checkpoints[name])
+        let label = phase == .progress ? "进度补发" : "验收回执"
+        log("\(label) · 成员 \(phase.member(count:count)) · 重连启动会话一致")
     }
 
     private func memberRecovery(_ peer: Peer, job: DevJob) async throws {
@@ -180,7 +195,7 @@ import Foundation
             throw Problem("重复离线进度未合并")
         }
         try await wait("进度补发回执") { peer.planTarget != nil && peer.pendingSync.isEmpty }
-        try verifyReconnect(peer,previous:previous)
+        try await verifyReconnect(peer,previous:previous,phase:.progress)
         guard try db.pendingJobs(in:previous.scope).isEmpty, peer.jobs == saved,
               peer.inbox.first?.attention == .checkExecution else { throw Problem("原单或执行核对提醒丢失") }
         log("\(job.id.uuidString.prefix(8)) · 离线进度 1、2、2 · 补发后待同步 0 · 待核对执行")
@@ -211,10 +226,15 @@ import Foundation
                     try decide(.complete,on:peer)
                 }
             }
+            if step.round == 2 {
+                try await wait("接续单重连") {
+                    peer.planTarget != nil && peer.planTarget?.binding != binding.binding && peer.jobs.first?.accepted == true
+                }
+                try await verifyReconnect(peer,previous:binding,phase:.acceptance)
+            }
             try await wait("关闭回执") { peer.jobs.first?.closed == true && peer.pendingSync.isEmpty }
             guard let closed = peer.jobs.first, closed.id == job.id, (closed.accepted == true) == (step.result == .completed),
                   closed.state == step.result else { throw Problem("关闭结果不符") }
-            if step.round == 2 { try verifyReconnect(peer,previous:binding) }
             if step.interrupt && index+1 < mine.count { peer.setIntake(.development,enabled:true,version:peer.intakeVersion) }
             peer.checkpoint("closed-\(step.round)",value:"ok")
             log("\(job.id.uuidString.prefix(8)) · \(closed.state.label) · 已关闭")
@@ -246,7 +266,8 @@ import Foundation
         let old = try db.jobs(in:target.scope)
         guard try PairAcceptance.digest(old) == digest else { throw Problem("断开后原分区单据变化") }
         if slot == count { log("已撤销本机临时信任 · 原分区保留 \(old.count) 单") }
-        try TeamReceipt(run:run,mode:mode,count:count,slot:slot,
+        guard let session else { throw Problem("待验 · 缺少启动会话记录") }
+        try TeamReceipt(run:run,mode:mode,count:count,slot:slot,reconnects:session.verified,
                         jobs:old.reversed().map { .init(member:slot,job:$0) },
                         pending:db.pendingJobs(in:target.scope).count,
                         exitCheck:slot == count ? .trustRemoved : .bindingRetained,summary:nil).saveLive(in:receipts)
@@ -339,7 +360,7 @@ import Foundation
                           latest.id == current.id, latest.pending,
                           latest.job.accepted == true else { throw Problem("断线后验收计数错误") }
                     try await wait("恢复验收回执") { peer.planTarget != nil && peer.pendingSync.isEmpty }
-                    try verifyReconnect(peer,previous:previous)
+                    try await verifyReconnect(peer,previous:previous,phase:.acceptance)
                     guard try progress().accepted == count, peer.jobs.first?.id == current.id,
                           peer.inbox.first?.attention == .close else { throw Problem("验收补发失败") }
                     log("验收回执前中断 · \(current.id.uuidString.prefix(8)) · 恢复前 \(count-1)/\(count) · 回执后 \(count)/\(count)")
@@ -392,8 +413,9 @@ import Foundation
                 }
                 log("成员 1 离线 · 其他成员已交付并关闭 · 已验收 \(partial.accepted)/\(count)")
                 first.holdTestReconnect = false
+                try await wait("原单重连") { first.planTarget != nil }
+                try await verifyReconnect(first,previous:previous,phase:.progress)
                 try await wait("原单补发") { first.checkpoints["replayed"] == "ok" }
-                try verifyReconnect(first,previous:previous)
                 guard first.jobs.map(\.id) == [original.id], first.needsReview.contains(original.id),
                       first.jobs[0].progress?.seq == 2, first.jobs[0].progress?.phase == "testing",
                       first.jobs[0].progress?.message == "离线演练 testing" else { throw Problem("补发进度或原单不符") }
@@ -427,11 +449,11 @@ import Foundation
         let exit = try await checkExit(plan:archived,history:saved.children)
         for peer in peers { peer.stop() }
         try await Task.sleep(for:.seconds(1))
-        guard let beforeACK, let distinctBoots, saved.conflicts.isEmpty else { throw Problem("待验 · 缺少计数或存在冲突") }
-        let summary = TeamReceipt.Summary(distinctBoots:distinctBoots,handoff:ids.map { String($0.uuidString.prefix(8)) },
+        guard let beforeACK, let session, saved.conflicts.isEmpty else { throw Problem("待验 · 缺少计数或存在冲突") }
+        let summary = TeamReceipt.Summary(distinctBoots:session.distinctBoots,handoff:ids.map { String($0.uuidString.prefix(8)) },
                                           beforeACK:beforeACK,afterACK:saved.accepted,archived:archived.archived,
                                           departed:exit.departed,retained:exit.retained)
-        try TeamReceipt(run:run,mode:mode,count:count,slot:slot,
+        try TeamReceipt(run:run,mode:mode,count:count,slot:slot,reconnects:session.verified,
                         jobs:saved.children.map { .init(member:$0.member,job:$0.job) },
                         pending:saved.children.filter(\.pending).count,
                         exitCheck:.replacementIsolated,summary:summary).saveLive(in:receipts)
