@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 import uuid
 
 import history_snapshot as snapshot
@@ -77,10 +78,32 @@ def paired(root, executable, key, allow=False):
             process.stdout.close()
 
 
-def restore_pair(copies, root):
+def check_blocked_launch(root, key):
+    blocked = subprocess.run([APP, "--loopback"], cwd=root, env=environment(root / "a", key),
+                             capture_output=True, text=True, timeout=10)
+    require(blocked.returncode == 1 and "历史备份与还原工具" in blocked.stdout
+            and "LISTEN " not in blocked.stdout and str(root) not in blocked.stdout,
+            "备份或还原持锁时未安全拒绝应用启动")
+
+
+def restore_pair(copies, root, key):
+    publish = snapshot.publish_exclusive
+
+    def launch_before_publish(fd, staged, name):
+        # Run the actual app between verification and the exclusive rename.
+        require(not database(root, "a").parent.exists(), "还原目录提前出现")
+        check_blocked_launch(root, key)
+        require(not database(root, "a").parent.exists(), "启动时创建了还原目录")
+        publish(fd, staged, name)
+
     for side in ("a", "b"):
         (root / side).mkdir(parents=True)
-        snapshot.restore(copies / side, database(root, side).parent)
+        if side == "a":
+            with patch.object(snapshot, "publish_exclusive", side_effect=launch_before_publish) as guarded:
+                snapshot.restore(copies / side, database(root, side).parent)
+                guarded.assert_called_once()
+        else:
+            snapshot.restore(copies / side, database(root, side).parent)
 
 
 def check_orders(call, original, extra=None):
@@ -132,11 +155,7 @@ def rehearse(root, previous):
     # Exercise the same directory lock across Python and Swift in both directions.
     source = database(live, "a")
     with snapshot.exclusive_source(source):
-        blocked = subprocess.run([APP, "--loopback"], cwd=live, env=environment(live / "a", key),
-                                 capture_output=True, text=True, timeout=10)
-        require(blocked.returncode == 1 and "历史备份工具" in blocked.stdout
-                and "LISTEN " not in blocked.stdout and str(live) not in blocked.stdout,
-                "备份持锁时未安全拒绝应用启动")
+        check_blocked_launch(live, key)
     with paired(live, APP, key) as (call, new):
         require(new > old, "当前构建必须高于旧构建")
         busy = root / "busy"
@@ -146,6 +165,12 @@ def rehearse(root, previous):
             require("收件箱正在使用" in str(exc) and not busy.exists(), "应用运行时未安全拦截备份")
         else:
             raise ValueError("应用运行时错误放行备份")
+        try:
+            snapshot.restore(before / "a", source.parent)
+        except ValueError as exc:
+            require("收件箱正在使用" in str(exc), "应用运行时未安全拦截还原")
+        else:
+            raise ValueError("应用运行时错误放行还原")
         snapshot.verify(before / "a")
         check_orders(call, task)
         error = call("a", "receipt_recover", parentTaskId=review, refused=True)
@@ -190,7 +215,7 @@ def rehearse(root, previous):
         (before, previous, old, None, "rollback"), (after, APP, new, extra, "reopen")
     ):
         restored = root / label
-        restore_pair(copies, restored)
+        restore_pair(copies, restored, key)
         with paired(restored, binary, key) as (call, build):
             require(build == expected, "恢复时运行版本不符")
             check_orders(call, task, added)
@@ -205,6 +230,7 @@ def rehearse(root, previous):
         print(f"PASS {label} · 构建 {build} · 开发单 {1 + int(added is not None)} · 待同步 1", flush=True)
     with closing(sqlite3.connect(database(live, "b").as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA user_version").fetchone() == (2,), "恢复时覆盖了异常库")
+    print("PASS restore lock · 运行中拒绝还原 · 还原期间拒绝启动 · 原子放入后新旧版分别重开")
     print("PASS upgrade rehearsal · 未来版本和损坏副本已拒绝 · 新旧数据分别恢复 · 仅临时普通邀请")
 
 

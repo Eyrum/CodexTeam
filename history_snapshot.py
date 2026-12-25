@@ -1,6 +1,8 @@
 """Create, check or stage a local Codex Team history copy. Never replace a live store."""
 import argparse
 from contextlib import closing, contextmanager
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -202,6 +204,27 @@ def inbox_history(path):
     return path.name.casefold() == DATABASE and path.parent.name.casefold() == "history"
 
 
+def check_directory(path, fd):
+    if not os.path.samestat(os.fstat(fd), path.stat()):
+        raise ValueError("收件箱或目标目录路径已改变，请重新核对后再试")
+
+
+@contextmanager
+def open_directory(path, *, lock):
+    fd = os.open(path.resolve(strict=True), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if lock:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("收件箱正在使用，请按 ⌘Q 退出应用或等备份、还原完成后重试") from None
+        check_directory(path, fd)
+        yield fd
+        check_directory(path, fd)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def exclusive_source(source):
     """Match InboxOwner for <inbox>/History/events.sqlite, including inbox aliases."""
@@ -215,27 +238,19 @@ def exclusive_source(source):
 
     inbox = resolved.parent.parent
     original = resolved.stat()
-    fd = os.open(inbox, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("收件箱正在使用，请按 ⌘Q 退出应用或等其他备份完成后重试") from None
+    with open_directory(inbox, lock=True):
         def check_path():
-            if (not os.path.samestat(os.fstat(fd), inbox.stat()) or source.resolve(strict=True) != resolved
-                    or not os.path.samestat(original, resolved.lstat())):
+            if source.resolve(strict=True) != resolved or not os.path.samestat(original, resolved.lstat()):
                 raise ValueError("收件箱路径已改变，请重新核对后再试")
 
         check_path()
         yield resolved
         check_path()
-    finally:
-        os.close(fd)
 
 
 def backup(source, directory):
-    with exclusive_source(source) as locked:
-        return _copy_history(locked, directory)
+    with exclusive_source(source) as locked, new_directory(directory) as staged:
+        return _copy_history(locked, staged)
 
 
 def closed_wal_stamp(source):
@@ -283,7 +298,6 @@ def read_history(source, parent):
 
 def _copy_history(source, directory):
     with read_history(source, directory.parent) as db:
-        directory.mkdir(mode=0o700)
         started = time.monotonic()
 
         def progress(status, remaining, total):
@@ -302,10 +316,13 @@ def _copy_history(source, directory):
             if any((Path(work) / (DATABASE + suffix)).exists() for suffix in ("-wal", "-journal")):
                 raise ValueError("临时副本仍依赖数据库日志")
             metadata = describe(data)
-            data.rename(directory / DATABASE)
+            with open_directory(directory, lock=False) as fd:
+                publish_exclusive(fd, data.relative_to(directory), DATABASE)
     manifest = directory / MANIFEST
     manifest.touch(mode=0o600, exist_ok=False)
     manifest.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
+    if set(directory.iterdir()) != {manifest, directory / DATABASE}:
+        raise ValueError("备份临时目录出现额外文件，请重新备份")
     return verify(directory)
 
 
@@ -328,15 +345,48 @@ def verify(directory):
     return metadata
 
 
+def publish_exclusive(fd, staged, name):
+    # Darwin sys/stdio.h. Ordinary rename() may replace files and empty directories.
+    # Both names are relative to the same pinned parent. Never fall back to rename().
+    rename_excl = 0x00000004
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    except AttributeError:
+        raise ValueError("此系统不支持排他重命名，请使用本机 macOS 文件系统") from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(fd, os.fsencode(staged), fd, os.fsencode(name), rename_excl) != 0:
+        error = ctypes.get_errno()
+        if error in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError("目标已存在")
+        if error in (errno.ENOTSUP, errno.EINVAL):
+            raise ValueError("目标文件系统不支持排他重命名，请换用支持的本机目录")
+        raise OSError(error, os.strerror(error))
+
+
+@contextmanager
+def new_directory(destination):
+    """Publish the complete backup or restored database only if the name is still free."""
+    parent = destination.parent
+    with open_directory(parent, lock=inbox_history(destination / DATABASE)) as fd:
+        if not destination.name or destination.exists() or destination.is_symlink():
+            raise FileExistsError("目标已存在")
+        with tempfile.TemporaryDirectory(dir=parent.resolve(strict=True), prefix=".history-") as work:
+            staged = Path(work) / "new"
+            staged.mkdir(mode=0o700)
+            yield staged
+            check_directory(parent, fd)
+            publish_exclusive(fd, staged.relative_to(Path(work).parent), destination.name)
+
+
 def restore(directory, destination):
     metadata = verify(directory)
-    destination.mkdir(mode=0o700)
-    staged = destination / (DATABASE + ".partial")
-    staged.touch(mode=0o600, exist_ok=False)
-    shutil.copyfile(directory / DATABASE, staged)
-    if describe(staged) != metadata:
-        raise ValueError("恢复检查失败，未生成可用的历史库")
-    staged.rename(destination / DATABASE)
+    with new_directory(destination) as staged:
+        data = staged / DATABASE
+        data.touch(mode=0o600, exist_ok=False)
+        shutil.copyfile(directory / DATABASE, data)
+        if describe(data) != metadata or set(staged.iterdir()) != {data}:
+            raise ValueError("恢复检查失败，未生成可用的历史库")
     return metadata
 
 

@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
+import errno
 import fcntl
 import io
 import json
@@ -7,6 +9,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 
@@ -76,6 +79,7 @@ class HistorySnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "模拟校验失败"):
                 snapshot.backup(source, self.root / "failed")
         self.assertFalse((self.root / "competing").exists())
+        self.assertFalse((self.root / "failed").exists())
         saved = snapshot.backup(source, self.copy)
         self.assertEqual(snapshot.backup(source, self.root / "retry"), saved)
 
@@ -185,6 +189,123 @@ class HistorySnapshotTests(unittest.TestCase):
             snapshot.restore(self.copy, self.destination)
         self.assertEqual(old.read_bytes(), b"existing")
         self.assertEqual(snapshot.verify(self.copy), saved)
+
+    def test_backup_preserves_competing_database_and_does_not_add_manifest(self):
+        target = self.copy / snapshot.DATABASE
+        describe = snapshot.describe
+
+        def insert_target(path):
+            result = describe(path)
+            if not target.exists():
+                self.copy.mkdir(exist_ok=True)
+                target.write_bytes(b"competing database")
+            return result
+
+        with patch.object(snapshot, "describe", insert_target):
+            with self.assertRaises(FileExistsError):
+                snapshot.backup(self.source, self.copy)
+        self.assertEqual(target.read_bytes(), b"competing database")
+        self.assertEqual(list(self.copy.iterdir()), [target])
+        self.assertFalse(list(self.root.glob(".history-*")))
+
+    def test_restore_preserves_target_created_after_verification(self):
+        snapshot.backup(self.source, self.copy)
+        publish = snapshot.publish_exclusive
+        marker = b"other writer"
+        for kind in ("database", "empty", "file", "symlink"):
+            with self.subTest(kind=kind):
+                target = self.root / kind
+
+                def insert_target(fd, staged, name):
+                    self.assertFalse(target.exists())
+                    if kind == "symlink":
+                        target.symlink_to(self.root / "missing")
+                    elif kind == "file":
+                        target.write_bytes(marker)
+                    else:
+                        target.mkdir()
+                        if kind == "database":
+                            (target / snapshot.DATABASE).write_bytes(marker)
+                    before = target.lstat()
+                    try:
+                        publish(fd, staged, name)
+                    finally:
+                        self.assertTrue(os.path.samestat(before, target.lstat()))
+
+                with patch.object(snapshot, "publish_exclusive", insert_target):
+                    with self.assertRaises(FileExistsError):
+                        snapshot.restore(self.copy, target)
+                if kind == "database":
+                    self.assertEqual((target / snapshot.DATABASE).read_bytes(), marker)
+                elif kind == "empty":
+                    self.assertEqual(list(target.iterdir()), [])
+                elif kind == "file":
+                    self.assertEqual(target.read_bytes(), marker)
+                else:
+                    self.assertTrue(target.is_symlink())
+                self.assertFalse(list(self.root.glob(".history-*")))
+
+    def test_two_verified_restores_publish_only_one_complete_copy(self):
+        first = snapshot.backup(self.source, self.copy)
+        self.db.execute("DELETE FROM development_pending")
+        self.db.commit()
+        other = self.root / "other"
+        second = snapshot.backup(self.source, other)
+        self.assertNotEqual(first, second)
+        ready = Barrier(2, timeout=10)
+        publish = snapshot.publish_exclusive
+
+        def race(fd, staged, name):
+            ready.wait()
+            publish(fd, staged, name)
+
+        def restore_once(source):
+            try:
+                return snapshot.restore(source, self.destination)
+            except FileExistsError:
+                return None
+
+        with patch.object(snapshot, "publish_exclusive", race), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(restore_once, (self.copy, other)))
+        self.assertIn(results, ([first, None], [None, second]))
+        self.assertEqual(snapshot.describe(self.destination / snapshot.DATABASE), results[0] or results[1])
+        self.assertFalse(list(self.root.glob(".history-*")))
+
+    def test_restore_lock_alias_and_unsupported_volume(self):
+        saved = snapshot.backup(self.source, self.copy)
+        box = self.root / "box"
+        box.mkdir()
+        alias = self.root / "box-alias"
+        alias.symlink_to(box, target_is_directory=True)
+        target = alias / "History"
+        with snapshot.open_directory(box, lock=True):
+            with self.assertRaisesRegex(ValueError, "收件箱正在使用"):
+                snapshot.restore(self.copy, target)
+            self.assertEqual(list(box.iterdir()), [])
+            self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+        with patch.object(snapshot.ctypes, "CDLL") as lib, patch.object(snapshot.ctypes, "get_errno", return_value=errno.ENOTSUP):
+            lib.return_value.renameatx_np.return_value = -1
+            with self.assertRaisesRegex(ValueError, "不支持排他重命名"):
+                snapshot.restore(self.copy, target)
+        self.assertEqual(list(box.iterdir()), [])
+        self.assertEqual(snapshot.restore(self.copy, target), saved)
+        self.assertEqual(snapshot.describe(target / snapshot.DATABASE), saved)
+
+    def test_restore_rejects_extra_staged_log_and_releases_lock(self):
+        saved = snapshot.backup(self.source, self.copy)
+        target = self.root / "History"
+        copyfile = shutil.copyfile
+
+        def add_log(source, dest):
+            copyfile(source, dest)
+            Path(str(dest) + "-wal").touch()
+
+        with patch.object(shutil, "copyfile", add_log):
+            with self.assertRaisesRegex(ValueError, "恢复检查失败"):
+                snapshot.restore(self.copy, target)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
+        self.assertEqual(snapshot.restore(self.copy, target), saved)
 
     def test_missing_source_symlink_and_future_version(self):
         other = self.root / "missing"

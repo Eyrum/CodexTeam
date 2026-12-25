@@ -125,7 +125,7 @@ func testInboxOwner() throws {
                 _ = try InboxOwner(directory:path)
                 throw Problem("重复打开了收件箱")
             } catch let problem as Problem {
-                precondition(problem.localizedDescription.contains("另一份 Codex Team 或历史备份工具"))
+                precondition(problem.localizedDescription.contains("另一份 Codex Team 或历史备份与还原工具"))
             }
         }
         precondition(first.isCurrent)
