@@ -1,6 +1,8 @@
-# Codex Team 0.9.0-alpha.31 · 在导出窗口核对本批成员回传
+# Codex Team 0.9.0-alpha.32 · 核对 Codeup MR 的目标仓库与当前提交
 
 [项目路线图](ROADMAP.md) · [本版验收方案](验收方案.md)
+
+发单人在「验收 MR」窗口可以核对目标仓库、MR 编号、完整任务编号和当前源提交。点「复制核对参数」可准备[终端只读复核](#从终端独立核对-codeup-mr)所需的四个参数。应用不会访问 Codeup、执行脚本或自动验收。
 
 协调者在「任务分工」里[批量导出 A 端清单](#批量导出成员清单)后，可以在同一窗口点「核对 B 端清单…」，[逐人查看本批回传结果](#核对本批成员回传)。只选本轮收到的 B 端文件即可。每位成员使用独立轮次，程序不会自动发送文件或编号。
 
@@ -20,7 +22,7 @@
 
 升级后，先在正在使用的 Codex 会话里调用一次 `connection_status`，无需参数或配对。查看[本机 MCP 与应用版本](#核对运行版本)，确认工具进程和实际响应的应用是否一致。
 
-多机验收时，协调者可[准备一份通用应用包](#准备通用应用包)，让各台 Mac 使用同一份构建 63。运行应用需要 macOS 14 或更新版本。接收方无需编译。独立的[双机与多人演练](#本机快速演练)继续使用验收包。
+多机验收时，协调者可[准备一份通用应用包](#准备通用应用包)，让各台 Mac 使用同一份构建 64。运行应用需要 macOS 14 或更新版本。接收方无需编译。独立的[双机与多人演练](#本机快速演练)继续使用验收包。
 
 双方都能在应用中[导出核对清单](#核对成员连接)。发起方收到对方的文件后，点主窗口的「离线核对…」，分别选择 A、B 两份 JSON，即可查看差异。这个过程无需源码、Python 或重启 Codex。
 
@@ -90,15 +92,15 @@
 | `./build.sh --test-app-kit` | 推荐在现场分发前使用。从解压副本运行本机回环和 MCP 回归，需要本机 Codex CLI 已登录 ChatGPT。使用临时数据，不请求模型 |
 | `./build.sh --app-kit` | 只编译和检查包，不启动应用。适用于无法运行集成测试的构建机 |
 
-通过后输出 `dist/CodexTeam-App-63.zip` 和本次 ZIP 的 SHA-256。成功时会替换同名产物，重新打包后校验值可能变化。若命令失败，目录中可能仍有旧包。请保留实际测过的那一份，向获准成员提供同一个 ZIP，并通过可信渠道另行告知校验值。包里只有 `Codex Team.app`。要演练模拟单，请另用 `CodexTeam-Pair-63.zip`。
+通过后输出 `dist/CodexTeam-App-64.zip` 和本次 ZIP 的 SHA-256。成功时会替换同名产物，重新打包后校验值可能变化。若命令失败，目录中可能仍有旧包。请保留实际测过的那一份，向获准成员提供同一个 ZIP，并通过可信渠道另行告知校验值。包里只有 `Codex Team.app`。要演练模拟单，请另用 `CodexTeam-Pair-64.zip`。
 
 **接收方先核对文件。** 在终端进入收到 ZIP 的目录，运行以下命令。逐位核对 64 位校验值，来源不明或结果不同就停止。
 
 ```bash
-shasum -a 256 "CodexTeam-App-63.zip"
+shasum -a 256 "CodexTeam-App-64.zip"
 ```
 
-把 ZIP 解压到空文件夹，在该文件夹运行以下命令。预期显示完整版本 `0.9.0-alpha.31`、构建号 `63`，签名检查成功时通常没有输出。
+把 ZIP 解压到空文件夹，在该文件夹运行以下命令。预期显示完整版本 `0.9.0-alpha.32`、构建号 `64`，签名检查成功时通常没有输出。
 
 ```bash
 plutil -extract CodexTeamVersion raw -o - "Codex Team.app/Contents/Info.plist" &&
@@ -120,24 +122,24 @@ plutil -extract CodexTeamVersion raw -o - "Codex Team.app/Contents/Info.plist" &
 
 ## 准备多机验收包
 
-**构建者**在项目根目录执行 `./build.sh --test-pair-kit`。需要 Swift 编译环境和 Python 3。看到 `PASS pair kit` 后，脚本会从解压目录运行双机和多人两个入口，各选一次本机自测，逐字节比较另存的副本和临时原件，在两组文件上分别检查单份记录和核对整轮。多人自测包含一名协调者和四名成员。看到 `PASS pair kit loopback` 和最终 SHA-256 后，再分发这次的 `dist/CodexTeam-Pair-63.zip`。这次自动演练使用的临时记录会随构建结束清理。
+**构建者**在项目根目录执行 `./build.sh --test-pair-kit`。需要 Swift 编译环境和 Python 3。看到 `PASS pair kit` 后，脚本会从解压目录运行双机和多人两个入口，各选一次本机自测，逐字节比较另存的副本和临时原件，在两组文件上分别检查单份记录和核对整轮。多人自测包含一名协调者和四名成员。看到 `PASS pair kit loopback` 和最终 SHA-256 后，再分发这次的 `dist/CodexTeam-Pair-64.zip`。这次自动演练使用的临时记录会随构建结束清理。
 
 仅需打包时可用 `./build.sh --pair-kit`。两种命令都会检查文件清单、脚本内容、执行权限、两个架构及签名，运行刚编译并解压的程序查询版本。仅打包不会发起连接。成功时会替换 dist 中同名的 ZIP，失败时不要把旧文件当成本轮产物。重新打包后请重新核对摘要。
 
 **接收者**在 macOS 14 或更新版本上使用同一份 ZIP，无需编译。先向构建者独立核对来源和 SHA-256。以下命令在存放 ZIP 的目录运行。
 
 ```bash
-shasum -a 256 "CodexTeam-Pair-63.zip"
+shasum -a 256 "CodexTeam-Pair-64.zip"
 ```
 
-确认来源和摘要后，解压到空文件夹。进入解压出的 `CodexTeam-Pair-63` 目录，核对程序签名与版本。
+确认来源和摘要后，解压到空文件夹。进入解压出的 `CodexTeam-Pair-64` 目录，核对程序签名与版本。
 
 ```bash
 codesign --verify --strict --all-architectures ./CodexTeamPair &&
   ./CodexTeamPair --version
 ```
 
-预期输出 `CodexTeamPair 0.9.0-alpha.31 63`。验收程序只有本机临时签名，不能凭签名确认来源。遇到系统拦截、摘要不同、脚本缺失或程序版本不符时停止。按[多人分工验收](验收方案.md#多人分工验收)或[双机步骤](验收方案.md#在两台-mac-使用验收包)运行相应入口。现场保存各端的脱敏记录，不要转发验收码、截图或终端日志。
+预期输出 `CodexTeamPair 0.9.0-alpha.32 64`。验收程序只有本机临时签名，不能凭签名确认来源。遇到系统拦截、摘要不同、脚本缺失或程序版本不符时停止。按[多人分工验收](验收方案.md#多人分工验收)或[双机步骤](验收方案.md#在两台-mac-使用验收包)运行相应入口。现场保存各端的脱敏记录，不要转发验收码、截图或终端日志。
 
 ## 保存本轮验收记录
 
@@ -174,7 +176,7 @@ codesign --verify --strict --all-architectures ./CodexTeamPair &&
 
 协调者在主窗口点「任务分工」。成员 1 沿用主连接，成员 2–4 各自点「连接设置」与同事配对。接单人用自己的主窗口。在绑定可信主题后，点成员编号旁的铅笔可设置最多 20 个字符的本机备注。留空保存可清除。备注跟随本机保存的可信设备，对端不可见。更换设备后需重新设置。建议先用测试主题演练。
 
-1. 按下方步骤分别保存设备信任，断开原邀请并重新建立可信连接。每对设备各用一份邀请，不复用邀请。分别绑定同一项目与主题，例如 `CodexTeam / release-63`。接单人在自己的主连接上开启「新开发单」。
+1. 按下方步骤分别保存设备信任，断开原邀请并重新建立可信连接。每对设备各用一份邀请，不复用邀请。分别绑定同一项目与主题，例如 `CodexTeam / release-64`。接单人在自己的主连接上开启「新开发单」。
 2. 点「新建父任务」，填写只留在协调者本机的名称、项目和主题。可从菜单切换父任务。协调者点目标成员旁的「分派…」，单独写上游仓库、开发目标和验收要求，核对成员编号后发送。前后端各写一张单，避免在正文中写入无关信息。
 3. 接单人按普通开发单流程批准、领取、回报进度和交付。协调者在对应成员的「开发单」中处理澄清、评审、验收和关闭。送达不确定时先刷新，再按原 ID 重试。不要重新分派同一工作。
 4. 进度按已收到验收回执的子任务数汇总。待验收、待同步、拒绝、取消和阻塞均不计入已验收，关闭失败单也不会增加进度。断线时显示上次记录，隐去原单正文和仓库。其余成员可继续工作。恢复原可信主题后再处理原单，写到一半的分派表单须重新打开。
@@ -219,7 +221,7 @@ codesign --verify --strict --all-architectures ./CodexTeamPair &&
 
 ## 核对运行版本
 
-多人联调请使用 v0.9.0-alpha.31 构建 63。配对后可在窗口标题下核对本机和对端的运行版本、构建号与共同能力。旧端未报告版本时显示「未知」，仍按握手中双方声明的能力协作。版本仅供排查，不能证明设备身份。断开后会清除对端信息。
+多人联调请使用 v0.9.0-alpha.32 构建 64。配对后可在窗口标题下核对本机和对端的运行版本、构建号与共同能力。旧端未报告版本时显示「未知」，仍按握手中双方声明的能力协作。版本仅供排查，不能证明设备身份。断开后会清除对端信息。
 
 **核对本机的两个进程。** 请在要核对的 Codex 会话中调用一次只读工具 `connection_status`。本机应用需已启动，无需配对或绑定主题。工具不访问项目、主题或模型。
 
@@ -312,7 +314,7 @@ python3 -B Tests/compare_inbox.py compare-many 2 \
 
 ## 核对成员连接
 
-请双方使用构建 63，确认可信设备、项目和主题。发起方为 A，收到轮次的一方为 B，与谁发单无关。协调者应逐个核对成员，每人使用独立轮次。
+请双方使用构建 64，确认可信设备、项目和主题。发起方为 A，收到轮次的一方为 B，与谁发单无关。协调者应逐个核对成员，每人使用独立轮次。
 
 1. **A 发起核对。** 在主窗口点「开发单」→「导出核对清单…」，选择「A · 发起核对」。要核对成员 2–4，请在「任务分工」找到对应成员，从「开发单」进入导出面板，这里只提供 A 端导出。确认成员、项目、主题和总单数。范围包括该连接当前主题的**全部开发单**，即使属于其他父任务、已关闭或被筛选隐藏。
 2. **A 提供轮次。** 点「选择文件夹…」保存到本机新文件夹，点「复制轮次」，私下将 UUID 发给 B。点「在访达中显示」找到 `CodexTeam-A-…json`。双方在关闭各自的导出面板前，请保留「核对码 · 本机单号前缀」对照表，仅供本机查找。
@@ -331,7 +333,7 @@ python3 -B Tests/compare_inbox.py compare "/本轮目录/CodexTeam-A-实际编�
 
 ## 离线对照两端收件箱
 
-以下脚本供有源码的用户在获准的项目中复验，可与应用导出的清单混用。两端应用、MCP 和脚本都使用构建 48 或更新版本，在**主连接**上建立可信连接并绑定同一项目和主题。构建 47 的旧文件只记录状态，请双方重新导出。双方在各自的源码目录运行下面的命令。将示例中的 `CodexTeam inbox-63` 换成实际的项目 ID 和主题 ID。
+以下脚本供有源码的用户在获准的项目中复验，可与应用导出的清单混用。两端应用、MCP 和脚本都使用构建 48 或更新版本，在**主连接**上建立可信连接并绑定同一项目和主题。构建 47 的旧文件只记录状态，请双方重新导出。双方在各自的源码目录运行下面的命令。将示例中的 `CodexTeam inbox-64` 换成实际的项目 ID 和主题 ID。
 
 1. 约定一人为 A，另一人为 B，与谁发单无关。A 生成本轮编号，把终端显示的 UUID 私下发给 B。不要使用邀请码或设备密钥。
 
@@ -339,7 +341,7 @@ python3 -B Tests/compare_inbox.py compare "/本轮目录/CodexTeam-A-实际编�
 inbox_dir="$(mktemp -d "$HOME/Downloads/CodexTeam.XXXXXXXX")" &&
   round_id="$(uuidgen)" &&
   printf '%s\n' "$inbox_dir" "$round_id" &&
-  python3 -B Tests/compare_inbox.py export CodexTeam inbox-63 A "$round_id" "$inbox_dir/A.json"
+  python3 -B Tests/compare_inbox.py export CodexTeam inbox-64 A "$round_id" "$inbox_dir/A.json"
 ```
 
 2. B 将第一行引号里的文字换成收到的 UUID，用同一轮编号导出。
@@ -348,7 +350,7 @@ inbox_dir="$(mktemp -d "$HOME/Downloads/CodexTeam.XXXXXXXX")" &&
 round_id="换成收到的 UUID"
 inbox_dir="$(mktemp -d "$HOME/Downloads/CodexTeam.XXXXXXXX")" &&
   printf '%s\n' "$inbox_dir" &&
-  python3 -B Tests/compare_inbox.py export CodexTeam inbox-63 B "$round_id" "$inbox_dir/B.json"
+  python3 -B Tests/compare_inbox.py export CodexTeam inbox-64 B "$round_id" "$inbox_dir/B.json"
 ```
 
 3. 两端各自保留终端中的「核对码 · 本机单号前缀」对照表，只在获准范围内交换生成的 JSON。第一行输出是本轮在「下载」中新建的文件夹。把对方的 JSON 放入该文件夹后，在原终端中运行以下命令。导出不会覆盖现有文件。
@@ -462,7 +464,7 @@ python3 -B Tests/compare_inbox.py compare "$inbox_dir/A.json" "$inbox_dir/B.json
 1. 在「开发单」或「任务分工」填写目标仓库，例如 `codeup:demo/product/mobile`。事先约定作者、来源仓库和分支、目标分支与验收条件。GitHub 仍使用 `owner/repo`。
 2. 接单人核对项目与权限，点「批准领取」后在本人授权的项目会话中手动领取。`dev_claim` 使用原单完整仓库标识，包含 `codeup:`。应用不自动唤醒 Codeup 项目。
 3. 在独立分支开发和测试。经本人另行授权后，用本人权限推送并创建 MR，在描述中写入完整 taskId。核实后调用 `dev_report`，沿用字段 `prURL`，例如 `https://codeup.aliyun.com/demo/product/mobile/change/12`。同时传入最新源提交的 40 位 `headSHA` 和实际运行的测试摘要 `tests`。
-4. 发单人用自己的 Codeup 账号打开 MR，独立核对任务、作者、来源和目标仓库及分支、开放状态、最新源提交、差异、测试和 CI。如需修改，在原单提出评审。接单人在同一 MR 更新后回传新 SHA 和测试。验收时从 Codeup 重新核对并粘贴最新源提交，确认审查结果后点「确认人工验收」。任何信息不符或权限不足时暂停验收。
+4. 发单人用自己的 Codeup 账号打开 MR，独立核对任务、作者、来源和目标仓库及分支、开放状态、最新源提交、差异、测试和 CI。如需修改，在原单提出评审。接单人在同一 MR 更新后回传新 SHA 和测试。打开「验收 MR」，检查目标仓库、该仓库内的 MR 编号、任务 UUID、修复次数和当前源提交。验收前从 Codeup 重新复制 40 位源提交，粘贴到核对框，确认审查结果后点「确认人工验收」。任何信息不符或权限不足时暂停验收。
 
 仓库路径可包含代码组。[云效组织标识](https://help.aliyun.com/zh/yunxiao/user-guide/enterprise-identification-name-setting)和仓库路径必须与[合并请求详情链接](https://help.aliyun.com/zh/yunxiao/developer-reference/getchangerequestbybizid)逐字匹配，应用不转换组织 ID 与别名。本版支持的仓库标识含前缀最多 512 字节，每段以英文字母或数字开头，其余可含英文、数字、点、下划线和连字符。省略 `.git`。链接仅接受上述 HTTPS 形式和无前导零的正整数编号，不附查询参数或片段。
 
@@ -472,12 +474,15 @@ python3 -B Tests/compare_inbox.py compare "$inbox_dir/A.json" "$inbox_dir/B.json
 
 源码中的 `verify_mr.py` 供发单人在自己的 Mac 上按需运行。只支持[云效中心版接入点](https://help.aliyun.com/zh/yunxiao/developer-reference/service-access-point-domain)。请从可信的项目副本运行，事先从项目管理员或本人的平台页面确认组织 ID、作者用户 ID、来源和目标仓库的数字 ID、分支以及开发单 UUID。下例中的仓库、编号和分支仅供说明。
 
+在发单端的「验收 MR」窗口点「复制核对参数」，可用复制的整行替换示例的最后一行。先在本机文本编辑器核对内容，每个选项只保留一次。复制内容只有原单中的 `--task`、`--upstream`、`--url` 和 `--sha`，包含项目与任务信息，请勿公开。组织、作者、两个仓库的数字 ID 和分支仍由本人独立确认。MR 编号取自链接末尾，不能用作仓库 ID。
+
+连接、主题或原单变化后请重新打开窗口。剪贴板里的旧文本不会自动更新。收到修复后重新复制参数，并再次核对 Codeup 上的最新提交。验收输入框应使用从平台独立获取的提交号。若命令中有重复选项，即使两次的值相同，脚本也会在请求令牌前停止。请检查本轮约定并删掉多余选项。
+
 ```sh
 python3 -I -B verify_mr.py \
-  --organization "$ORG_ID" --author-id "$AUTHOR_ID" --task "$TASK_ID" \
-  --upstream codeup:demo/product/mobile --target-id 73 --base main \
-  --source-id 42 --source-branch feature/ui --sha "$HEAD_SHA" \
-  --url https://codeup.aliyun.com/demo/product/mobile/change/12
+  --organization "$ORG_ID" --author-id "$AUTHOR_ID" --target-id 73 --base main \
+  --source-id 42 --source-branch feature/ui \
+  --task "$TASK_ID" --upstream codeup:demo/product/mobile --url https://codeup.aliyun.com/demo/product/mobile/change/12 --sha "$HEAD_SHA"
 ```
 
 按终端的不回显提示输入本人获准使用的只读个人令牌。需要读取相关仓库的分支、合并请求及其版本和 CI。令牌不要放进命令行、环境变量或聊天。脚本只向固定主机 `openapi-rdc.aliyuncs.com` 发 GET 请求，不跟随跳转，不保存令牌或接口响应，不执行仓库代码。
@@ -692,7 +697,7 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 
 ## 备份与恢复历史库
 
-**先用测试数据演练。** 运行 `./build.sh` 前将旧版完整应用保存在其他位置，避免构建时被替换。用下方命令指定自己核实过的旧版应用。演练会实际启动新旧版的本机回环进程，在临时目录创建两端的开发单与评审，核对备份、升级、异常拦截和分别恢复的结果。退出时移除临时目录。构建 29 和 62 到 63 已通过普通邀请的单机演练，可信补发由 `--test-restore` 单独验证。
+**先用测试数据演练。** 运行 `./build.sh` 前将旧版完整应用保存在其他位置，避免构建时被替换。用下方命令指定自己核实过的旧版应用。演练会实际启动新旧版的本机回环进程，在临时目录创建两端的开发单与评审，核对备份、升级、异常拦截和分别恢复的结果。退出时移除临时目录。构建 29 和 63 到 64 已通过普通邀请的单机演练，可信补发由 `--test-restore` 单独验证。
 
 ```bash
 ./build.sh

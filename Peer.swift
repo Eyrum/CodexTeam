@@ -1316,6 +1316,12 @@ extension Peer {
               supports(item), try job(item.id) == item else { throw Problem("连接、主题或原单已变化，请重新核对") }
     }
 
+    func codeupReviewArguments(_ item: DevJob, binding: UUID) throws -> String {
+        try validateDecision(item,binding:binding)
+        guard let review = CodeupReview(item) else { throw Problem("请核对待验收的 Codeup 原单") }
+        return review.arguments
+    }
+
     @discardableResult
     func clarify(_ action: String, job item: DevJob, binding: UUID, questionId: UUID, text: String) throws -> DevJob {
         try validateDecision(item,binding:binding)

@@ -15,6 +15,24 @@ extension InviteLoopback {
         let worker = try incoming.changing("approve").changing("dev_claim",fields)
         let result = try worker.changing("dev_report",report)
         let mirrored = try order.mirroring(result,supportsLifecycle:true,supportsCodeup:true)
+        let expected = "--task \(id.uuidString) --upstream \(repository) --url \(url) --sha "
+        guard let initial = CodeupReview(mirrored), initial.localID == 12, initial.fixes == 0,
+              initial.arguments == expected + sha, CodeupReview(order) == nil, CodeupReview(result) == nil,
+              CodeupReview(try mirrored.applying(.accept)) == nil else { throw Problem("MR 核对参数错误") }
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        guard var stored = try JSONSerialization.jsonObject(with:encoder.encode(mirrored)) as? [String:Any] else {
+            throw Problem("无法读取模拟交付")
+        }
+        func details(_ field: String, _ value: String) throws -> CodeupReview? {
+            var copy = stored
+            copy[field] = value
+            return CodeupReview(try decoder.decode(DevJob.self,from:JSONSerialization.data(withJSONObject:copy)))
+        }
+        stored["tests"] = "private --task ignored"
+        stored["text"] = "private --base ignored"
+        guard try details("headSHA",sha.uppercased()) == initial,
+              try details("headSHA",sha + " --base ignored") == nil,
+              try details("repository",repository + " --url ignored") == nil else { throw Problem("MR 参数字段未隔离") }
         precondition(CodeupRepository(repository)?.localID(url) == 12)
         precondition(CodeupRepository("codeup:demo/App_1.0") != nil && !DevJob.validRepository(repository))
         precondition(mirrored.matchesManualReview(sha.uppercased()) && !mirrored.matchesManualReview(fix))
@@ -41,10 +59,16 @@ extension InviteLoopback {
             var changed = report
             changed["prURL"] = bad
             precondition((try? worker.changing("dev_report",changed)) == nil)
+            guard try details("prURL",bad) == nil else { throw Problem("异常 MR 链接生成了核对参数") }
         }
-        let github = try DevJob(request:["repository":"demo/mobile","text":"PR"]).received()
+        let gh = try DevJob(request:["repository":"demo/mobile","text":"PR"])
+        let github = try gh.received()
             .changing("approve").changing("dev_claim",["repository":"demo/mobile"])
         precondition((try? github.changing("dev_report",report)) == nil)
+        let ghDelivery = try github.changing("dev_report",["prURL":"https://github.com/demo/mobile/pull/12","headSHA":sha,"tests":"ok"])
+        guard try CodeupReview(gh.mirroring(ghDelivery,supportsLifecycle:true)) == nil else {
+            throw Problem("GitHub 单据生成了 Codeup 参数")
+        }
         print("PASS Codeup identity: nested target, strict URL and local ID, manual SHA, GitHub isolation")
 
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
@@ -117,22 +141,40 @@ extension InviteLoopback {
         try await settle()
         try await call(a,"dev_status",fields)
         precondition(a.jobs == [mirrored] && b.jobs == [result])
+        let binding = a.lifecycleBinding!
+        guard try a.codeupReviewArguments(mirrored,binding:binding) == initial.arguments,
+              (try? b.codeupReviewArguments(result,binding:b.lifecycleBinding!)) == nil else {
+            throw Problem("MR 参数方向错误")
+        }
         let reviewId = UUID().uuidString
         let review = ["taskId":id.uuidString,"reviewId":reviewId,"reviewedSHA":sha,"text":"retest"]
         try await call(a,"dev_request_changes",review)
         try await settle()
         precondition(!a.jobs[0].permits(.accept))
+        precondition(CodeupReview(a.jobs[0]) == nil && (try? a.codeupReviewArguments(mirrored,binding:binding)) == nil)
         try await call(b,"dev_respond_review",review.merging(["headSHA":fix,"tests":"retested"]) { value,_ in value })
         try await settle()
         guard let current = a.jobs.first, current.prURL == url, current.originalDelivery?.headSHA == sha,
               !current.matchesManualReview(sha), current.matchesManualReview(fix) else { throw Problem("MR 修复记录不符") }
         let old = a.lifecycleBinding!
+        guard let revised = CodeupReview(current), revised.fixes == 1, revised.arguments == expected + fix,
+              try a.codeupReviewArguments(current,binding:old) == revised.arguments,
+              (try? a.codeupReviewArguments(mirrored,binding:old)) == nil,
+              (try? a.confirmLifecycle(.accept,job:mirrored,binding:old)) == nil else {
+            throw Problem("MR 修复后仍可使用旧交付")
+        }
         try await connect()
+        guard (try? a.codeupReviewArguments(current,binding:old)) == nil,
+              try a.codeupReviewArguments(current,binding:a.lifecycleBinding!) == revised.arguments else {
+            throw Problem("MR 核对参数未隔离旧连接")
+        }
         precondition((try? a.confirmLifecycle(.accept,job:current,binding:old)) == nil)
         try a.confirmLifecycle(.accept,job:current,binding:a.lifecycleBinding!)
         try await settle()
         try a.confirmLifecycle(.close,job:a.jobs[0],binding:a.lifecycleBinding!)
         try await settle()
+        precondition((try? a.codeupReviewArguments(current,binding:a.lifecycleBinding!)) == nil)
+        print("PASS Codeup review arguments · target, local ID, full task, current head, stale delivery and binding")
         for peer in [a,b] {
             precondition(peer.jobs.count == 1 && peer.jobs[0].accepted == true && peer.jobs[0].closed == true)
             precondition(peer.jobs[0].prURL == url && peer.jobs[0].headSHA == fix)

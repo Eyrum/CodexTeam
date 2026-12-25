@@ -152,6 +152,7 @@ struct PRAcceptancePanel: View {
     @State private var manualGitHub = false
     private var manual: Bool { job.isCodeup || manualGitHub }
     @State private var manualSHA = ""
+    @State private var copiedArguments = false
     @State private var review = GitHubPR.Review()
     private var checked: GitHubPR.Checked? { review.checked }
     @State private var operation: Task<Void,Never>?
@@ -167,7 +168,20 @@ struct PRAcceptancePanel: View {
     }
 
     private var manualMatch: Bool {
-        job.matchesManualReview(manualSHA)
+        (!job.isCodeup || CodeupReview(job) != nil) && job.matchesManualReview(manualSHA)
+    }
+
+    private func copyCodeupArguments() {
+        copiedArguments = false
+        guard !stale else { return }
+        do {
+            let text = try peer.codeupReviewArguments(job,binding:binding)
+            let board = NSPasteboard.general
+            board.clearContents()
+            guard board.setString(text,forType:.string) else { throw Problem("无法复制核对参数，请重试") }
+            copiedArguments = true
+            error = ""
+        } catch { self.error = error.localizedDescription }
     }
 
     private var acknowledgement: String {
@@ -236,10 +250,43 @@ struct PRAcceptancePanel: View {
             }
     }
 
+    private func codeupDetails(_ mr: CodeupReview) -> some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text(verbatim:"Codeup MR · \(mr.localID)").font(.headline)
+                Text(mr.fixes == 0 ? "首次交付" : "已修复 \(mr.fixes) 次").foregroundStyle(.secondary)
+                Spacer()
+                Button(copiedArguments ? "已复制 · 再次复制" : "复制核对参数",action:copyCodeupArguments)
+                    .disabled(stale)
+                    .help("复制 verify_mr.py 的 --task、--upstream、--url 和 --sha 参数。含仓库、链接和单号，请勿公开。")
+            }
+            Grid(alignment:.leading,horizontalSpacing:12,verticalSpacing:5) {
+                GridRow {
+                    Text("目标仓库")
+                    Text(verbatim:mr.upstream).fixedSize(horizontal:false,vertical:true)
+                }
+                GridRow {
+                    Text("任务编号")
+                    Text(verbatim:mr.task.uuidString)
+                }
+                GridRow {
+                    Text("当前源提交")
+                    Text(verbatim:mr.sha)
+                }
+            }.font(.callout.monospaced())
+            Text(verbatim:mr.url).font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).help(mr.url)
+        }
+    }
+
     private var details: some View {
         VStack(alignment:.leading,spacing:6) {
-            Text(verbatim:job.prURL ?? "").fontWeight(.medium)
-            Text(verbatim:"交付  " + (job.headSHA ?? "")).font(.callout.monospaced())
+            if let mr = CodeupReview(job) {
+                codeupDetails(mr)
+            } else {
+                Text(verbatim:job.prURL ?? "").fontWeight(.medium)
+                Text(verbatim:"交付  " + (job.headSHA ?? "")).font(.callout.monospaced())
+            }
             Text(verbatim:"回报测试　" + (job.tests ?? "")).lineLimit(2)
             DisclosureGroup("查看完整需求、测试与评审记录") {
                 ScrollView {
@@ -256,10 +303,10 @@ struct PRAcceptancePanel: View {
     @ViewBuilder private var verification: some View {
         if manual {
             Text(job.isCodeup
-                 ? "请在 Codeup 核对 MR 状态、任务编号、作者、来源和目标仓库、分支、最新源提交与 CI。可另用源码中的 verify_mr.py 只读复核。应用不访问 Codeup。"
+                 ? "请在 Codeup 核对 MR 状态、任务编号、作者、仓库、分支、最新源提交与 CI。复制的参数仅供 verify_mr.py 只读复核。应用不访问 Codeup。"
                  : "应用不会访问 GitHub。请独立确认 PR 开放且非草稿，核对任务编号、仓库、作者、来源 fork 与目标分支。")
                 .fixedSize(horizontal:false,vertical:true)
-            TextField("粘贴刚从 \(job.provider) 核对的完整 head SHA",text:$manualSHA)
+            TextField(job.isCodeup ? "从 Codeup 复制最新源提交的 40 位 SHA" : "粘贴刚从 GitHub 核对的完整 head SHA",text:$manualSHA)
                 .onChange(of:manualSHA) { reset() }
             if !manualSHA.isEmpty && !manualMatch {
                 Text("提交与原单不符，请重新核对。").foregroundStyle(.orange)
@@ -304,7 +351,7 @@ struct PRAcceptancePanel: View {
         let ready = manual ? manualMatch : checked?.ci.state.allowsReview == true
         return VStack(alignment:.leading,spacing:12) {
             Text("验收 \(job.deliveryName)").font(.title2.bold())
-            Text(verbatim:topic.projectId + " / " + topic.conversationId + " · " + job.id.uuidString)
+            Text(verbatim:topic.projectId + " / " + topic.conversationId + (job.isCodeup ? "" : " · " + job.id.uuidString))
                 .font(.caption).foregroundStyle(.secondary)
             details
             VStack(alignment:.leading,spacing:10) {
@@ -347,6 +394,7 @@ struct PRAcceptancePanel: View {
                 guard invalid else { return }
                 operation?.cancel()
                 reset()
+                copiedArguments = false
                 manualSHA = ""
             }
             .onDisappear {

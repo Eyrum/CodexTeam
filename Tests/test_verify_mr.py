@@ -255,8 +255,26 @@ class TestCodeup(unittest.TestCase):
         with patch("verify_mr.getpass.getpass") as prompt, redirect_stderr(io.StringIO()):
             for key, value in invalid:
                 with self.subTest(key=key, value=value):
-                    self.assertEqual(mr.main(self.argv + [key, value]), 1)
+                    argv = self.argv.copy()
+                    argv[argv.index(key) + 1] = value
+                    self.assertEqual(mr.main(argv), 1)
             prompt.assert_not_called()
+
+    def test_repeated_options_rejected_before_prompt(self):
+        argv = self.argv + ["--base-sha", "c"*40, "--checks-in", "target"]
+        repeated = [[key, value] for key, value in zip(argv[::2], argv[1::2])]
+        repeated += [["--sha=" + "b"*40], ["--base-sha", "d"*40], ["--checks-in", "source"],
+                     ["--target-id=42"], ["--task", "private-value"]]
+        with patch("verify_mr.getpass.getpass") as prompt, patch("verify_mr.read_json") as read:
+            for extra in repeated:
+                key = extra[0].split("=")[0]
+                with self.subTest(key=key), redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(mr.main(argv + extra), 1)
+                    self.assertIn(key + " 重复", error.getvalue())
+                    for value in (self.task, self.url, "b"*40, "private-value"):
+                        self.assertNotIn(value, error.getvalue())
+            prompt.assert_not_called()
+            read.assert_not_called()
 
     def test_mr_identity_and_status(self):
         for field, wrong in [

@@ -34,14 +34,23 @@ def sha(value):
     return value.lower()
 
 
+class StoreOnce(argparse.Action):
+    """A pasted delivery must never override a previous expectation."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        require(getattr(namespace, self.dest) is None,
+                f"{self.option_strings[0]} 重复，请核对本轮参数并只保留一份")
+        setattr(namespace, self.dest, values)
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(description="只读核对云效中心版 Codeup MR 与当前版本的 CI")
     for key in ("organization", "upstream", "url", "author-id", "source-branch", "base", "task", "sha"):
-        parser.add_argument("--" + key, required=True)
+        parser.add_argument("--" + key, required=True, action=StoreOnce)
     for key in ("source-id", "target-id"):
-        parser.add_argument("--" + key, required=True, type=int)
-    parser.add_argument("--base-sha", help="复核时填首次读取的目标分支提交")
-    parser.add_argument("--checks-in", choices=("source", "target"),
+        parser.add_argument("--" + key, required=True, type=int, action=StoreOnce)
+    parser.add_argument("--base-sha", action=StoreOnce, help="复核时填首次读取的目标分支提交")
+    parser.add_argument("--checks-in", choices=("source", "target"), action=StoreOnce,
                         help="额外核对来源库或目标库中该源提交的全部可见 Check Run")
     args = parser.parse_args(argv)
     require(identifier(args.organization) and identifier(args.author_id)

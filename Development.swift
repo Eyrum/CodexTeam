@@ -91,6 +91,35 @@ struct CodeupRepository: Equatable, Sendable {
     }
 }
 
+// Expected values from the order, not an observation of the platform.
+// Keep the author's identity, branches and numeric repository IDs independent.
+struct CodeupReview: Equatable, Sendable {
+    let task: UUID
+    let upstream: String
+    let localID: Int
+    let url: String
+    let sha: String
+    let fixes: Int
+
+    init?(_ job: DevJob) {
+        guard job.state == .submitted, job.permits(.accept), job.validStoredReview,
+              let repo = CodeupRepository(job.repository), let url = job.prURL, let localID = repo.localID(url),
+              let head = job.headSHA, DevJob.validSHA(head) else { return nil }
+        task = job.id
+        upstream = job.repository
+        self.localID = localID
+        self.url = url
+        sha = head.lowercased()
+        fixes = job.prReplies?.compactMap(\.delivery).count ?? 0
+    }
+
+    // Only canonical ASCII fields validated above. Never include free text,
+    // a command, a token, or options supplied by the other participant.
+    var arguments: String {
+        "--task \(task.uuidString) --upstream \(upstream) --url \(url) --sha \(sha)"
+    }
+}
+
 struct DevJob: Codable, Identifiable, Equatable, Sendable {
     enum State: String, Codable, Sendable {
         case sending, pending, approved, claimed, rejected, submitted, blocked, completed, cancelled
