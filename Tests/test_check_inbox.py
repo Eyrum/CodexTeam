@@ -27,6 +27,19 @@ class TestInboxCheck(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "主题绑定"):
                 self.audit(self.sync, dict(self.sync, **changed))
 
+    def test_mcp_version_is_local_to_this_query(self):
+        self.status.update(local=dict(version="0.9.0", build="53"), remote=dict(version="0.8.0", build="32"))
+        missing = self.audit(self.sync, self.sync)
+        self.assertIn("本次脚本 MCP 未知 未知 版本信息不全", missing)
+        self.status["mcp"] = dict(version="0.9.0", build="53", state="matched")
+        matched = self.audit(self.sync, self.sync)
+        self.assertIn("本次脚本 MCP 0.9.0 53 与本机应用一致", matched)
+        self.assertIn("对端 0.8.0 32", matched)
+        self.status["mcp"].update(build="54", state="different", hint="private")
+        changed = self.audit(self.sync, self.sync)
+        self.assertIn("本次脚本 MCP 0.9.0 54 与本机应用不同", changed)
+        self.assertNotIn("private", changed)
+
     def test_scope_states_and_legacy_do_not_claim_acceptance(self):
         for state, label in (("ready","双方已绑定"), ("waiting","等待对方"),
                              ("invitation","普通邀请"), ("unsupported","未协商"), (None,"旧版")):

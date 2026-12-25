@@ -98,6 +98,10 @@ def check(project, conversation):
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start[side]
         print(label, info.get("version", "未知"), info.get("build", "未知"))
+    tool = start.get("mcp", {})
+    comparison = {"matched": "与本机应用一致", "different": "与本机应用不同，请检查 MCP 路径并重启 Codex"}
+    print("本次脚本 MCP", tool.get("version", "未知"), tool.get("build", "未知"),
+          comparison.get(tool.get("state"), "版本信息不全，请核对本机应用与 MCP 配置"))
     print("可信连接" if start["trusted"] else "普通邀请")
     print(summary)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")

@@ -423,6 +423,16 @@ struct Dashboard: View {
                 Spacer()
                 Text(peer.busy ? "正在处理接到的任务…" : "本次启动合计剩余 \(peer.sessionRemaining) 次")
             }.foregroundStyle(.secondary)
+            if let query = peer.lastMCPQuery {
+                HStack(spacing:6) {
+                    Text("上次查询")
+                    Text(query.time, style:.time)
+                    Text("· MCP \(query.check.tool.label)")
+                    Text(query.check.hint ?? "与本机应用一致")
+                        .foregroundStyle(query.check.hint == nil ? Color.secondary : Color.orange)
+                }.font(.caption).textSelection(.enabled)
+                    .help("仅显示本次启动后最后一次 connection_status 查询。脚本也可发起查询，无法据此确认其他会话的版本。")
+            }
             HStack(spacing: 10) {
                 Image(systemName: peer.healthy == nil ? "circle.dashed" : peer.healthy == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(peer.healthy == nil ? Color.secondary : peer.healthy == true ? .green : .orange)

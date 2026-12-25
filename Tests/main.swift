@@ -85,3 +85,27 @@ try testClarifications()
 try testPRReviews()
 try testTeamReceipts()
 try testPairReceipts()
+
+func testMCPVersionCheck() throws {
+    func check(_ version: String?, _ build: String?, _ state: String) throws {
+        var local = [String:String]()
+        local["version"] = version
+        local["build"] = build
+        let raw = try JSONSerialization.data(withJSONObject:["local":local, "mcp":["version":"ignored"]])
+        let annotated = try MCPVersionCheck.annotate(String(decoding:raw,as:UTF8.self))
+        let status = try JSONSerialization.jsonObject(with:Data(annotated.utf8)) as? [String:[String:String]]
+        precondition(status?["local"] == local)
+        let info = status?["mcp"]
+        precondition(info?["version"] == AppVersion.version && info?["build"] == AppVersion.build)
+        precondition(info?["state"] == state && (info?["hint"] == nil) == (state == "matched"))
+    }
+    try check(AppVersion.version,AppVersion.build,"matched")
+    try check("0.9.0-alpha.1",AppVersion.build,"different")
+    try check(AppVersion.version,"2","different")
+    try check(nil,AppVersion.build,"unknown")
+    try check(AppVersion.version,"0","unknown")
+    try check("0.9.0-alpha.1\n","2","unknown")
+    precondition((try? MCPVersionCheck.annotate("{}")) == nil)
+    print("PASS MCP versions · tool identity, application version, build and unknown fields")
+}
+try testMCPVersionCheck()

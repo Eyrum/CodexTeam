@@ -1,5 +1,44 @@
 import Foundation
 
+// This compares two local processes. The remote Mac and its capabilities
+// do not participate in the comparison or any authorization decision.
+struct MCPVersionCheck {
+    enum State: String { case matched, different, unknown }
+    let tool: RuntimeInfo
+    let state: State
+
+    init(tool: RuntimeInfo, app: RuntimeInfo) {
+        self.tool = tool
+        guard let version = tool.version, let build = tool.build,
+              let appVersion = app.version, let appBuild = app.build else {
+            state = .unknown
+            return
+        }
+        state = version == appVersion && build == appBuild ? .matched : .different
+    }
+
+    var hint: String? {
+        switch state {
+        case .matched: return nil
+        case .different: return "与本机应用版本或构建号不同，请检查 MCP 路径并重启 Codex"
+        case .unknown: return "版本信息不全，请核对本机应用与 MCP 配置"
+        }
+    }
+
+    // Enrich the tool result here so a new MCP process can diagnose an older
+    // running app. The app's original reply stays compatible with old tools.
+    static func annotate(_ text: String) throws -> String {
+        guard var status = try JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
+              let local = status["local"] as? [String:Any] else { throw Problem("本机应用未返回版本信息") }
+        let app = RuntimeInfo(version:local["version"] as? String, build:local["build"] as? String)
+        let check = MCPVersionCheck(tool:.local, app:app)
+        var mcp = ["version":AppVersion.version, "build":AppVersion.build, "state":check.state.rawValue]
+        mcp["hint"] = check.hint
+        status["mcp"] = mcp
+        return String(decoding:try JSONSerialization.data(withJSONObject:status), as:UTF8.self)
+    }
+}
+
 enum Bridge {
     static let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEAM_BOX"] ??
         NSHomeDirectory() + "/Library/Application Support/CodexTeam/Inbox", isDirectory: true)
@@ -32,6 +71,8 @@ enum Bridge {
                 try? JSONEncoder().encode(result).write(to: url(id, "reply"), options: .atomic)
             }
             if msg.kind == "connection_status" {
+                let tool = RuntimeInfo(version:msg.appVersion, build:msg.appBuild)
+                peer.lastMCPQuery = (MCPVersionCheck(tool:tool, app:.local), Date())
                 struct Status: Encodable {
                     let online: Bool
                     let trusted: Bool
@@ -81,7 +122,7 @@ enum Bridge {
         let msg: Packet
         if name == "connection_status" {
             guard fields.isEmpty else { throw Problem("查询连接状态无需参数") }
-            msg = Packet(id:id, kind:name, text:"")
+            msg = Packet(id:id, kind:name, text:"", appVersion:AppVersion.version, appBuild:AppVersion.build)
         } else if let (_,required) = development[name] {
             let allowed = required + ["projectId","conversationId"] + (optionalFields[name] ?? [])
             guard Set(fields.keys).isSubset(of:allowed), required.allSatisfy({ fields[$0] != nil }) else {
@@ -110,8 +151,19 @@ enum Bridge {
         defer { try? FileManager.default.removeItem(at: ask); try? FileManager.default.removeItem(at: reply) }
         try JSONEncoder().encode(msg).write(to: ask, options: .atomic)
         for i in 0..<660 {
-            if let data = try? Data(contentsOf: reply) { return try JSONDecoder().decode(Packet.self, from: data) }
-            if i == 20 && FileManager.default.fileExists(atPath: ask.path) { throw Problem("请启动 Codex Team") }
+            if let data = try? Data(contentsOf: reply) {
+                var result = try JSONDecoder().decode(Packet.self, from:data)
+                if name == "connection_status", result.kind == "ok" {
+                    result.text = try MCPVersionCheck.annotate(result.text)
+                }
+                return result
+            }
+            if i == 20 && FileManager.default.fileExists(atPath: ask.path) {
+                if name == "connection_status" {
+                    throw Problem("MCP \(RuntimeInfo.local.label) · 本机应用未响应，请启动 Codex Team 后重试")
+                }
+                throw Problem("请启动 Codex Team")
+            }
             Thread.sleep(forTimeInterval: 0.2)
         }
         throw Problem("回执超时，请检查本机协作记录")
@@ -150,7 +202,7 @@ enum Bridge {
                             "description":(descriptions[name] ?? "") + "。绑定后须同时传 projectId、conversationId。引用原评审传 reviewId，续接任务传 parentTaskId。仅处理获准共享的文本。"]
                 }
                 tools.append(["name":"connection_status",
-                              "description":"只读本机运行中的 Codex Team 连接状态、双方版本和共同能力。无需配对或绑定主题。",
+                              "description":"只读连接状态、双方应用版本和共同能力。mcp 比较本次工具进程与本机运行中的应用版本及构建号。无需配对或绑定主题。",
                               "inputSchema":["type":"object", "properties":[String:String](), "additionalProperties":false] as [String:Any]])
                 for name in development.keys.sorted() {
                     guard let (description,fields) = development[name] else { continue }

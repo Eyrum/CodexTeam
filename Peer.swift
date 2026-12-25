@@ -39,16 +39,20 @@ struct RuntimeInfo: Encodable, Equatable {
     let capabilities: [String]
 
     init(hello: Packet) {
+        self.init(version:hello.appVersion, build:hello.appBuild, capabilities:hello.capabilities ?? [])
+    }
+
+    init(version: String?, build: String?, capabilities: [String] = []) {
         func validated(_ value: String?, _ pattern: String) -> String? {
             guard let value, value.utf8.count <= 32,
                   value.range(of: pattern, options: .regularExpression) != nil else { return nil }
             return value
         }
-        version = validated(hello.appVersion, #"\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:alpha|beta|rc)\.[0-9]{1,4})?\z"#)
-        build = validated(hello.appBuild, #"\A[1-9][0-9]{0,8}\z"#)
-        let offered = Set(hello.capabilities ?? [])
+        self.version = validated(version, #"\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:alpha|beta|rc)\.[0-9]{1,4})?\z"#)
+        self.build = validated(build, #"\A[1-9][0-9]{0,8}\z"#)
+        let offered = Set(capabilities)
         let stages = ["devSyncV1","devLifecycleV1","devClarificationV1","devHelpV1"]
-        capabilities = Self.supported.filter { name in
+        self.capabilities = Self.supported.filter { name in
             // Delivery and review both depend on lifecycle sync, independently of questions or help.
             let prerequisite = ["devPRReviewV1","codeupMRV1"].contains(name) ? "devLifecycleV1" : name
             if let stage = stages.firstIndex(of:prerequisite) {
@@ -124,6 +128,7 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published var healthy: Bool?
     @Published private(set) var topic: Topic?
     @Published private(set) var remoteInfo: RuntimeInfo?
+    @Published var lastMCPQuery: (check: MCPVersionCheck, time: Date)?
     var supportsHistory: Bool { remoteInfo?.capabilities.contains("sharedHistoryV1") == true }
     @Published private(set) var jobs = [DevJob]()
     var supportsDevelopment: Bool { remoteInfo?.capabilities.contains("developmentV1") == true }

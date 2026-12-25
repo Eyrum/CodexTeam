@@ -101,11 +101,12 @@ with tempfile.TemporaryDirectory() as temp:
             assert not info["isError"]
             return json.loads(info["content"][0]["text"])
         offline = status("a")
-        assert set(offline) == {"local", "online", "trusted"} and not offline["online"] and not offline["trusted"]
+        assert set(offline) == {"local", "online", "trusted", "mcp"} and not offline["online"] and not offline["trusted"]
         bundle = plistlib.loads((Path(app).parents[1]/"Info.plist").read_bytes())
         assert offline["local"]["version"].split("-")[0] == bundle["CFBundleShortVersionString"]
         assert offline["local"]["build"] == bundle["CFBundleVersion"]
         assert offline["local"]["version"] == bundle["CodexTeamVersion"]
+        assert offline["mcp"] == dict(version=bundle["CodexTeamVersion"], build=bundle["CFBundleVersion"], state="matched")
         print("PASS running app", bundle["CodexTeamVersion"], bundle["CFBundleVersion"], flush=True)
         assert call("a", "connection_status", text="invalid")["isError"]
         assert call("a", "dev_sync_status", projectId="fixture", conversationId="login")["isError"]
@@ -119,6 +120,7 @@ with tempfile.TemporaryDirectory() as temp:
         for side in ("a", "b"):
             info = status(side)
             assert info["online"] and not info["trusted"] and info["remote"] == info["local"] == offline["local"]
+            assert info["mcp"] == offline["mcp"]
         assert call('a','team_ask','TEST')['isError']
         b.terminate(); b.wait(); time.sleep(.7)
         assert status("a") == offline
@@ -255,6 +257,7 @@ with tempfile.TemporaryDirectory() as temp:
         audit = sp.check_output([sys.executable,"-B",checker,"fixture","login"],text=True,
                                 cwd=root,env=dict(os.environ,TEAM_BOX=str(root/"b")),timeout=45)
         assert "全部 2 · 待我处理 1 · 待同步 0 · 已关闭 0" in audit and "PASS" in audit
+        assert "本次脚本 MCP" in audit and "与本机应用一致" in audit
         assert "普通邀请，未启用可信补发" in audit and "双机仍需独立核对" in audit
         assert job("b","dev_sync_status")["revision"] not in audit
         assert tid[:8] in audit and tid not in audit and spec["text"] not in audit
@@ -296,6 +299,8 @@ with tempfile.TemporaryDirectory() as temp:
             close_pair()
             a,b=connect("compat",legacy=str(Path(os.environ["TEAM_V070"]).resolve()))
             assert "codeupMRV1" not in status("a")["remote"]["capabilities"]
+            assert status("a")["mcp"] == offline["mcp"]  # Only the remote Mac differs.
+            assert status("b")["mcp"]["state"] == "different"
             assert scoped("a","dev_submit","禁止降级",topic="compat",repository="codeup:demo/group/project")["isError"]
             assert job("a","dev_list",topic="compat")==job("b","dev_list",topic="compat")==[]
             legacy_job = job("a","dev_submit",text="兼容检查",topic="compat",repository="org/project")
@@ -303,6 +308,7 @@ with tempfile.TemporaryDirectory() as temp:
             audit = sp.check_output([sys.executable,"-B",checker,"fixture","compat"],text=True,
                                     cwd=root,env=dict(os.environ,TEAM_BOX=str(root/"b")),timeout=45)
             assert "旧版仅核对本机清单" in audit and "双机仍需独立核对" in audit
+            assert "与本机应用不同" in audit and "MCP 路径" in audit
             assert "双方已绑定" not in audit and legacy_job["taskId"][:8] in audit
             print("PASS legacy inbox · local filters only",flush=True)
             print("PASS legacy 0.7: no Codeup downgrade, GitHub order delivered", flush=True)
