@@ -46,14 +46,49 @@ extension AcceptanceReceipt {
         return record
     }
 
-    static func load(in folder: URL, count: ClosedRange<Int>) throws -> [Self] {
+    static func load(in folder: URL, maximumRoles: Int) throws -> [Self] {
         let manager = FileManager.default
         guard let properties = try? folder.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
               properties.isDirectory == true, properties.isSymbolicLink == false,
               let items = try? manager.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
         else { throw Problem("待验 · 无法读取记录目录") }
         let files = items.filter { $0.pathExtension.lowercased() == "json" }
-        guard count.contains(files.count) else { throw Problem("待验 · 请只放入同一轮每个角色各一份的记录") }
+        guard !files.isEmpty else { throw Problem("待验 · 请放入同一轮的原始 JSON 记录") }
+        // Inspect up to two full sets to diagnose duplicates, without reading an unbounded folder.
+        guard files.count <= 2 * maximumRoles else { throw Problem("待验 · 记录过多，请先按轮次整理") }
         return try files.map(read)
+    }
+
+    // Call only after validating all records and checking their run, mode and team size.
+    // Labels always come from the expected roster, never from filenames or user text.
+    static func requireRoles<Role: Hashable>(_ records: [Self], by role: KeyPath<Self, Role>, expected: [Role],
+                                             label: (Role) -> String) throws {
+        let groups = Dictionary(grouping:records,by:{ $0[keyPath:role] })
+        guard Set(groups.keys).isSubset(of:expected) else { throw Problem("待验 · 记录角色无效") }
+        var missing = [String](), repeated = [String](), conflicting = [String]()
+        for key in expected {
+            guard let copies = groups[key] else {
+                missing.append(label(key))
+                continue
+            }
+            guard copies.count > 1 else { continue }
+            // read() already required each file to match its canonical encoding.
+            if try Set(copies.map { try $0.encoded() }).count == 1 {
+                repeated.append(label(key))
+            } else {
+                conflicting.append(label(key))
+            }
+        }
+        var issues = [String]()
+        if !conflicting.isEmpty {
+            issues.append("「\(conflicting.joined(separator:"、"))」的记录内容不同，请保留全部原件并向原端核实")
+        }
+        if !missing.isEmpty {
+            issues.append("请补交「\(missing.joined(separator:"、"))」的记录")
+        }
+        if !repeated.isEmpty {
+            issues.append("「\(repeated.joined(separator:"、"))」的记录重复，核对目录中每个角色只放一份副本")
+        }
+        if !issues.isEmpty { throw Problem("待验 · " + issues.joined(separator:" · ")) }
     }
 }

@@ -26,12 +26,20 @@ func testTeamReceipts() throws {
     require(report.contains("本机回环") && report.contains("多机待验"),"receipt mode")
     let all = try files.contentsOfDirectory(at:root,includingPropertiesForKeys:nil).sorted { $0.path < $1.path }
     let original = try all.map { try Data(contentsOf:$0) }
-    func reject(_ label: String) {
+    func reject(_ label: String, missing: String? = nil, repeated: String? = nil, conflict: String? = nil) {
         do {
             _ = try TeamReceipt.verify(in:root)
             require(false,label)
         } catch {
-            require(error.localizedDescription.contains("待验") && !error.localizedDescription.contains("private"),label)
+            let message = error.localizedDescription
+            require(message.contains("待验") && !message.contains("private") && !message.contains(root.path)
+                    && !message.contains(id.uuidString) && !jobs.contains { message.contains($0.prefix) },label)
+            require(missing.map { message.contains("请补交「\($0)」的记录") }
+                    ?? !message.contains("请补交"),label + " missing")
+            require(repeated.map { message.contains("「\($0)」的记录重复") }
+                    ?? !message.contains("的记录重复"),label + " repeated")
+            require(conflict.map { message.contains("「\($0)」的记录内容不同") }
+                    ?? !message.contains("的记录内容不同"),label + " conflict")
         }
     }
     func change(_ index: Int, _ from: String, _ to: String) throws {
@@ -64,17 +72,41 @@ func testTeamReceipts() throws {
     try change(1,"\"accepted\":true","\"accepted\":false")
     try change(1,"\"slot\":1","\"slot\":1,\"slot\":1")
     try change(2,"\"slot\":2","\"slot\":2,\"text\":\"private\"")
+    try files.removeItem(at:all[0])
+    reject("missing coordinator",missing:"协调者")
+    try files.removeItem(at:all[1])
+    reject("only second member",missing:"协调者、成员 1")
+    try original[0].write(to:all[0])
+    try original[1].write(to:all[1])
+    for (index,data) in original.enumerated() {
+        try data.write(to:root.appendingPathComponent("private-\(index).json"))
+    }
+    reject("duplicate set",repeated:"协调者、成员 1、成员 2")
+    for index in original.indices {
+        try files.removeItem(at:root.appendingPathComponent("private-\(index).json"))
+    }
     try original[1].write(to:all[2])
-    reject("duplicate member")
+    reject("duplicate member",missing:"成员 2",repeated:"成员 1")
+    let member = String(decoding:original[1],as:UTF8.self)
+    try Data(member.replacingOccurrences(of:"AB012345",with:"EF012345").utf8).write(to:all[2])
+    reject("conflict and missing member",missing:"成员 2",conflict:"成员 1")
+    for invalid in [member.replacingOccurrences(of:id.uuidString,with:UUID().uuidString),
+                    member.replacingOccurrences(of:"local",with:"bonjour"),
+                    member.replacingOccurrences(of:"\"count\":2",with:"\"count\":4"),
+                    member.replacingOccurrences(of:AppVersion.version,with:"private")] {
+        try Data(invalid.utf8).write(to:all[2])
+        reject("unrelated or invalid duplicate")
+    }
     try Data(repeating:65,count:4097).write(to:all[2])
     reject("oversized file")
     try files.removeItem(at:all[2])
-    reject("missing member")
+    reject("missing member",missing:"成员 2")
     require((try? PairReceipt.verify(in:root)) == nil,"two team receipts used as a pair")
     let link = root.appendingPathComponent("private.json")
     let target = root.appendingPathComponent("member.data")
     try original[2].write(to:target)
     try files.createSymbolicLink(at:link,withDestinationURL:target)
     reject("symbolic link")
+    print("PASS team role diagnostics · missing, duplicate, mixed runs, sizes, builds and modes")
     print("PASS team receipts · same-run agreement, roles, handoff, ACKs, exit and redaction")
 }

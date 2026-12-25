@@ -19,16 +19,25 @@ func testPairReceipts() throws {
         return PairReceipt(run:id,mode:"local",role:role,distinctBoots:[1,1],points:points)
     }
     let a = sample("A"), b = sample("B")
-    func reject(_ name: String) {
+    func reject(_ name: String, missing: String? = nil, repeated: String? = nil, conflict: String? = nil) {
         do {
             _ = try PairReceipt.verify(in:root)
             require(false,name)
         } catch {
-            require(error.localizedDescription.contains("待验") && !error.localizedDescription.contains("private"),name)
+            let message = error.localizedDescription
+            require(message.contains("待验") && !message.contains("private") && !message.contains(root.path)
+                    && !message.contains(id.uuidString) && !ids.contains(where:message.contains),name)
+            require(missing.map { message.contains("请补交「\($0)」的记录") }
+                    ?? !message.contains("请补交"),name + " missing")
+            require(repeated.map { message.contains("「\($0)」的记录重复") }
+                    ?? !message.contains("的记录重复"),name + " repeated")
+            require(conflict.map { message.contains("「\($0)」的记录内容不同") }
+                    ?? !message.contains("的记录内容不同"),name + " conflict")
         }
     }
+    reject("empty")
     try a.save(in:root)
-    reject("missing B")
+    reject("missing B",missing:"B 端")
     try b.save(in:root)
     require((try? b.save(in:root)) == nil,"pair overwrite")
     let report = try PairReceipt.verify(in:root)
@@ -62,14 +71,29 @@ func testPairReceipts() throws {
     try change("\"closed\":4","\"closed\":3")
     try change("\"role\":\"B\"","\"role\":\"B\",\"private\":1")
     let host = try Data(contentsOf:first)
+    try files.removeItem(at:first)
+    try original.write(to:second)
+    reject("missing A",missing:"A 端")
+    try host.write(to:first)
     try host.write(to:second)
-    reject("duplicate role")
+    reject("duplicate role",missing:"B 端",repeated:"A 端")
+    try Data(String(decoding:host,as:UTF8.self).replacingOccurrences(of:id.uuidString,with:UUID().uuidString).utf8)
+        .write(to:second)
+    reject("different runs with duplicate role")
     try Data(text.replacingOccurrences(of:"local",with:"lan").utf8).write(to:second)
     try Data(String(decoding:host,as:UTF8.self).replacingOccurrences(of:"local",with:"lan").utf8).write(to:first)
     reject("both relabelled as LAN")
     try host.write(to:first)
     try original.write(to:second)
-    try original.write(to:root.appendingPathComponent("private.json"))
-    reject("extra JSON")
+    let extra = root.appendingPathComponent("private.json")
+    try Data(text.replacingOccurrences(of:"FFABC123",with:"EEABC123").utf8).write(to:extra)
+    reject("conflicting review",conflict:"B 端")
+    try original.write(to:extra)
+    reject("extra JSON",repeated:"B 端")
+    try host.write(to:root.appendingPathComponent("wrong-name-B.JSON"))
+    reject("duplicate set",repeated:"A 端、B 端")
+    try original.write(to:root.appendingPathComponent("fifth.json"))
+    reject("too many records")
+    print("PASS pair role diagnostics · missing, duplicate, mixed runs, empty and excessive input")
     print("PASS pair receipts · 26 checkpoints, reconnect, reversed roles, PR reply, counts and isolation")
 }

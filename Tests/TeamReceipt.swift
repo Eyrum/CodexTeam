@@ -67,12 +67,15 @@ struct TeamReceipt: AcceptanceReceipt {
     }
 
     static func verify(in folder: URL) throws -> String {
-        let records = try load(in:folder,count:3...5).sorted { $0.slot < $1.slot }
-        let host = records[0]
-        guard records.allSatisfy({ $0.run == host.run && $0.count == host.count && $0.mode == host.mode })
+        let records = try load(in:folder,maximumRoles:5).sorted { $0.slot < $1.slot }
+        let first = records[0]
+        guard records.allSatisfy({ $0.run == first.run && $0.count == first.count && $0.mode == first.mode })
         else { throw Problem("待验 · 混用了不同轮次、人数或模式的记录") }
-        guard records.map(\.slot) == Array(0...host.count), let summary = host.summary
-        else { throw Problem("待验 · 缺少角色或角色重复") }
+        try requireRoles(records,by:\.slot,expected:Array(0...first.count)) {
+            $0 == 0 ? "协调者" : "成员 \($0)"
+        }
+        let host = records[0]
+        guard let summary = host.summary else { throw Problem("待验 · 协调者记录缺少汇总") }
         for member in records.dropFirst() {
             guard member.jobs == host.jobs.filter({ $0.member == member.slot })
             else { throw Problem("待验 · 成员 \(member.slot) 与协调者记录不一致") }

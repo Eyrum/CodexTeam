@@ -113,10 +113,12 @@ struct PairReceipt: AcceptanceReceipt {
     }
 
     static func verify(in folder: URL) throws -> String {
-        let records = try load(in:folder,count:2...2).sorted { $0.role < $1.role }
+        let records = try load(in:folder,maximumRoles:2).sorted { $0.role < $1.role }
+        let first = records[0]
+        guard records.allSatisfy({ $0.run == first.run && $0.mode == first.mode })
+        else { throw Problem("待验 · 两端轮次或模式不一致") }
+        try requireRoles(records,by:\.role,expected:["A","B"]) { "\($0) 端" }
         let a = records[0], b = records[1]
-        guard a.role == "A", b.role == "B" else { throw Problem("待验 · 需要 A 和 B 各一份记录") }
-        guard a.run == b.run, a.mode == b.mode else { throw Problem("待验 · 两端轮次或模式不一致") }
         for (left,right) in zip(a.points,b.points) {
             guard left.prefix == right.prefix, left.review == right.review, left.reply == right.reply
             else { throw Problem("待验 · 步骤 \(left.label) 的两端单号或评审编号不一致") }

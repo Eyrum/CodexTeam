@@ -1,3 +1,21 @@
+Codex Team 0.9.0-alpha.26 (58) 离线核对时定位缺交、重复和冲突记录 / 2026-12-25
+
+基线 5a29dfd（PR #64）。用上轮实际演练副本重现缺 B 端、缺成员 3 时只提示数量或角色不符的问题。现在先逐份检查记录，再核对轮次、模式和人数，按预期角色顺序列出缺交、内容相同的重复副本及内容不同的记录。失败时保留原件并提示待验。未修改 JSON 格式、设备间协议、配对、应用历史或接单权限。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. 最终 ZIP 解压后，通过两个 .command 入口的菜单 4 核对 108 组演练副本。双端及 2、3、4 名成员的全部记录子集共 60 组，另有重复 18 组、用一端替代另一端 14 组、超量、损坏、混入其他构建和其他轮次各 4 组。故意更改文件名和顺序后仍按内容识别。仅完整一致的记录通过，其余均返回 1。所有输入字节和修改时间不变。失败提示未包含目录、文件名、轮次编号或单号。
+2. 另构造 B 端和成员 1 各有两份同轮但单号不同的测试副本，均要求保留原件向原端核实。在同一目录同时模拟成员 2 内容冲突、协调者和成员 4 缺交、成员 1 和 3 各重复一次，提示逐项准确，原件不变。另用同一轮完整副本重查成功，仍显示多机待验。
+3. --test-pair-kit 通过。dist/CodexTeam-Pair-58.zip 的 SHA-256 为 1df78e94c633bf2a42d031cd1d4ef9c17cad2c865c694dd84dd7f7adb22a6173。解压程序的 SHA-256 为 a89239fc6d424cacd5effcf23a4d08cd7fde0436a376a8e85a9169021cfee30b。双架构签名、两个中文入口、权限和 --version 均通过。双端轮次 8262DDE1-6AE7-4820-B65B-ADD054E9E5DC，四名成员轮次 80050A59-126B-4CF9-8195-3C13A26D052D，两个入口离线重读同轮记录通过。
+4. 从最终 ZIP 再次解压，双端回环和同机 Bonjour 各 14 步、26 个检查点通过。多人回环 2、3、4 名成员，同机 Bonjour 4 名成员通过。两组四名成员交接 6C3CA141 → 88E383AA → ED89D673 和 8EB80C26 → ACD2B637 → C1CD0493。回执前后 3/4 → 4/4，成员 4 退出后均保留三条连接。
+5. Swift 全量通过，包含 PASS pair role diagnostics、PASS team role diagnostics、两类记录的一致性检查与隐私检查。分工 observe、enforce 各 11 个负例。分工恢复 B5AA530F → C60804A9，接收冲突 B17D1068，重发原决定 1B48AA32，修复交付恢复 GitHub 4E7D87FC、Codeup B9DBD90F，历史评审 307DBF8C、137FC41A。重发专项 B86608A2，历史评审专项 A5BC4E57、6C39BDF8。同机 Bonjour 换端口、主题恢复和主动停止通过。唤醒程序只做类型检查。
+6. Python 3.15.0a5 和 3.9.6 各 69 项单测。两种 Python 分别运行 --test-member-inbox 和 --test-inbox-sync，四对可信连接分别 1、9、1、1 单，34 次 Swift 与脚本离线比较一致。默认 Python 的状态、GitHub 和 Codeup 模拟单为 2245D784、DC1ACBD1、CB58B9B4，系统 Python 对应 FFCEF3B3、CAF813BA、10D5EE0C。bash 和 zsh 各检查 12 段文档命令语法，实跑 5 段包核对和 2 段备份恢复命令。96 处本地链接可定位。
+7. 普通应用及 --test-app-kit 通过。dist/CodexTeam-App-58.zip 的 SHA-256 为 6f1a8bab3640fb9bd2c9e69627d3c300bc92d28518eea67d9ce27ac29bfa931a。解压应用的 arm64 和 x86_64 最低系统版本均为 14.0，双架构严格签名通过。可执行文件 SHA-256 为 2d299d9685e72050a3d85d763b875fc27f27d0598ccf3a561280e6a2d6ec07d3。普通应用和解压版各运行 verify.py 及构建 29 混合回归，四次均通过 PASS inbox race 和 PASS inbox takeover，共 72 次并发调度的状态查询。
+8. Tests/mcp_versions.py 与构建 57 和 29 的双向查询、退出、重开和回退通过。使用解压应用实测 PASS backup lock 和 PASS restore lock。57 → 58 原单 56DBAB66、新单 6029CF77，29 → 58 原单 F4834C56、新单 E733E3F6。均取回原评审回执，拒绝未来版本和损坏副本。回退后 1 单，新版重开后 2 单，待同步均为 1。
+9. ./build.sh --test-pr 只读核对 Eyrum/CodexTeam#64，提交 5a29dfd6deb7c8c1bcba0dd3948ffc44edc4f610，隔离单 A7DE0D47-844C-4C58-851C-7A7D1CA7CE6E。PR reconnect、PASS delivery replay 和 PASS GitHub GET 通过，未找到该提交的可见 CI。
+
+待验
+双机超过 4 份或多人超过 10 份时不推断角色。记录未签名，不能证明设备身份或现场结果。仅在本机 arm64 通过命令行使用临时签名、隔离数据和测试信任，未切换日常安装或调用真实模型。Finder、Intel 实机、分发和钥匙串、物理多机断网与成员退出、现场升级回退、真实 Codeup MR 和 CI、3–5 人实际项目交付仍待验。
+
 Codex Team 0.9.0-alpha.25 (57) 发放前实测双机与多人验收包 / 2026-12-25
 
 基线 52b17e1（PR #63）。--pair-kit 在临时目录打包和解压，检查目录结构、脚本和程序内容、权限、架构及签名，运行解压程序的 --version 核对版本。--test-pair-kit 还实际通过两个入口选择 3 本机自测和 4 离线核对，完成后才将 ZIP 放入 dist。没有改变局域网协议、应用历史、记录格式或配对权限。
