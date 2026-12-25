@@ -1,4 +1,4 @@
-"""Export one scoped snapshot or compare two redacted inbox files offline."""
+"""Export one scoped snapshot or compare redacted inbox pairs offline."""
 import argparse
 import hashlib
 import hmac
@@ -184,6 +184,50 @@ def differences(first, second):
     return issues
 
 
+def pair_summary(record):
+    count = sum(row["state"] == "submitted" for row in record["jobs"].values())
+    result = f"PR/MR 交付与评审记录一致 {count} 单" if count else "仅核对状态，无 PR/MR 交付"
+    return f"两份收件箱记录一致 · {len(record['jobs'])} 单 · {result}"
+
+
+def compare_many(paths, expected):
+    """Group by full round, using short tags only for the local report."""
+    require(2 <= expected <= 4 and 1 <= len(paths) <= 16,
+            "请选择 2–4 组，每组 A、B 各一份，最多检查 16 份清单")
+    groups = {}
+    for index, path in enumerate(paths, 1):
+        try:
+            record = load(path)
+        except (OSError, ValueError, TypeError, RecursionError, KeyError):
+            raise ValueError(f"第 {index} 份清单无法读取或格式无效，请检查原始文件") from None
+        groups.setdefault(record["round"], []).append(record)
+    details = []
+    valid = 0
+    if len(groups) != expected:
+        details.append(f"应有 {expected} 个独立轮次，实际 {len(groups)} 个，请核对选择范围")
+    for index, (run, group) in enumerate(sorted(groups.items()), 1):
+        label = f"第 {index} 组 · 轮次 {run[:12]} · "
+        problems = []
+        for side in ("A", "B"):
+            count = sum(item["side"] == side for item in group)
+            if not count:
+                problems.append(f"缺少 {side} 端清单")
+            elif count > 1:
+                problems.append(f"轮次重复，{side} 端有 {count} 份清单")
+        if not problems:
+            try:
+                problems = differences(*group)
+            except ValueError as error:
+                problems = [str(error)]
+            if not problems:
+                valid += 1
+                details.append(label + pair_summary(group[0]))
+        details.extend(label + "待核对 · " + problem for problem in problems)
+    matched = len(groups) == expected and valid == expected
+    summary = (f"{expected} 组清单分别一致" if matched else f"待核对 · {len(groups)} 个轮次中 {valid} 组一致")
+    return matched, [summary, *details]
+
+
 def main():
     parser = argparse.ArgumentParser(description="双端收件箱核对，导出时只读本机，比较时仅使用文件")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -196,6 +240,9 @@ def main():
     compare = commands.add_parser("compare")
     compare.add_argument("first")
     compare.add_argument("second")
+    batch = commands.add_parser("compare-many", help="按独立轮次核对 2–4 组连接的清单")
+    batch.add_argument("expected", type=int, choices=(2, 3, 4), help="预期组数")
+    batch.add_argument("files", nargs="+", help="各组的 A、B 清单，顺序不限")
     args = parser.parse_args()
     if args.command == "export":
         record, local = snapshot(args.project, args.topic, args.side, args.round)
@@ -204,15 +251,19 @@ def main():
         for label, prefix in local:
             print(label, "· 本机单号前缀", prefix)
         return 0
+    if args.command == "compare-many":
+        matched, lines = compare_many(args.files, args.expected)
+        for line in lines:
+            print(line)
+        print("仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对")
+        return 0 if matched else 1
     first, second = load(args.first), load(args.second)
     issues = differences(first, second)
     if issues:
         for issue in issues:
             print("待核对 ·", issue)
         return 1
-    count = sum(row["state"] == "submitted" for row in first["jobs"].values())
-    result = f"PR/MR 交付与评审记录一致 {count} 单" if count else "仅核对状态，无 PR/MR 交付"
-    print(f"两份收件箱记录一致 · {len(first['jobs'])} 单 · {result} · 设备身份、平台提交和 CI 仍需独立核对")
+    print(pair_summary(first) + " · 设备身份、平台提交和 CI 仍需独立核对")
     return 0
 
 

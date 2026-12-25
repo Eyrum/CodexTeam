@@ -173,3 +173,83 @@ class CompareInboxTests(unittest.TestCase):
                 path.write_bytes(damaged)
                 with self.assertRaises(ValueError):
                     inbox.load(path)
+
+    def batch_files(self, *records):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        files = []
+        for index, record in enumerate(records):
+            path = Path(directory.name) / f"private-{index}.json"
+            inbox.save(record, path)
+            files.append(path)
+        return files
+
+    def test_batch_pairs_by_full_round_offline(self):
+        run = self.left["round"]
+        other = run[:12] + ("0" if run[12] != "0" else "1") + run[13:]
+        files = self.batch_files(self.left, dict(self.right, round=other),
+                                 self.right, dict(self.left, round=other))
+        before = [(p.read_bytes(), p.stat().st_mtime_ns) for p in files]
+        with patch.object(inbox.check_inbox, "checked_lists", side_effect=AssertionError("unexpected MCP")):
+            matched, lines = inbox.compare_many(files, 2)
+            self.assertTrue(matched)
+            self.assertEqual((matched, lines), inbox.compare_many(files[::-1], 2))
+        self.assertEqual(len(lines), 3)
+        self.assertIn("2 组清单分别一致", lines[0])
+        for private in (run, other, "private", self.key, self.run, self.task, self.probe["pairTag"]):
+            self.assertNotIn(private, " ".join(lines))
+        self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in files])
+
+    def test_batch_missing_duplicate_and_unexpected_rounds(self):
+        files = self.batch_files(self.left, self.right)
+        for paths, labels in [(files, ["应有 2 个独立轮次，实际 1 个"]),
+                              ([files[0]] * 2, ["缺少 B 端", "轮次重复"]),
+                              (files * 2, ["A 端有 2 份", "B 端有 2 份"])]:
+            matched, lines = inbox.compare_many(paths, 2)
+            self.assertFalse(matched)
+            for label in labels:
+                self.assertIn(label, " ".join(lines))
+        for run in ("a" * 64, "b" * 64):
+            files.extend(self.batch_files(dict(self.left, round=run), dict(self.right, round=run)))
+        self.assertFalse(inbox.compare_many(files, 2)[0])
+        self.assertTrue(inbox.compare_many(files, 3)[0])
+
+    def test_batch_preserves_pair_differences(self):
+        files = self.batch_files(self.left, self.right)
+        changed = deepcopy(self.right)
+        changed["jobs"][self.key]["sync"] = "conflict"
+        for right, label in [(dict(self.right, pair="e" * 64), "不同绑定"),
+                             (dict(self.right, topic="e" * 64), "主题不同"),
+                             (dict(self.right, jobs={}), "缺单"),
+                             (dict(self.right, state="waiting", pair=None), "等待"),
+                             (changed, "冲突")]:
+            pair = self.batch_files(dict(self.left, round="c" * 64), dict(right, round="c" * 64))
+            matched, lines = inbox.compare_many(files + pair, 2)
+            self.assertFalse(matched)
+            self.assertIn(label, " ".join(lines))
+            self.assertIn("2 个轮次中 1 组一致", lines[0])
+            self.assertIn("两份收件箱记录一致", " ".join(lines))
+
+    def test_batch_delivery_and_review_mismatch(self):
+        left, right = deepcopy(self.left), deepcopy(self.right)
+        for record in (left, right):
+            record["round"] = "c" * 64
+            record["jobs"][self.key].update(state="submitted", **self.tags)
+        right["jobs"][self.key].update(delivery="3" * 64, reviews="4" * 64)
+        matched, lines = inbox.compare_many(self.batch_files(self.right, left, right, self.left), 2)
+        self.assertFalse(matched)
+        self.assertIn("交付记录不一致、评审记录不一致", " ".join(lines))
+
+    def test_batch_rejects_invalid_input_without_path_or_raw_data(self):
+        files = self.batch_files(self.left, self.right)
+        for paths, expected in [([], 2), (files, 1), (files, 5), (files * 9, 4)]:
+            with self.assertRaises(ValueError):
+                inbox.compare_many(paths, expected)
+        link = files[0].with_name("private-link.json")
+        link.symlink_to(files[0])
+        for invalid in (link, link.parent, link.with_name("missing.json")):
+            with self.assertRaisesRegex(ValueError, "^第 3 份清单无法读取或格式无效，请检查原始文件$"):
+                inbox.compare_many(files + [invalid], 2)
+        files[1].write_bytes(b'{"private":"text"}')
+        with self.assertRaisesRegex(ValueError, "^第 2 份清单无法读取或格式无效，请检查原始文件$"):
+            inbox.compare_many(files, 2)

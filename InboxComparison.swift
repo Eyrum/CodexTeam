@@ -95,6 +95,12 @@ struct InboxRecord: Decodable, Sendable {
         guard try record.encoded() == data else { throw Self.invalid }
         return record
     }
+
+    static func loadSelection(_ file: URL) throws -> Self {
+        let access = file.startAccessingSecurityScopedResource()
+        defer { if access { file.stopAccessingSecurityScopedResource() } }
+        return try load(file)
+    }
 }
 
 struct InboxComparison: Sendable {
@@ -148,5 +154,67 @@ struct InboxComparison: Sendable {
         total = keys.count
         submitted = a.jobs.values.filter { $0.state == "submitted" }.count
         self.issues = issues
+    }
+}
+
+// Each connection uses a separate round. Pair tags and task labels are
+// scoped to that round, so never use them to infer identities across groups.
+struct InboxBatchComparison: Sendable {
+    struct Entry: Sendable {
+        let label: String
+        let detail: String
+        let matched: Bool
+    }
+
+    let matched: Bool
+    let summary: String
+    let entries: [Entry]
+    var lines: [String] {
+        entries.map { $0.label.isEmpty ? $0.detail : $0.label + " · " + $0.detail }
+    }
+
+    init(files: [URL], expected: Int) throws {
+        guard (2...4).contains(expected), (1...16).contains(files.count) else {
+            throw Problem("请选择 2–4 组，每组 A、B 各一份，最多检查 16 份清单")
+        }
+        var groups: [String:[InboxRecord]] = [:]
+        for (index,file) in files.enumerated() {
+            let record: InboxRecord
+            do { record = try InboxRecord.loadSelection(file) }
+            catch { throw Problem("第 \(index+1) 份清单无法读取或格式无效，请检查原始文件") }
+            groups[record.round,default:[]].append(record)
+        }
+        var details = [Entry]()
+        var valid = 0
+        if groups.count != expected {
+            details.append(Entry(label:"",detail:"应有 \(expected) 个独立轮次，实际 \(groups.count) 个，请核对选择范围",matched:false))
+        }
+        for (index,entry) in groups.sorted(by:{ $0.key < $1.key }).enumerated() {
+            let (round,group) = entry
+            let label = "第 \(index+1) 组 · 轮次 \(round.prefix(12))"
+            var problems = [String]()
+            for side in [MemberInboxExport.Side.coordinator,.participant] {
+                let count = group.filter { $0.side == side }.count
+                if count == 0 { problems.append("缺少 \(side.rawValue) 端清单") }
+                if count > 1 { problems.append("轮次重复，\(side.rawValue) 端有 \(count) 份清单") }
+            }
+            if problems.isEmpty {
+                do {
+                    let report = try InboxComparison(group[0],group[1])
+                    if report.matched {
+                        valid += 1
+                        details.append(Entry(label:label,detail:report.summary,matched:true))
+                    } else {
+                        problems = report.issues
+                    }
+                } catch let error as Problem {
+                    problems = [error.localizedDescription]
+                }
+            }
+            details += problems.map { Entry(label:label,detail:"待核对 · " + $0,matched:false) }
+        }
+        matched = groups.count == expected && valid == expected
+        summary = matched ? "\(expected) 组清单分别一致" : "待核对 · \(groups.count) 个轮次中 \(valid) 组一致"
+        entries = details
     }
 }

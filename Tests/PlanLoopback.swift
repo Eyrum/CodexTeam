@@ -170,6 +170,8 @@ extension InviteLoopback {
                 try await wait("extra assignment") { arrived }
             }
             try await settle(1)
+            var batchFiles = [String]()
+            var wrongMember = ""
             for i in owners.indices {
                 let owner = owners[i], worker = workers[i], target = targets[i]
                 let original = owner.jobs
@@ -189,6 +191,7 @@ extension InviteLoopback {
                     a.mapping.contains { $0.hasSuffix(job.id.uuidString.prefix(8)) }
                 })
                 let b = try await exportInbox(worker,topic:topic,scope:target.scope,side:"B",round:a.round.uuidString)
+                batchFiles += [a.file.path,b]
                 let args = ["Tests/compare_inbox.py","compare",a.file.path,b]
                 let text = try await runInboxTool(worker,topic:topic,arguments:args)
                 try check(text.contains("两份收件箱记录一致 · \(original.count) 单"))
@@ -196,11 +199,31 @@ extension InviteLoopback {
                 try check(owner.jobs == original && owner.pendingSync.isEmpty && owner.intake.isEmpty)
                 if i == 1 {
                     let other = try await exportInbox(workers[2],topic:topic,scope:targets[2].scope,side:"B",round:a.round.uuidString)
+                    wrongMember = other
                     let wrong = try await runInboxTool(worker,topic:topic,arguments:Array(args.dropLast()) + [other],expectFailure:true)
                     try check(wrong.contains("不同绑定"))
                 }
                 print("PASS member inbox · \(target.member) · \(ids[i].uuidString.prefix(8)) · jobs=\(original.count) · native A and B")
             }
+            func compareBatch(_ paths: [String], _ expected: Int, _ marker: String, blocked: Bool = false) async throws {
+                let args = ["Tests/compare_inbox.py","compare-many",String(expected)] + paths
+                let result = try await runInboxTool(participant,topic:topic,arguments:args,expectFailure:blocked)
+                let files = paths.reversed().map { URL(fileURLWithPath:$0) }
+                let batch = try InboxBatchComparison(files:files,expected:expected)
+                let lines = [batch.summary] + batch.lines + ["仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对"]
+                try check(batch.matched == !blocked && result.contains(marker) && result == lines.joined(separator:"\n") + "\n")
+                try check(!result.contains(folder.path) && !result.contains("private-") && !result.contains(topic.projectId))
+                print("PASS batch inbox · \(batch.summary) · \(marker)")
+            }
+            for count in 2...4 {
+                try await compareBatch(Array(batchFiles.prefix(2*count)),count,"交付与评审记录一致 1 单")
+            }
+            try await compareBatch(Array(batchFiles.dropLast()),4,"缺少 B 端",blocked:true)
+            try await compareBatch(Array(batchFiles.dropLast(2)),4,"实际 3 个",blocked:true)
+            try await compareBatch(batchFiles + Array(batchFiles.prefix(2)),4,"轮次重复",blocked:true)
+            var mismatched = batchFiles
+            mismatched[3] = wrongMember
+            try await compareBatch(mismatched,4,"不同绑定",blocked:true)
             let staleTarget = targets[1]
             try owners[1].bind(nil)
             try await wait("export unbind") { participant.waitingForTopic }

@@ -75,4 +75,30 @@ func testInboxComparison() throws {
     try check((try? InboxRecord.load(link)) == nil && (try? InboxRecord.load(folder)) == nil)
     try check(try Data(contentsOf:path) == Data(original.utf8))
     print("PASS offline inbox files · roles, scope, missing, sync, flags, \(variants.count) malformed variants, size and symlink")
+
+    func file(_ record: InboxRecord, _ round: String) throws -> URL {
+        let url = folder.appendingPathComponent("private-\(UUID()).json")
+        let data = try record.encoded()
+        let json = String(decoding:data,as:UTF8.self)
+        try Data(json.replacingOccurrences(of:"\"round\":\"\(digest)\"",with:"\"round\":\"\(round)\"").utf8).write(to:url)
+        return url
+    }
+    // Distinct 64-digit round tags may share all 12 displayed digits.
+    let files = try [file(a,id),file(a,other),file(b,other),file(b,id)]
+    let batch = try InboxBatchComparison(files:files,expected:2)
+    try check(batch.matched && batch.lines.count == 2)
+    try check(try InboxBatchComparison(files:files.reversed(),expected:2).lines == batch.lines)
+    try check(!batch.lines.joined().contains(id) && !batch.lines.joined().contains("private"))
+    try check(try !InboxBatchComparison(files:files,expected:3).matched)
+    let duplicate = try InboxBatchComparison(files:files.dropLast() + [files[0]],expected:2)
+    try check(!duplicate.matched && duplicate.lines.joined().contains("轮次重复") && duplicate.lines.joined().contains("缺少 B 端"))
+    for (record,marker) in [(waiting,"等待"),(another,"主题不同"),(pending,"待回执"),(missing,"缺单")] {
+        let mixed = try InboxBatchComparison(files:files.dropLast() + [file(record,id)],expected:2)
+        try check(!mixed.matched && mixed.lines.joined().contains(marker) && mixed.lines.joined().contains("两份收件箱记录一致"))
+    }
+    for invalid in [[],files + [link],files + [folder],Array(repeating:path,count:17)] {
+        try check((try? InboxBatchComparison(files:invalid,expected:2)) == nil)
+    }
+    for count in [1,5] { try check((try? InboxBatchComparison(files:files,expected:count)) == nil) }
+    print("PASS batch inbox files · full rounds, ordering, missing, duplicates, mixed results and strict loading")
 }

@@ -572,7 +572,17 @@ private struct InboxComparisonPanel: View {
     @State private var choosing = false
     @State private var loading = false
     @State private var report: InboxComparison?
+    @State private var multiple = false
+    @State private var expectedGroups = 2
+    @State private var batch: InboxBatchComparison?
     @State private var issue = ""
+
+    private func clearResults() {
+        records.removeAll()
+        report = nil
+        batch = nil
+        issue = ""
+    }
 
     private func source(_ role: MemberInboxExport.Side) -> some View {
         HStack {
@@ -594,15 +604,55 @@ private struct InboxComparisonPanel: View {
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             Text("离线核对开发单").font(.title2.bold())
-            Text("请选择同一轮的两份原始 JSON 文件。只读取所选文件，不连接设备或更改开发单。")
-                .foregroundStyle(.secondary)
-            source(.coordinator)
-            source(.participant)
+            Picker("核对范围",selection:$multiple) {
+                Text("一组连接").tag(false)
+                Text("多组连接").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().disabled(loading || choosing)
+                .onChange(of:multiple) { _,_ in clearResults() }
+            if multiple {
+                Text("每组使用独立轮次。请一次选中各组的 A、B 两份 JSON，顺序不限。")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Picker("预期组数",selection:$expectedGroups) {
+                        ForEach(2...4,id:\.self) { Text("\($0) 组").tag($0) }
+                    }.frame(width:160).onChange(of:expectedGroups) { _,_ in clearResults() }
+                    Spacer()
+                    Button("选择多份清单…") {
+                        clearResults()
+                        choosing = true
+                    }
+                }.disabled(loading || choosing)
+            } else {
+                Text("请选择同一轮的两份原始 JSON 文件。只读取所选文件，不连接设备或更改开发单。")
+                    .foregroundStyle(.secondary)
+                source(.coordinator)
+                source(.participant)
+            }
             Divider()
             if loading {
                 ProgressView("正在读取清单…").controlSize(.small)
             } else if !issue.isEmpty {
                 Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+            } else if let batch {
+                Label(batch.summary,systemImage:batch.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.headline).foregroundStyle(batch.matched ? Color.green : .orange)
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:10) {
+                        ForEach(batch.entries.indices,id:\.self) { index in
+                            let entry = batch.entries[index]
+                            HStack(alignment:.firstTextBaseline,spacing:8) {
+                                Image(systemName:entry.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                                    .foregroundStyle(entry.matched ? Color.green : .orange).accessibilityHidden(true)
+                                VStack(alignment:.leading,spacing:3) {
+                                    if !entry.label.isEmpty {
+                                        Text(verbatim:entry.label).font(.headline).monospacedDigit()
+                                    }
+                                    Text(verbatim:entry.detail).font(.callout).fixedSize(horizontal:false,vertical:true)
+                                }
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:190)
             } else if let report {
                 Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
                     .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
@@ -624,20 +674,25 @@ private struct InboxComparisonPanel: View {
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }.textSelection(.enabled).padding(22).frame(width:540)
-        .fileImporter(isPresented:$choosing,allowedContentTypes:[.json]) { selection in
-            guard case .success(let file) = selection else {
+        .fileImporter(isPresented:$choosing,allowedContentTypes:[.json],allowsMultipleSelection:multiple) { selection in
+            guard case .success(let files) = selection, let file = files.first else {
                 issue = "无法打开清单，请重新选择"
                 return
             }
             let expected = side
+            let groups = multiple ? expectedGroups : nil
             loading = true
             Task { @MainActor in
                 defer { loading = false }
                 do {
+                    if let groups {
+                        batch = try await Task.detached(priority:.userInitiated) {
+                            try InboxBatchComparison(files:files,expected:groups)
+                        }.value
+                        return
+                    }
                     let record = try await Task.detached(priority:.userInitiated) {
-                        let access = file.startAccessingSecurityScopedResource()
-                        defer { if access { file.stopAccessingSecurityScopedResource() } }
-                        return try InboxRecord.load(file)
+                        try InboxRecord.loadSelection(file)
                     }.value
                     guard record.side == expected else { throw Problem("请为 \(expected.rawValue) 端选择对应的文件") }
                     records[expected] = record
