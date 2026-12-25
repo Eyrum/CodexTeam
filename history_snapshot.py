@@ -1,8 +1,10 @@
 """Create, check or stage a local Codex Team history copy. Never replace a live store."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -196,10 +198,91 @@ def describe(path):
     return dict(format=1, schema=1, sha256=digest(path), counts=counts)
 
 
-def backup(source, directory):
+def inbox_history(path):
+    return path.name.casefold() == DATABASE and path.parent.name.casefold() == "history"
+
+
+@contextmanager
+def exclusive_source(source):
+    """Match InboxOwner for <inbox>/History/events.sqlite, including inbox aliases."""
     require_file(source)
-    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        check_schema(db)
+    resolved = source.resolve(strict=True)
+    if inbox_history(source) and source.parent.is_symlink():
+        raise ValueError("History 目录不能重定向，请核对收件箱位置")
+    if not inbox_history(resolved):
+        yield resolved
+        return
+
+    inbox = resolved.parent.parent
+    original = resolved.stat()
+    fd = os.open(inbox, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("收件箱正在使用，请按 ⌘Q 退出应用或等其他备份完成后重试") from None
+        def check_path():
+            if (not os.path.samestat(os.fstat(fd), inbox.stat()) or source.resolve(strict=True) != resolved
+                    or not os.path.samestat(original, resolved.lstat())):
+                raise ValueError("收件箱路径已改变，请重新核对后再试")
+
+        check_path()
+        yield resolved
+        check_path()
+    finally:
+        os.close(fd)
+
+
+def backup(source, directory):
+    with exclusive_source(source) as locked:
+        return _copy_history(locked, directory)
+
+
+def closed_wal_stamp(source):
+    # A sidecar, even an empty one, rules out copying just the main file.
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            Path(str(source) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("无法读取历史库日志，请保留原库和所有日志后检查文件权限")
+    require_file(source)
+    info = source.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def read_history(source, parent):
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
+        try:
+            check_schema(db)
+        except sqlite3.OperationalError as exc:
+            if not inbox_history(source) or str(exc) != "unable to open database file":
+                raise
+            with source.open("rb") as stream:
+                header = stream.read(20)
+            if not header.startswith(b"SQLite format 3\0") or header[18:20] != b"\x02\x02":
+                raise
+        else:
+            yield db
+            return
+
+    # macOS system SQLite can refuse a cleanly closed WAL database without
+    # sidecars in read-only mode. Only use immutable on an isolated copy.
+    with tempfile.TemporaryDirectory(dir=parent) as work:
+        data = Path(work) / DATABASE
+        data.touch(mode=0o600, exist_ok=False)
+        stamp = closed_wal_stamp(source)
+        shutil.copyfile(source, data)
+        if closed_wal_stamp(source) != stamp:
+            raise ValueError("历史库在备份期间发生变化，请退出应用后重试")
+        with closing(sqlite3.connect(data.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            check_schema(db)
+            yield db
+
+
+def _copy_history(source, directory):
+    with read_history(source, directory.parent) as db:
         directory.mkdir(mode=0o700)
         started = time.monotonic()
 

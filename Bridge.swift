@@ -20,7 +20,7 @@ final class InboxOwner {
             let busy = errno == EWOULDBLOCK
             close(fd)
             if busy {
-                throw Problem("已有一份 Codex Team 在使用此收件箱。请回到原应用，或结束工作并按 ⌘Q 退出原应用后再试。")
+                throw Problem("此收件箱正由另一份 Codex Team 或历史备份工具使用。请回到原应用，或等备份完成后再试。")
             }
             throw unavailable
         }

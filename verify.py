@@ -102,7 +102,7 @@ def check_inbox_owner(status, offline):
         line = proc.stdout.readline().decode()
         if line.startswith("LISTEN "):
             return True
-        assert "已有一份 Codex Team" in line and str(root) not in line
+        assert "另一份 Codex Team 或历史备份工具" in line and str(root) not in line
         assert proc.wait(timeout=5) == 1
         return False
 

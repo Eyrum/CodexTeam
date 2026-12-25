@@ -25,18 +25,21 @@ def database(root, side):
     return root / side / "History" / snapshot.DATABASE
 
 
+def environment(box, key, allow=False):
+    home = box / "test-home"
+    home.mkdir(parents=True, exist_ok=True)
+    return dict(PATH="/usr/bin:/bin", HOME=str(home), CODEX_HOME=str(home),
+                TEAM_BOX=str(box), TEAM_TEST_KEY=key, TEAM_TEST_TOPIC="upgrade",
+                TEAM_TEST_ALLOW="1" if allow else "0")
+
+
 @contextmanager
 def paired(root, executable, key, allow=False):
     processes = []
     environments = {}
     try:
         for side in ("a", "b"):
-            box = root / side
-            home = box / "test-home"
-            home.mkdir(parents=True, exist_ok=True)
-            env = dict(PATH="/usr/bin:/bin", HOME=str(home), CODEX_HOME=str(home),
-                       TEAM_BOX=str(box), TEAM_TEST_KEY=key, TEAM_TEST_TOPIC="upgrade",
-                       TEAM_TEST_ALLOW="1" if allow else "0")
+            env = environment(root / side, key, allow)
             environments[side] = env
             if processes:
                 env["TEAM_PORT"] = expect(processes[0], "LISTEN ").split()[-1]
@@ -126,8 +129,24 @@ def rehearse(root, previous):
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
 
+    # Exercise the same directory lock across Python and Swift in both directions.
+    source = database(live, "a")
+    with snapshot.exclusive_source(source):
+        blocked = subprocess.run([APP, "--loopback"], cwd=live, env=environment(live / "a", key),
+                                 capture_output=True, text=True, timeout=10)
+        require(blocked.returncode == 1 and "历史备份工具" in blocked.stdout
+                and "LISTEN " not in blocked.stdout and str(live) not in blocked.stdout,
+                "备份持锁时未安全拒绝应用启动")
     with paired(live, APP, key) as (call, new):
         require(new > old, "当前构建必须高于旧构建")
+        busy = root / "busy"
+        try:
+            snapshot.backup(source, busy)
+        except ValueError as exc:
+            require("收件箱正在使用" in str(exc) and not busy.exists(), "应用运行时未安全拦截备份")
+        else:
+            raise ValueError("应用运行时错误放行备份")
+        snapshot.verify(before / "a")
         check_orders(call, task)
         error = call("a", "receipt_recover", parentTaskId=review, refused=True)
         require("未开启" in error, "升级后应保持接单关闭")
@@ -141,6 +160,7 @@ def rehearse(root, previous):
     check_revision(live, task, revision)
     for side in ("a", "b"):
         snapshot.backup(database(live, side), after / side)
+    print("PASS backup lock · 备份持锁时拒绝启动 · 应用运行时拒绝备份 · 独立副本可校验 · 退出后可备份", flush=True)
     print(f"PASS upgrade · 构建 {new} · 新单 {extra[:8]} · 原评审回执恢复 · 待同步版本保留", flush=True)
 
     # Simulate an incompatible migration after both builds have been saved.

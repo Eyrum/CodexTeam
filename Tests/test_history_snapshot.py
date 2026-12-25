@@ -1,10 +1,14 @@
 from contextlib import closing, redirect_stdout
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import history_snapshot as snapshot
 
@@ -30,6 +34,100 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
+
+    def inbox_store(self):
+        source = self.root / "private-box" / "History" / snapshot.DATABASE
+        source.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(source)) as db:
+            self.db.backup(db)
+        return source
+
+    def test_busy_inbox_and_aliases_refused_before_open(self):
+        source = self.inbox_store()
+        box = source.parent.parent
+        alias = self.root / "alias"
+        alias.symlink_to(box, target_is_directory=True)
+        history = self.root / "alias-history"
+        history.symlink_to(source.parent, target_is_directory=True)
+        fd = os.open(box, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.object(sqlite3, "connect") as connect:
+            for path in (source, alias / "History" / snapshot.DATABASE, history / snapshot.DATABASE):
+                with self.assertRaisesRegex(SystemExit, "收件箱正在使用") as failed:
+                    snapshot.main(["create", str(path), str(self.copy)])
+                self.assertNotIn(box.name, str(failed.exception))
+                self.assertFalse(self.copy.exists())
+            connect.assert_not_called()
+        saved = snapshot.backup(self.source, self.copy)
+        self.assertEqual(snapshot.verify(self.copy), saved)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+
+    def test_backup_locks_through_verification_then_releases_on_error_and_success(self):
+        source = self.inbox_store()
+
+        def fail_verification(directory):
+            self.assertTrue((directory / snapshot.MANIFEST).is_file())
+            with self.assertRaisesRegex(ValueError, "收件箱正在使用"):
+                snapshot.backup(source, self.root / "competing")
+            raise ValueError("模拟校验失败")
+
+        with patch.object(snapshot, "verify", fail_verification):
+            with self.assertRaisesRegex(ValueError, "模拟校验失败"):
+                snapshot.backup(source, self.root / "failed")
+        self.assertFalse((self.root / "competing").exists())
+        saved = snapshot.backup(source, self.copy)
+        self.assertEqual(snapshot.backup(source, self.root / "retry"), saved)
+
+    def test_inbox_replaced_during_backup(self):
+        source = self.inbox_store()
+        box = source.parent.parent
+        with self.assertRaisesRegex(ValueError, "收件箱路径已改变"):
+            with snapshot.exclusive_source(source):
+                box.rename(self.root / "moved")
+                self.inbox_store()
+        snapshot.backup(source, self.copy)
+
+    def test_closed_wal_reader_requires_stable_file_without_sidecars(self):
+        source = self.inbox_store()
+        # Reproduce the system SQLite failure on either Python version.
+        original = sqlite3.connect
+        copyfile = shutil.copyfile
+        reader = Mock()
+        reader.execute.side_effect = sqlite3.OperationalError("unable to open database file")
+
+        def connect(path, **kwargs):
+            if path == source.resolve().as_uri() + "?mode=ro":
+                return reader
+            return original(path, **kwargs)
+
+        def change_during_copy(src, dest):
+            copyfile(src, dest)
+            if suffix:
+                Path(str(src) + suffix).touch()
+            else:
+                with src.open("ab") as stream:
+                    stream.write(b"changed")
+
+        with patch.object(sqlite3, "connect", connect):
+            saved = snapshot.backup(source, self.copy)
+            self.assertEqual(saved["counts"]["development_pending"], 1)
+            for suffix in ("-wal", "-shm", "-journal", ""):
+                with self.subTest(suffix=suffix), patch.object(shutil, "copyfile", change_during_copy):
+                    with self.assertRaisesRegex(ValueError, "日志" if suffix else "发生变化"):
+                        snapshot.backup(source, self.destination)
+                    self.assertFalse(self.destination.exists())
+                    if suffix:
+                        Path(str(source) + suffix).unlink()
+
+    def test_redirected_history_rejected(self):
+        source = self.inbox_store()
+        target = self.root / "redirected"
+        source.parent.rename(target)
+        source.parent.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "History"):
+            snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
 
     def test_cli_wal_and_old_copy_are_independent(self):
         out = io.StringIO()
