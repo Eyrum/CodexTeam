@@ -5,9 +5,9 @@ extension InviteLoopback {
     // Only the negative handoff/archiving probes vary. Production writes always validate.
     enum PlanTestMode: String { case observe, enforce }
 
-    static func checkPlans(mode: PlanTestMode = .observe) async throws {
+    static func checkPlans(mode: PlanTestMode = .observe, audit: Bool = false) async throws {
         try Bridge.prepare()
-        let topic = try Topic("product","release")
+        let topic = try audit ? Topic("团队𠀀","发布_49") : Topic("product","release")
         let repo = "fixture/project"
         let folder = Bridge.folder
         let url = folder.appendingPathComponent("coordinator.sqlite")
@@ -52,6 +52,8 @@ extension InviteLoopback {
         precondition(owners[0].memberAlias == "前端" && workers.allSatisfy { $0.memberAlias.isEmpty })
         let targets = owners.map { $0.planTarget! }
         precondition(Set(targets.map(\.scope)).count == 4)
+        let exports = folder.appendingPathComponent("exports")
+        try FileManager.default.createDirectory(at:exports,withIntermediateDirectories:true)
         func check(_ ok: Bool, line: Int = #line) throws {
             if !ok { throw Problem("unexpected plan result at PlanLoopback.swift:\(line)") }
         }
@@ -128,6 +130,78 @@ extension InviteLoopback {
             }
             try await settle(i)
         }
+        // Only the main connection can consume an MCP request, even when
+        // all four members are bound to identically named topics.
+        let packet = Packet(id:UUID(),kind:"dev_list",text:"{}",topic:topic)
+        let request = folder.appendingPathComponent(packet.id.uuidString)
+        let scoped = request.appendingPathExtension("scoped")
+        try JSONEncoder().encode(packet).write(to:scoped)
+        for owner in owners.dropFirst() { Bridge.drain(owner) }
+        try check(FileManager.default.fileExists(atPath:scoped.path))
+        Bridge.drain(owners[0])
+        let reply = try JSONDecoder().decode(Packet.self,from:Data(contentsOf:request.appendingPathExtension("reply")))
+        try check(reply.text.contains(ids[0].uuidString) && !ids.dropFirst().contains { reply.text.contains($0.uuidString) })
+        try rejects { _ = try owners[0].exportMemberInbox(targets[0],to:exports) }
+        try rejects { _ = try owners[1].exportMemberInbox(targets[2],to:exports) }
+        try check(FileManager.default.contentsOfDirectory(atPath:exports.path).isEmpty)
+        if audit {
+            // Keep the primary and all additional pairs live. Only the worker
+            // uses the Python/MCP exporter. The coordinator uses the UI action.
+            let sha = String(repeating:"a",count:40)
+            try await call(workers[1],"dev_report",["taskId":ids[1].uuidString,"prURL":"https://github.com/fixture/project/pull/12",
+                                                     "headSHA":sha,"tests":"private-tests"])
+            try await settle(1)
+            let review = DevPRReview(reviewId:UUID(),reviewedSHA:sha,text:"private-review")
+            _ = try owners[1].reviewPR(.request(review),job:owners[1].jobs[0],binding:targets[1].binding)
+            try await settle(1)
+            let fix = DevPRDelivery(headSHA:String(repeating:"b",count:40),tests:"private-retest")
+            let response = DevPRReply(reviewId:review.reviewId,text:"private-reply",delivery:fix)
+            _ = try workers[1].reviewPR(.respond(response,reviewedSHA:sha),job:workers[1].jobs[0],
+                                        binding:workers[1].lifecycleBinding!)
+            try await settle(1)
+            for _ in 0..<8 {
+                var arrived = false
+                try owners[1].assign(to:targets[1],plan:plan,repository:repo,text:"private-extra") { ok,_ in arrived = ok }
+                try await wait("extra assignment") { arrived }
+            }
+            try await settle(1)
+            for i in 1...3 {
+                let owner = owners[i], worker = workers[i], target = targets[i]
+                let original = owner.jobs
+                let a = try owner.exportMemberInbox(target,to:exports)
+                let raw = try String(contentsOf:a.file,encoding:.utf8)
+                let permissions = try FileManager.default.attributesOfItem(atPath:a.file.path)[.posixPermissions] as? Int
+                let sensitive = [topic.projectId,topic.conversationId,plan.title,repo,"private-","confidential",
+                                 sha,fix.headSHA,a.round.uuidString,target.scope,target.binding.uuidString,
+                                 review.reviewId.uuidString] + owners.flatMap { $0.jobs.map { $0.id.uuidString } }
+                try check(permissions == 0o600 && !sensitive.contains { raw.contains($0) })
+                try check(a.mapping.count == original.count && original.allSatisfy { job in
+                    a.mapping.contains { $0.hasSuffix(job.id.uuidString.prefix(8)) }
+                })
+                let b = try await exportInbox(worker,topic:topic,scope:target.scope,side:"B",round:a.round.uuidString)
+                let args = ["Tests/compare_inbox.py","compare",a.file.path,b]
+                let text = try await runInboxTool(worker,topic:topic,arguments:args)
+                try check(text.contains("两份收件箱记录一致 · \(original.count) 单"))
+                try check(text.contains("交付与评审记录一致 1 单") == (i == 1))
+                try check(owner.jobs == original && owner.pendingSync.isEmpty && owner.intake.isEmpty)
+                if i == 1 {
+                    let other = try await exportInbox(workers[2],topic:topic,scope:targets[2].scope,side:"B",round:a.round.uuidString)
+                    let wrong = try await runInboxTool(worker,topic:topic,arguments:Array(args.dropLast()) + [other],expectFailure:true)
+                    try check(wrong.contains("不同绑定"))
+                }
+                print("PASS member inbox · \(target.member) · \(ids[i].uuidString.prefix(8)) · \(original.count) jobs · native A and MCP B")
+            }
+            let staleTarget = targets[1]
+            try workers[1].bind(nil)
+            try await wait("export unbind") { owners[1].waitingForTopic }
+            try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
+            try workers[1].bind(topic)
+            try await wait("export rebound") { owners[1].planTarget != nil && workers[1].planTarget != nil }
+            try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
+            try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 3)
+            print("PASS member inbox isolation · main only, wrong member, same round, unbind and rebind")
+            return
+        }
         let fake = try DevJob(request:["repository":repo,"text":"collision"])
         let replacement = DevPlan.Target(member:1,topic:topic,scope:"changed",binding:UUID())
         try rejects { try db.addChild(fake,to:plan,target:replacement) }
@@ -152,6 +226,8 @@ extension InviteLoopback {
         try await settle(1)
         try act(owners[1],.close)
         precondition(owners[1].removalImpact == .init(open:0,unsynced:1))
+        let pending = try owners[1].exportMemberInbox(targets[1],to:exports)
+        try check(String(contentsOf:pending.file,encoding:.utf8).contains("\"sync\":\"pending\""))
         try act(owners[2],.close)
         try await call(workers[3],"dev_block",["taskId":ids[3].uuidString,"text":"blocked"])
         for index in 1...3 { try await settle(index) }
@@ -294,6 +370,7 @@ extension InviteLoopback {
         // Change only the fourth saved device. Identical topic names never transfer ownership.
         let fourth = owners[3]
         try await fourth.revokeTrust()
+        try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         precondition(fourth.removalImpact == nil)
         try await wait("revoke one") { !workers[3].online }
         precondition(owners.prefix(3).allSatisfy { $0.planTarget != nil })
@@ -324,6 +401,11 @@ extension InviteLoopback {
         try await wait("new assignment only") { received }
         try check(db.children(of:another).count == 1 && db.children(of:restored) == closed.children)
         precondition(replacementWorker.jobs.count == 1 && replacementWorker.jobs[0].text == "new work")
+        try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
+        let newExport = try fourth.exportMemberInbox(fourth.planTarget!,to:exports)
+        try check(newExport.mapping.count == 1 && newExport.mapping[0].hasSuffix(fourth.jobs[0].id.uuidString.prefix(8)))
+        try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 2)
+        print("PASS member export · pending ACK, revocation, stale target and replacement")
         print("PASS local plans: 4 isolated members, offline recovery, stale draft, retry, receipt-based 1/4 and replacement")
 
         guard mode == .observe else { return }

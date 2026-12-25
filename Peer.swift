@@ -1503,11 +1503,23 @@ extension Peer {
         try sendDevelopment(item,offer:true,id:UUID(),topic:target.topic,reply:reply)
     }
 
-    private struct DeliveryTags: Encodable {
-        let delivery, reviews: String
+    // Capture a single additional connection after the folder chooser returns.
+    // No bridge request, cross-member lookup or suspension before writing.
+    func exportMemberInbox(_ target: DevPlan.Target, to folder: URL) throws -> MemberInboxExport {
+        guard (2...4).contains(member), target == planTarget,
+              let tags = try inboxTags(round:UUID()) else {
+            throw Problem("成员连接或主题已变化，请重新打开该成员的开发单")
+        }
+        return try MemberInboxExport(folder:folder,topic:target.topic,tags:tags,items:inbox,
+                                     pending:Set(pendingSync.keys),conflicts:syncConflicts)
     }
 
-    private func deliveryTags(round: UUID, pair: String) throws -> [String:DeliveryTags] {
+    private func inboxTags(round: UUID) throws -> InboxTags? {
+        guard supportsSync, let remoteBinding, let scope else { return nil }
+        // Both sides know the two fresh binding IDs in opposite order.
+        let ids = [bindingID.uuidString,remoteBinding.uuidString].sorted()
+        let context = (["CodexTeam/inbox/1",round.uuidString,scope] + ids).joined(separator:"|")
+        let pair = SHA256.hash(data:Data(context.utf8)).map { String(format:"%02x",$0) }.joined()
         // The round and binding are public to the participants. Keep the key
         // for comparing potentially guessable text local to the trusted peers.
         let key = HKDF<SHA256>.deriveKey(inputKeyMaterial:SymmetricKey(data:secret),
@@ -1515,19 +1527,17 @@ extension Peer {
                                          outputByteCount:32)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        var result: [String:DeliveryTags] = [:]
+        var result: [UUID:InboxTags.Delivery] = [:]
         for job in jobs where job.state == .submitted {
             let id = job.id.uuidString
-            let locator = Data("CodexTeam/inbox/item/1|\(round.uuidString)|\(id)".utf8)
-            let label = SHA256.hash(data:locator).map { String(format:"%02x",$0) }.joined()
             let fields = try job.deliveryFields()
             func tag(_ kind: String, _ rows: [[String]]) throws -> String {
                 let data = try encoder.encode([[id,kind]] + rows)
                 return HMAC<SHA256>.authenticationCode(for:data,using:key).map { String(format:"%02x",$0) }.joined()
             }
-            result[label] = try DeliveryTags(delivery:tag("delivery",fields.current),reviews:tag("reviews",fields.history))
+            result[job.id] = try .init(delivery:tag("delivery",fields.current),reviews:tag("reviews",fields.history))
         }
-        return result
+        return InboxTags(round:round,pair:pair,deliveries:result)
     }
 
     private func developmentCall(_ msg: Packet, reply: @escaping (Bool,String) -> Void) throws {
@@ -1539,28 +1549,19 @@ extension Peer {
                 let revision: UUID
                 let pending, conflicts, overlap: Int
                 let pairTag: String?
-                let deliveries: [String:DeliveryTags]?
+                let deliveries: [String:InboxTags.Delivery]?
             }
             let conflicts = syncConflicts
             let state = !trustedMode ? "invitation" : !supportsSync ? "unsupported" :
                 waitingForTopic ? "waiting" : "ready"
-            var pairTag: String?
-            var deliveries: [String:DeliveryTags]?
+            var tags: InboxTags?
             if let raw = fields["roundId"] {
                 guard let round = UUID(uuidString:raw) else { throw Problem("核对轮次须为 UUID") }
-                if supportsSync, let remoteBinding, let scope {
-                    // Both sides know the two fresh binding IDs in opposite order.
-                    // Return only a per-round fingerprint, never either ID or scope.
-                    let ids = [bindingID.uuidString,remoteBinding.uuidString].sorted()
-                    let context = (["CodexTeam/inbox/1",round.uuidString,scope] + ids).joined(separator:"|")
-                    let pair = SHA256.hash(data:Data(context.utf8)).map { String(format:"%02x",$0) }.joined()
-                    pairTag = pair
-                    deliveries = try deliveryTags(round:round,pair:pair)
-                }
+                tags = try inboxTags(round:round)
             }
             let status = Status(state:state,revision:inboxRevision,pending:pendingSync.count,
                                 conflicts:conflicts.count,overlap:conflicts.intersection(pendingSync.keys).count,
-                                pairTag:pairTag,deliveries:deliveries)
+                                pairTag:tags?.pair,deliveries:tags?.scopedDeliveries)
             reply(true,String(decoding:try JSONEncoder().encode(status),as:UTF8.self))
             return
         }

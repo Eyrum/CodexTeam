@@ -13,6 +13,8 @@ enum Bridge {
     }
 
     @MainActor static func drain(_ peer: Peer) {
+        // Additional coordinator connections never consume local MCP requests.
+        guard peer.member == 1 else { return }
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
         for file in files where ["request","scoped","reply"].contains(file.pathExtension) {

@@ -105,11 +105,11 @@ import Network
             }
             return
         }
-        if let flag = CommandLine.arguments.dropFirst().first, ["--test-plan-blocks","--test-plan-restore"].contains(flag) {
+        if let flag = CommandLine.arguments.dropFirst().first, ["--test-plan-blocks","--test-plan-restore","--test-member-inbox"].contains(flag) {
             let enforce = flag == "--test-plan-blocks"
-            do { try await checkPlans(mode:enforce ? .enforce : .observe) }
+            do { try await checkPlans(mode:enforce ? .enforce : .observe,audit:flag == "--test-member-inbox") }
             catch {
-                print((enforce ? "FAIL plan controls · enforce · " : "FAIL plan restore · ") + error.localizedDescription)
+                print("FAIL \(flag) · " + error.localizedDescription)
                 exit(1)
             }
             return

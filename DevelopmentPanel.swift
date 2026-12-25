@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DevelopmentPanel: View {
     @ObservedObject var peer: Peer
@@ -25,6 +26,7 @@ struct DevelopmentPanel: View {
     @State private var checkedResend = false
     @State private var clarification: ClarificationDraft?
     @State private var prDraft: PRReviewDraft?
+    @State private var exportTarget: DevPlan.Target?
     @State private var note = ""
 
     private struct ClarificationDraft: Identifiable {
@@ -501,6 +503,11 @@ struct DevelopmentPanel: View {
                 Text(peer.member == 1 ? "开发单" : "成员 \(peer.member) · 开发单").font(.title2.bold())
                 Text("\(topic.projectId) / \(topic.conversationId)").foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
+                if peer.member > 1, let target = peer.planTarget, target.topic == topic {
+                    Button("导出核对清单…") { exportTarget = target }
+                        .disabled(inbox.isEmpty)
+                        .help("仅导出此成员在当前主题的全部开发单状态和脱敏核对值")
+                }
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             Text(peer.member == 1 ? "GitHub 可手动领取或批准后唤醒。Codeup 仅手动领取。推送与发布均需另行授权。" :
@@ -621,6 +628,9 @@ struct DevelopmentPanel: View {
             }
         }
         .sheet(item:$resend) { confirmResend($0) }
+        .sheet(isPresented:Binding(get:{ exportTarget != nil },set:{ if !$0 { exportTarget = nil } })) {
+            if let exportTarget { MemberExportPanel(peer:peer,target:exportTarget) }
+        }
         .sheet(item:$clarification) { compose($0) }
         .sheet(item:$prDraft) { draft in
             PRReviewEditor(peer:peer,topic:topic,draft:draft) { result in
@@ -630,6 +640,67 @@ struct DevelopmentPanel: View {
         }
         .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
             if let plan = wakePlan { confirm(plan) }
+        }
+    }
+}
+
+private struct MemberExportPanel: View {
+    @ObservedObject var peer: Peer
+    let target: DevPlan.Target
+    @Environment(\.dismiss) private var dismiss
+    @State private var result: MemberInboxExport?
+    @State private var choosingFolder = false
+    @State private var error = ""
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("导出核对清单 · \(target.label)").font(.title2.bold()).lineLimit(1)
+            Text("\(target.topic.projectId) / \(target.topic.conversationId)").foregroundStyle(.secondary)
+            if peer.planTarget != target {
+                Text("此成员的连接已变化，请返回并重新核对。").foregroundStyle(.orange)
+            } else if let result {
+                Label("已导出 A 端 \(result.mapping.count) 单",systemImage:"checkmark.circle").font(.headline)
+                HStack {
+                    Text(result.file.lastPathComponent).lineLimit(1)
+                    Spacer()
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.file]) }
+                }
+                Text("私下把本轮编号发给这位成员，请对方从主连接导出 B 端文件。重连后请双方重新导出。")
+                HStack {
+                    Text(result.round.uuidString).font(.system(.callout,design:.monospaced))
+                    Button("复制轮次") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(result.round.uuidString,forType:.string)
+                    }
+                }
+                Text("核对码 · 本机单号前缀（仅本机留存）").font(.headline)
+                ScrollView {
+                    Text(result.mapping.joined(separator:"\n")).font(.system(.body,design:.monospaced))
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:100)
+            } else {
+                Text("本次仅导出此成员在当前主题的全部 \(peer.inbox.count) 单，含已关闭和当前筛选隐藏的单。")
+                Text("文件包含方向、状态、验收、关闭、同步标记和交付核对值。文件未加密或签名，请仅与这位成员核对。")
+                if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+            }
+            HStack {
+                Spacer()
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+                if result == nil && peer.planTarget == target {
+                    Button("选择文件夹…") { choosingFolder = true }
+                        .buttonStyle(.borderedProminent).disabled(peer.jobs.isEmpty)
+                }
+            }
+        }.padding(20).textSelection(.enabled).frame(width:500)
+        .fileImporter(isPresented:$choosingFolder,allowedContentTypes:[.folder]) { selection in
+            guard case .success(let folder) = selection else {
+                error = "无法打开文件夹，请重新选择"
+                return
+            }
+            let access = folder.startAccessingSecurityScopedResource()
+            defer { if access { folder.stopAccessingSecurityScopedResource() } }
+            do { result = try peer.exportMemberInbox(target,to:folder) }
+            catch { self.error = error.localizedDescription }
         }
     }
 }

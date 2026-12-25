@@ -64,4 +64,32 @@ func testDevInbox() throws {
                             "state":"completed","closed":"true","accepted":"true","cancelRequested":"true",
                             "sync":"conflict","attention":"conflict"])
     print("Development inbox: \(cases.count) role, recovery, filter and summary checks passed")
+
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+    defer { try? fm.removeItem(at:folder) }
+    let tags = InboxTags(round:UUID(),pair:String(repeating:"d",count:64),deliveries:[:])
+    func export(_ rows: [Item], pending: Set<UUID> = [], conflicts: Set<UUID> = []) throws -> MemberInboxExport {
+        try MemberInboxExport(folder:folder,topic:Topic("private","member"),tags:tags,items:rows,
+                              pending:pending,conflicts:conflicts)
+    }
+    let overlap = [item(closed,.conflict)]
+    let both: Set<UUID> = [original.id]
+    for invalid in [[], [item(closed),item(closed)], [item(submitted)], overlap] as [[Item]] {
+        precondition((try? export(invalid)) == nil)
+    }
+    precondition((try? export([item(closed)],pending:[UUID()])) == nil)
+    let file = try export(overlap,pending:both,conflicts:both).file
+    let raw = try String(contentsOf:file,encoding:.utf8)
+    precondition(raw.contains("\"overlap\":1") && raw.contains("\"sync\":\"conflict\""))
+    precondition(!raw.contains("private") && !raw.contains(original.id.uuidString))
+    precondition((try? export([item(closed)])) == nil)
+    let saved = folder.appendingPathComponent("original")
+    try fm.moveItem(at:file,to:saved)
+    try fm.createSymbolicLink(at:file,withDestinationURL:saved)
+    precondition((try? export([item(closed)])) == nil)
+    let after = try String(contentsOf:saved,encoding:.utf8)
+    precondition(raw == after)
+    print("PASS member export file · overlap, missing tags, invalid lists, exclusive creation and symlink")
 }
