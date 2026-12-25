@@ -1503,14 +1503,29 @@ extension Peer {
         try sendDevelopment(item,offer:true,id:UUID(),topic:target.topic,reply:reply)
     }
 
-    // Capture a single additional connection after the folder chooser returns.
+    // Capture a single pinned connection after the folder chooser returns.
     // No bridge request, cross-member lookup or suspension before writing.
-    func exportMemberInbox(_ target: DevPlan.Target, to folder: URL) throws -> MemberInboxExport {
-        guard (2...4).contains(member), target == planTarget,
-              let tags = try inboxTags(round:UUID()) else {
+    func exportMemberInbox(_ target: DevPlan.Target, replyingTo number: String? = nil,
+                           to folder: URL) throws -> MemberInboxExport {
+        let side: MemberInboxExport.Side
+        let round: UUID
+        if member == 1 {
+            guard let number, let parsed = MemberInboxExport.parseRound(number) else {
+                throw Problem("请粘贴对方提供的本轮 UUID，不要输入邀请码或设备密钥")
+            }
+            side = .participant
+            round = parsed
+        } else {
+            guard (2...4).contains(member), number == nil else {
+                throw Problem("请在主连接上填写收到的核对轮次")
+            }
+            side = .coordinator
+            round = UUID()
+        }
+        guard target == planTarget, let tags = try inboxTags(round:round) else {
             throw Problem("成员连接或主题已变化，请重新打开该成员的开发单")
         }
-        return try MemberInboxExport(folder:folder,topic:target.topic,tags:tags,items:inbox,
+        return try MemberInboxExport(folder:folder,side:side,topic:target.topic,tags:tags,items:inbox,
                                      pending:Set(pendingSync.keys),conflicts:syncConflicts)
     }
 

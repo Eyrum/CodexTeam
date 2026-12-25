@@ -23,15 +23,27 @@ struct InboxTags {
     }
 }
 
-// The coordinator keeps these three values on screen. Only the file goes
-// through the offline comparison tool. See Tests/compare_inbox.py for v2.
+// Only the file goes through the offline comparison tool. The round and
+// local mapping stay out of the file. See Tests/compare_inbox.py for v2.
 struct MemberInboxExport {
+    enum Side: String { case coordinator = "A", participant = "B" }
+
+    let side: Side
     let round: UUID
     let file: URL
     let mapping: [String]
 
     private static let format = "CodexTeam.inbox.2"
     private static let limit = 1024 * 1024
+
+    // Match the CLI's canonical UUIDv4 input, including the RFC variant.
+    // A well-formed round still needs to match the other file at comparison.
+    static func parseRound(_ text: String) -> UUID? {
+        guard text.utf8.count == 36, let id = UUID(uuidString:text),
+              id.uuidString.lowercased() == text.lowercased(),
+              id.uuid.6 & 0xf0 == 0x40, id.uuid.8 & 0xc0 == 0x80 else { return nil }
+        return id
+    }
 
     // Foundation's .sortedKeys can order digit runs numerically on macOS.
     // The file reader requires plain lexicographic order, including job keys.
@@ -48,7 +60,7 @@ struct MemberInboxExport {
         return data
     }
 
-    init(folder: URL, topic: Topic, tags: InboxTags, items: [DevInboxItem],
+    init(folder: URL, side: Side, topic: Topic, tags: InboxTags, items: [DevInboxItem],
          pending: Set<UUID>, conflicts: Set<UUID>) throws {
         guard !items.isEmpty else { throw Problem("当前主题没有可核对的开发单") }
         let ids = Set(items.map(\.id))
@@ -94,14 +106,15 @@ struct MemberInboxExport {
             labels.append("\(label.prefix(12)) · \(job.id.uuidString.prefix(8))")
         }
         let data = try Self.object([
-            "format":encoder.encode(Self.format), "side":encoder.encode("A"), "state":encoder.encode("ready"),
+            "format":encoder.encode(Self.format), "side":encoder.encode(side.rawValue), "state":encoder.encode("ready"),
             "topic":encoder.encode(topicTag), "round":encoder.encode(roundTag), "pair":encoder.encode(tags.pair),
             "overlap":encoder.encode(pending.intersection(conflicts).count), "jobs":Self.object(rows)
         ])
         guard data.count <= Self.limit else { throw Problem("清单超过 1 MiB，请保留原单并人工核对") }
+        self.side = side
         round = tags.round
         mapping = labels
-        file = folder.appendingPathComponent("CodexTeam-A-\(roundTag.prefix(12)).json")
+        file = folder.appendingPathComponent("CodexTeam-\(side.rawValue)-\(roundTag.prefix(12)).json")
         let fd = open(file.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw Problem("无法新建文件，请检查目录权限或选择其他文件夹") }
         let handle = FileHandle(fileDescriptor:fd,closeOnDealloc:true)

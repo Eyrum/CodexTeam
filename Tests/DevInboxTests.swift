@@ -65,13 +65,29 @@ func testDevInbox() throws {
                             "sync":"conflict","attention":"conflict"])
     print("Development inbox: \(cases.count) role, recovery, filter and summary checks passed")
 
+    let number = "01234567-89AB-4CDE-8FAB-0123456789AB"
+    for variant in ["8","9","A","B"] {
+        let valid = number.replacingOccurrences(of:"8FAB",with:variant + "FAB")
+        precondition(MemberInboxExport.parseRound(valid)?.uuidString == valid)
+        precondition(MemberInboxExport.parseRound(valid.lowercased())?.uuidString == valid)
+    }
+    for invalid in ["", "invitation", " " + number, number + "\n", number + "\0",
+                    number.replacingOccurrences(of:"-",with:""), "{\(number)}",
+                    number.replacingOccurrences(of:"4CDE",with:"1CDE"),
+                    number.replacingOccurrences(of:"8FAB",with:"7FAB"),
+                    number.replacingOccurrences(of:"8FAB",with:"CFAB"),
+                    number.replacingOccurrences(of:"8FAB",with:"FFAB")] {
+        precondition(MemberInboxExport.parseRound(invalid) == nil)
+    }
+    print("PASS inbox round · canonical UUIDv4, case, variant, version and delimiters")
+
     let fm = FileManager.default
     let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at:folder,withIntermediateDirectories:false)
     defer { try? fm.removeItem(at:folder) }
     let tags = InboxTags(round:UUID(),pair:String(repeating:"d",count:64),deliveries:[:])
     func export(_ rows: [Item], pending: Set<UUID> = [], conflicts: Set<UUID> = []) throws -> MemberInboxExport {
-        try MemberInboxExport(folder:folder,topic:Topic("private","member"),tags:tags,items:rows,
+        try MemberInboxExport(folder:folder,side:.coordinator,topic:Topic("private","member"),tags:tags,items:rows,
                               pending:pending,conflicts:conflicts)
     }
     let overlap = [item(closed,.conflict)]

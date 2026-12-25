@@ -61,6 +61,25 @@ extension InviteLoopback {
         }
         guard output.contains("已导出"), !restricted.contains(where:{ json.contains($0) || output.contains($0) })
         else { throw Problem("交换文件或终端输出包含不应导出的内容") }
+        if side == "B" {
+            // The app and the existing CLI must emit exactly the same bytes.
+            // Each simulated member has a separate destination, as on real Macs.
+            guard let target = peer.planTarget else { throw Problem("主连接没有就绪") }
+            let folder = Bridge.folder.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+            let original = peer.jobs, pending = peer.pendingSync, intake = peer.intake
+            let native = try peer.exportMemberInbox(target,replyingTo:round.lowercased(),to:folder)
+            let permissions = try FileManager.default.attributesOfItem(atPath:native.file.path)[.posixPermissions] as? Int
+            guard native.side == .participant, native.round.uuidString == round.uppercased(),
+                  native.file.lastPathComponent.hasPrefix("CodexTeam-B-"), permissions == 0o600,
+                  native.mapping.count == original.count, peer.jobs == original,
+                  peer.pendingSync == pending, peer.intake == intake,
+                  (try? peer.exportMemberInbox(target,replyingTo:round,to:folder)) == nil,
+                  try Data(contentsOf:native.file) == Data(contentsOf:file)
+            else { throw Problem("B 端窗口导出和脚本不一致，或导出改变了原单") }
+            print("PASS inbox B · \(original.count) · native and MCP files identical")
+            return native.file.path
+        }
         return file.path
     }
 

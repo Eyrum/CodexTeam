@@ -7,7 +7,7 @@ extension InviteLoopback {
 
     static func checkPlans(mode: PlanTestMode = .observe, audit: Bool = false) async throws {
         try Bridge.prepare()
-        let topic = try audit ? Topic("团队𠀀","发布_49") : Topic("product","release")
+        let topic = try audit ? Topic("团队𠀀","发布_50") : Topic("product","release")
         let repo = "fixture/project"
         let folder = Bridge.folder
         let url = folder.appendingPathComponent("coordinator.sqlite")
@@ -143,10 +143,15 @@ extension InviteLoopback {
         try check(reply.text.contains(ids[0].uuidString) && !ids.dropFirst().contains { reply.text.contains($0.uuidString) })
         try rejects { _ = try owners[0].exportMemberInbox(targets[0],to:exports) }
         try rejects { _ = try owners[1].exportMemberInbox(targets[2],to:exports) }
+        let round = UUID().uuidString
+        let participant = workers[1], participantTarget = participant.planTarget!
+        try rejects { _ = try owners[1].exportMemberInbox(targets[1],replyingTo:round,to:exports) }
+        try rejects { _ = try participant.exportMemberInbox(participantTarget,replyingTo:"not-a-round",to:exports) }
+        try rejects { _ = try participant.exportMemberInbox(workers[2].planTarget!,replyingTo:round,to:exports) }
         try check(FileManager.default.contentsOfDirectory(atPath:exports.path).isEmpty)
         if audit {
-            // Keep the primary and all additional pairs live. Only the worker
-            // uses the Python/MCP exporter. The coordinator uses the UI action.
+            // Keep all pairs live. Each worker exports from the primary
+            // connection using both the app action and Python/MCP.
             let sha = String(repeating:"a",count:40)
             try await call(workers[1],"dev_report",["taskId":ids[1].uuidString,"prURL":"https://github.com/fixture/project/pull/12",
                                                      "headSHA":sha,"tests":"private-tests"])
@@ -189,17 +194,26 @@ extension InviteLoopback {
                     let wrong = try await runInboxTool(worker,topic:topic,arguments:Array(args.dropLast()) + [other],expectFailure:true)
                     try check(wrong.contains("不同绑定"))
                 }
-                print("PASS member inbox · \(target.member) · \(ids[i].uuidString.prefix(8)) · \(original.count) jobs · native A and MCP B")
+                print("PASS member inbox · \(target.member) · \(ids[i].uuidString.prefix(8)) · jobs=\(original.count) · native A and B")
             }
             let staleTarget = targets[1]
-            try workers[1].bind(nil)
-            try await wait("export unbind") { owners[1].waitingForTopic }
+            try owners[1].bind(nil)
+            try await wait("export unbind") { participant.waitingForTopic }
             try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
-            try workers[1].bind(topic)
-            try await wait("export rebound") { owners[1].planTarget != nil && workers[1].planTarget != nil }
+            try rejects { _ = try participant.exportMemberInbox(participantTarget,replyingTo:round,to:exports) }
+            try owners[1].bind(topic)
+            try await wait("export rebound") { owners[1].planTarget != nil && participant.planTarget != nil }
             try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
+            try rejects { _ = try participant.exportMemberInbox(participantTarget,replyingTo:round,to:exports) }
+            let rebound = participant.planTarget!
+            try participant.bind(nil)
+            try await wait("export reverse unbind") { owners[1].waitingForTopic }
+            try rejects { _ = try participant.exportMemberInbox(rebound,replyingTo:round,to:exports) }
+            try participant.bind(topic)
+            try await wait("export reverse rebound") { owners[1].planTarget != nil && participant.planTarget != nil }
+            try rejects { _ = try participant.exportMemberInbox(rebound,replyingTo:round,to:exports) }
             try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 3)
-            print("PASS member inbox isolation · main only, wrong member, same round, unbind and rebind")
+            print("PASS member inbox isolation · main only, wrong member, same round, local and remote rebind")
             return
         }
         let fake = try DevJob(request:["repository":repo,"text":"collision"])
@@ -368,11 +382,12 @@ extension InviteLoopback {
         print("PASS plan controls · \(mode.rawValue) · \(probes) probes · retry and handoff 2/4 · archive and restore")
 
         // Change only the fourth saved device. Identical topic names never transfer ownership.
-        let fourth = owners[3]
+        let fourth = owners[3], former = workers[3].planTarget!
         try await fourth.revokeTrust()
         try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         precondition(fourth.removalImpact == nil)
         try await wait("revoke one") { !workers[3].online }
+        try rejects { _ = try workers[3].exportMemberInbox(former,replyingTo:round,to:exports) }
         precondition(owners.prefix(3).allSatisfy { $0.planTarget != nil })
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let newStore = TestKeyStore()
@@ -404,8 +419,12 @@ extension InviteLoopback {
         try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         let newExport = try fourth.exportMemberInbox(fourth.planTarget!,to:exports)
         try check(newExport.mapping.count == 1 && newExport.mapping[0].hasSuffix(fourth.jobs[0].id.uuidString.prefix(8)))
-        try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 2)
-        print("PASS member export · pending ACK, revocation, stale target and replacement")
+        let number = newExport.round.uuidString
+        try rejects { _ = try replacementWorker.exportMemberInbox(former,replyingTo:number,to:exports) }
+        let b = try replacementWorker.exportMemberInbox(replacementWorker.planTarget!,replyingTo:number,to:exports)
+        try check(b.mapping == newExport.mapping && b.side == .participant && b.round == newExport.round)
+        try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 3)
+        print("PASS member export · pending ACK, revocation, stale targets and replacement A/B")
         print("PASS local plans: 4 isolated members, offline recovery, stale draft, retry, receipt-based 1/4 and replacement")
 
         guard mode == .observe else { return }
