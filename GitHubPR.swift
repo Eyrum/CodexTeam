@@ -111,9 +111,11 @@ struct GitHubPR: Sendable, Equatable {
             let current = DevJob.validSHA(pr.head.sha) ? String(pr.head.sha.prefix(12)) : "未知"
             throw Problem("GitHub 当前提交 \(current) 与原单不符。请核对差异，并在原单评审中回传实际修复。")
         }
-        let pattern = "(?i)(?<![0-9a-f])" + job.id.uuidString + "(?![0-9a-f])"
+        // Keep the ASCII identifier boundaries in sync with verify_pr.py.
+        // A task embedded in a longer ticket name does not identify this PR.
+        let pattern = "(?<![A-Za-z0-9_-])(?i:" + job.id.uuidString + ")(?![A-Za-z0-9_-])"
         guard pr.body?.range(of:pattern,options:.regularExpression) != nil else {
-            throw Problem("PR 正文缺少本单的完整 UUID。")
+            throw Problem("请在 PR 正文中单独列出本单的完整 UUID，前后用空格或换行分隔。")
         }
         return pr.base.sha.lowercased()
     }

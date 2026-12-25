@@ -4,13 +4,19 @@ import json
 import re
 import subprocess
 import sys
-import uuid
+
+
+def canonical_task(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+        raise ValueError("需要带连字符的完整开发单 UUID")
+    return value.lower()
 
 
 def check_pr(pr, upstream, fork, author, base, sha, task, *, number=None, base_sha=None):
     if not re.fullmatch(r"[0-9A-Fa-f]{40}", sha):
         raise ValueError("需要完整的 head SHA")
-    task = str(uuid.UUID(task))
+    task = canonical_task(task)
     head = pr["head"]
     checks = [
         (number is None or pr["number"] == number, "PR 编号不符"),
@@ -21,8 +27,8 @@ def check_pr(pr, upstream, fork, author, base, sha, task, *, number=None, base_s
          and head["repo"]["full_name"].lower() == fork.lower(), "来源 fork 不符"),
         (pr["user"]["login"].lower() == author.lower(), "PR 作者不符"),
         (head["sha"].lower() == sha.lower(), "head SHA 已变化或不符"),
-        (re.search(r"(?<![0-9a-f])" + task + r"(?![0-9a-f])", (pr["body"] or "").lower()),
-         "PR 正文未关联开发单 UUID"),
+        (re.search(r"(?<![A-Za-z0-9_-])(?i:" + task + r")(?![A-Za-z0-9_-])", pr["body"] or ""),
+         "请在 PR 正文中单独列出本单的完整 UUID，前后用空格或换行分隔"),
     ]
     for valid, reason in checks:
         if not valid:
@@ -32,13 +38,23 @@ def check_pr(pr, upstream, fork, author, base, sha, task, *, number=None, base_s
         raise ValueError("基准提交已变化或不符，请重新审查差异")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="从 GitHub 核对开发单 PR 元数据")
+class StoreOnce(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{self.option_strings[0]} 重复，请核对本轮参数并只保留一份")
+        setattr(namespace, self.dest, values)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="从 GitHub 核对开发单 PR 元数据", allow_abbrev=False)
     for key in ("upstream", "fork", "author", "sha", "task", "url"):
-        parser.add_argument("--"+key, required=True)
-    parser.add_argument("--base", default="main")
-    parser.add_argument("--base-sha", help="验收前填入首次核对时的完整基准提交 SHA")
-    args = parser.parse_args()
+        parser.add_argument("--"+key, required=True, action=StoreOnce)
+    parser.add_argument("--base", action=StoreOnce, help="目标分支，默认 main")
+    parser.add_argument("--base-sha", action=StoreOnce, help="验收前填入首次核对时的完整基准提交 SHA")
+    args = parser.parse_args(argv)
+    if args.base is None:
+        args.base = "main"
+    args.task = canonical_task(args.task)
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)", args.url)
     if not match or match[1] != args.upstream or args.upstream.split("/")[1] in (".",".."):
         parser.error("请核对上游和 PR 链接")

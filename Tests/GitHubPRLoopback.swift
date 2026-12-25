@@ -125,6 +125,38 @@ extension InviteLoopback {
         if live == nil && replay == nil {
             let checked = try await a.checkPR(request(),read:read)
             precondition(checked.ci.state == .passed)
+            let task = id.uuidString
+            let validBodies = [task, "Task\n\(task.lowercased())\n", "任务：(\(task))。",
+                               "ticket-\(task)-old\nTask `\(task)`"]
+            for body in validBodies {
+                let metadata = try response(["body":body])
+                let matched = try await a.checkPR(request(),read:{ order,resource in
+                    if resource == .metadata { return metadata }
+                    return try await offline(order,resource)
+                })
+                precondition(matched.request == checked.request && matched.ci == checked.ci)
+            }
+            let embedded = ["ticket-\(task)-obsolete", "\(task)_old", "branch_\(task)",
+                            "Z\(task)", "\(task)g", "0\(task)", "\(task)0", "\(task)-fix"]
+            for body in embedded {
+                let metadata = try response(["body":body])
+                do {
+                    _ = try await a.checkPR(request(),read:{ _,resource in
+                        precondition(resource == .metadata, "embedded task queried CI")
+                        return metadata
+                    })
+                    preconditionFailure("embedded task matched")
+                } catch let error as Problem where error.localizedDescription.contains("UUID") {}
+                do {
+                    try await a.acceptPR(checked,read:{ order,resource in
+                        if resource == .metadata { return metadata }
+                        return try await offline(order,resource)
+                    })
+                    preconditionFailure("embedded task accepted")
+                } catch let error as Problem where error.localizedDescription.contains("UUID") {}
+                precondition(a.jobs[0] == saved && b.jobs[0].accepted == nil && a.pendingSync.isEmpty && b.pendingSync.isEmpty)
+            }
+            print("PASS GitHub task UUID · \(validBodies.count) standalone, \(embedded.count) embedded blocked before CI and at confirmation")
             for (run,conclusion) in [(8,"success"),(7,"failure"),(7,"cancelled"),(7,"unknown")] {
                 let replacement = Data("""
                 {"total_count":1,"check_runs":[{"id":\(run),"name":"macOS","head_sha":"\(head)","status":"completed","conclusion":"\(conclusion)"}]}
@@ -237,7 +269,7 @@ extension InviteLoopback {
             print("PR CI follow: opt-in, limit, stop, recovery, base and binding changes passed")
             let invalid: [[String:Any]] = [
                 ["number":8],["draft":true],["state":"closed"],["user":["login":"other"]],
-                ["body":"\(id.uuidString)0"],["body":NSNull()],["head":["repo":NSNull(),"ref":"fix","sha":head]],
+                ["body":NSNull()],["head":["repo":NSNull(),"ref":"fix","sha":head]],
                 ["head":["repo":["full_name":args[4],"fork":false],"ref":"fix","sha":head]],
                 ["head":["repo":["full_name":"other/project","fork":true],"ref":"fix","sha":head]],
                 ["head":["repo":["full_name":args[4],"fork":true],"ref":"fix","sha":old]],
