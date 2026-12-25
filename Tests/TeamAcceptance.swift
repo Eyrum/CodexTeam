@@ -246,6 +246,7 @@ import Foundation
         guard let target = peer.planTarget else { throw Problem("核对摘要前已断开") }
         let digest = try PairAcceptance.digest(peer.jobs)
         peer.checkpoint("digest",value:digest)
+        var responders = [Int]()
         if slot != TeamSession.Phase.acceptance.member(count:count) {
             try await wait("其他成员等待验收回执") { peer.checkpoints["during-ack"] == "check" }
             let db = try peer.historyStore()
@@ -256,6 +257,7 @@ import Foundation
                 throw Problem("其他成员等待验收回执期间本端绑定或已关闭单据变化")
             }
             peer.checkpoint("during-ack",value:digest)
+            responders.append(slot)
         }
         try await wait("汇总确认") { peer.checkpoints["summary"] == "ok" }
         peer.checkpoint("done",value:"ok")
@@ -279,6 +281,7 @@ import Foundation
         if slot == count { log("已撤销本机临时信任 · 原分区保留 \(old.count) 单") }
         guard let session else { throw Problem("待验 · 缺少启动会话记录") }
         try TeamReceipt(run:run,mode:mode,count:count,slot:slot,reconnects:session.verified,
+                        ackResponders:responders,
                         jobs:old.reversed().map { .init(member:slot,job:$0) },
                         pending:db.pendingJobs(in:target.scope).count,
                         exitCheck:slot == count ? .trustRemoved : .bindingRetained,summary:nil).saveLive(in:receipts)
@@ -340,6 +343,7 @@ import Foundation
         let plan = try DevPlan(title:"仅协调者可见",topic:topic)
         try db.createPlan(plan)
         var beforeACK: Int?
+        var responders = [Int]()
         func progress() throws -> DevPlan.Progress {
             .init(children:try db.children(of:plan),conflicts:Set(peers.flatMap(\.syncConflicts)))
         }
@@ -393,8 +397,11 @@ import Foundation
                     guard !peer.online, peer.planTarget == nil,
                           try db.pendingJobs(in:previous.scope)[current.id] == revision
                     else { throw Problem("中断期间原验收回执状态变化") }
-                    guard try others.allSatisfy({ try PairAcceptance.digest($0.jobs) == $0.checkpoints["during-ack"] })
-                    else { throw Problem("验收回执中断期间其他成员核对失败") }
+                    for other in others {
+                        guard try PairAcceptance.digest(other.jobs) == other.checkpoints["during-ack"]
+                        else { throw Problem("验收回执中断期间其他成员核对失败") }
+                        responders.append(other.member)
+                    }
                     peer.holdTestReconnect = false
                     try await wait("恢复验收回执") { peer.planTarget != nil && peer.pendingSync.isEmpty }
                     try await verifyReconnect(peer,previous:previous,phase:.acceptance)
@@ -493,6 +500,7 @@ import Foundation
                                           beforeACK:beforeACK,afterACK:saved.accepted,archived:archived.archived,
                                           departed:exit.departed,retained:exit.retained)
         try TeamReceipt(run:run,mode:mode,count:count,slot:slot,reconnects:session.verified,
+                        ackResponders:responders,
                         jobs:saved.children.map { .init(member:$0.member,job:$0.job) },
                         pending:saved.children.filter(\.pending).count,
                         exitCheck:.replacementIsolated,summary:summary).saveLive(in:receipts)

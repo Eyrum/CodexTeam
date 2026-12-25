@@ -32,6 +32,7 @@ struct TeamReceipt: AcceptanceReceipt {
     let count: Int
     let slot: Int  // 0 is the coordinator
     let reconnects: [TeamSession.Phase]
+    let ackResponders: [Int] // coordinator's verified replies, or just this member's own slot
     let jobs: [Job]  // insertion order, including both handoffs
     let pending: Int
     let exitCheck: ExitCheck
@@ -43,6 +44,9 @@ struct TeamReceipt: AcceptanceReceipt {
         else { throw Problem("待验 · 构建、模式或角色无效") }
         guard reconnects == TeamSession.Phase.expected(count:count,slot:slot)
         else { throw Problem("待验 · 重连启动会话的复核阶段与角色不符") }
+        let interrupted = TeamSession.Phase.acceptance.member(count:count)
+        let expected = (1...count).filter { $0 != interrupted && (slot == 0 || slot == $0) }
+        guard ackResponders == expected else { throw Problem("待验 · 验收回执中断期间的响应成员与角色不符") }
         guard pending == 0, Set(jobs.map(\.prefix)).count == jobs.count,
               jobs.allSatisfy({ $0.closed && $0.accepted == ($0.state == .completed) &&
                   Self.validPrefix($0.prefix) })
@@ -89,11 +93,17 @@ struct TeamReceipt: AcceptanceReceipt {
         }
         let host = records[0]
         guard let summary = host.summary else { throw Problem("待验 · 协调者记录缺少汇总") }
+        guard records.dropFirst().flatMap(\.ackResponders) == host.ackResponders
+        else { throw Problem("待验 · 响应成员与协调者记录不一致") }
         for member in records.dropFirst() {
             guard member.jobs == host.jobs.filter({ $0.member == member.slot })
             else { throw Problem("待验 · 成员 \(member.slot) 与协调者记录不一致") }
         }
         return (records,summary)
+    }
+
+    private var responseReport: String {
+        "验收回执中断期间 · 成员 " + ackResponders.map(String.init).joined(separator:"、") + " 的响应记录与协调者一致"
     }
 
     static func verify(in folder: URL, savingTo destination: String? = nil) throws -> String {
@@ -104,7 +114,7 @@ struct TeamReceipt: AcceptanceReceipt {
             : (host.mode == "bonjour" ? "同机 Bonjour " : "本机回环") + "记录一致 · 多机待验"
         return "\(kind) · 构建 \(host.build) · 轮次 \(host.run.uuidString) · \(host.count) 名成员 · 启动会话 \(summary.distinctBoots)\n"
             + "交接 \(summary.handoff.joined(separator:" → ")) · 回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 已归档 · 成员 \(summary.departed) 退出 · 保留 \(summary.retained.count) 条连接\n"
-            + "重连启动会话复核 · 进度补发与验收回执两端记录一致"
+            + "重连启动会话复核 · 进度补发与验收回执两端记录一致\n" + host.responseReport
     }
 
     // A complete LAN exercise still uses simulated jobs. Never infer a field
@@ -119,6 +129,7 @@ struct TeamReceipt: AcceptanceReceipt {
             exercise = """
             \(mode) · \(records.count) 份角色记录一致 · 启动会话 \(summary.distinctBoots) · \(next)
             模拟单回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 成员 \(summary.departed) 退出后保留 \(summary.retained.count) 条连接
+            \(host.responseReport)
             模拟中断后已核对两次启动会话，实际断网仍待验。
             """
         } else {

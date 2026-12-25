@@ -53,11 +53,12 @@ func testTeamReceipts() throws {
     ]
     let summary = TeamReceipt.Summary(distinctBoots:1,handoff:["AB012345","CB012345","DB012345"],
                                      beforeACK:1,afterACK:2,archived:true,departed:2,retained:[1])
-    let host = TeamReceipt(run:id,mode:"local",count:2,slot:0,reconnects:[.progress,.acceptance],jobs:jobs,pending:0,
+    let host = TeamReceipt(run:id,mode:"local",count:2,slot:0,reconnects:[.progress,.acceptance],ackResponders:[2],jobs:jobs,pending:0,
                            exitCheck:.replacementIsolated,summary:summary)
     try host.save(in:root)
     for slot in 1...2 {
         try TeamReceipt(run:id,mode:"local",count:2,slot:slot,reconnects:slot == 1 ? [.progress,.acceptance] : [],
+                        ackResponders:slot == 1 ? [] : [2],
                         jobs:jobs.filter { $0.member == slot },
                         pending:0,exitCheck:slot == 2 ? .trustRemoved : .bindingRetained,summary:nil).save(in:root)
     }
@@ -99,7 +100,7 @@ func testTeamReceipts() throws {
     let copies = try all.map { try Data(contentsOf:copy.appendingPathComponent($0.lastPathComponent)) }
     require(saved == report && verified == report && copies == original,"save full local team")
     try files.removeItem(at:copy)
-    let memberFixture = TeamReceipt(run:id,mode:"lan",count:2,slot:1,reconnects:[.progress,.acceptance],
+    let memberFixture = TeamReceipt(run:id,mode:"lan",count:2,slot:1,reconnects:[.progress,.acceptance],ackResponders:[],
                                     jobs:jobs.filter { $0.member == 1 },
                                     pending:0,exitCheck:.bindingRetained,summary:nil)
     let source = root.appendingPathComponent("source")
@@ -122,7 +123,7 @@ func testTeamReceipts() throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     for wrong in [[jobs[0]], [jobs[3],jobs[0]], [jobs[0],jobs[1]], [jobs[0],jobs[3],jobs[2]]] {
-        let item = TeamReceipt(run:id,mode:"local",count:2,slot:1,reconnects:[.progress,.acceptance],jobs:wrong,pending:0,
+        let item = TeamReceipt(run:id,mode:"local",count:2,slot:1,reconnects:[.progress,.acceptance],ackResponders:[],jobs:wrong,pending:0,
                                exitCheck:.bindingRetained,summary:nil)
         try encoder.encode(item).write(to:malformed)
         require((try? TeamReceipt.inspect(path:malformed.path)) == nil,"invalid member sequence")
@@ -173,6 +174,17 @@ func testTeamReceipts() throws {
     reject("relabelled loopback run")
     for index in all.indices { try original[index].write(to:all[index]) }
     try change(1,"AB012345","EF012345")
+    require(report.contains("成员 2 的响应记录与协调者一致"),"online responder")
+    let checklist = try TeamReceipt.fieldChecklist(in:root)
+    require(checklist.contains("成员 2 的响应记录与协调者一致"),"checklist responder")
+    for index in [0,2] {
+        for invalid in ["[]","[1]","[2,2]","[1,2]","[3]"] {
+            try change(index,"\"ackResponders\":[2]","\"ackResponders\":" + invalid)
+        }
+    }
+    try change(1,"\"ackResponders\":[]","\"ackResponders\":[1]")
+    try change(2,"\"ackResponders\":[2],","")
+    print("PASS team responders · missing, wrong member, repeated, interrupted, extra")
     try change(0,"CB012345","AB012345")
     try change(0,"\"beforeACK\":1","\"beforeACK\":2")
     try change(0,"\"afterACK\":2","\"afterACK\":1")
