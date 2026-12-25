@@ -1,3 +1,21 @@
+Codex Team 0.9.0-alpha.25 (57) 发放前实测双机与多人验收包 / 2026-12-25
+
+基线 52b17e1（PR #63）。--pair-kit 在临时目录打包和解压，检查目录结构、脚本和程序内容、权限、架构及签名，运行解压程序的 --version 核对版本。--test-pair-kit 还实际通过两个入口选择 3 本机自测和 4 离线核对，完成后才将 ZIP 放入 dist。没有改变局域网协议、应用历史、记录格式或配对权限。
+
+本机实测（Apple Silicon，Swift 5.10）
+1. 系统 Python 3.9.6、umask 077 下在隔离源码副本运行 --pair-kit，未启动连接。最终 --test-pair-kit 产物 dist/CodexTeam-Pair-57.zip 的 SHA-256 为 f72b97b5805cc9867c2b0e29345fc396947e4ba3879791cd7539b6e4c85f7ed3。仅含顶层目录、CodexTeamPair、双机验收.command 和多人验收.command。两个中文名称有 UTF-8 标记，三个文件权限均为 755。双架构严格签名通过，程序输出 CodexTeamPair 0.9.0-alpha.25 57。程序 SHA-256 为 ecea9633dafff542dd3929399089cdfd4bb9f0e8019c9d5f18b027e59776b8ee。
+2. 最终打包自测中，双端轮次 1310BAB2-F6A0-41EF-926C-CC2BD8B1E9DC 完成 14 步、26 个检查点。多人轮次 B577C00A-9505-4615-86B0-69BBAF0FAA3F 有四名成员，交接 80125027 → 83F42D90 → ECE21FC4。回执前后 3/4 → 4/4，成员 4 退出后保留三条连接。两个入口离线重读同轮记录均通过，仍显示双机或多机待验。另在临时源码副本让双机入口直接以 0 退出，不生成记录时构建失败，已有 ZIP 摘要不变。两种打包入口的多余参数均被拒绝。
+3. 手动解压演练包，程序及入口与最终 ZIP 逐字节一致。双端回环和同机 Bonjour 各 14 步、26 个检查点，全部 4、待办 0、待同步 0、关闭 4。多人回环 2、3、4 名成员，同机 Bonjour 4 名成员通过。两组四名成员交接 0273AF09 → A42DF270 → BE0F3D11 和 3801FC4A → D0734C04 → 89C024C7。对测试副本分别移除 B 端和成员 3 的 JSON，两个入口均退出 1 并提示待验，未指明缺失角色。
+4. Python 3.15.0a5 和 3.9.6 各 69 项单测通过。覆盖丢失、重复和额外文件、符号链接、管道、权限、同长度内容变更、ZIP 校验错误、架构或版本不符、未签名样例。另用实际程序测试错误版本与错误构建号均被拒绝。bash 和 zsh 各检查 12 段文档命令语法，实跑其中 5 段包核对和 2 段备份恢复命令。91 处本地链接可定位。
+5. Swift 全量及重发、历史评审、分工拦截专项通过。observe、enforce 各 11 个负例。分工恢复 E9FF6D9C → C97D94B4，接收冲突 DFA4B39B，重发原决定 834544E5，修复交付恢复 GitHub 521B3135、Codeup 4E4F3879，历史评审 8566FC2C、8A70F5DC。重发专项 F5F31844，历史评审专项 BE830C68、C52FE5A1。同机 Bonjour 换端口、主题恢复和主动停止通过。唤醒程序只做类型检查。
+6. 两种 Python 分别运行 --test-member-inbox 和 --test-inbox-sync，四对可信连接分别 1、9、1、1 单。34 次 Swift 与脚本离线比较一致。默认 Python 的状态、GitHub 和 Codeup 模拟单为 D5092AE4、DD7C8E35、A9712F1D，系统 Python 对应 816FB718、F717CF08、2EABD12F。
+7. 普通应用及 --test-app-kit 通过。dist/CodexTeam-App-57.zip 的 SHA-256 为 9fb3bad9a074cf436f134d4be93d819b9fce3810886770534fb45064a5a9be05。解压应用的 arm64 和 x86_64 最低系统版本均为 14.0，双架构严格签名通过。可执行文件 SHA-256 为 04dd95e9cce6058840b18e4ad5273d6d851c0f7194a650fe27286d7ab37b7508。普通应用和解压版各运行 verify.py 及构建 29 混合回归。四次均通过 PASS inbox race 和 PASS inbox takeover，共 72 次并发调度的状态查询。
+8. Tests/mcp_versions.py 与构建 56 和 29 的双向查询、应用退出、重开和回退通过。使用解压应用实测 PASS backup lock 和 PASS restore lock。56 → 57 原单 3ECEAFF3、新单 99B8ABA6，29 → 57 原单 18193856、新单 8F8703A0。均取回原评审回执，拒绝未来版本和损坏副本。回退后 1 单，新版重开后 2 单，待同步均为 1。
+9. ./build.sh --test-pr 只读核对 Eyrum/CodexTeam#63，提交 52b17e1794f368259eccac76f74d1fca10344b44，隔离单 B6795957-5133-4CFD-B1D1-48A03DAF6405。PR reconnect、PASS delivery replay 和 PASS GitHub GET 通过，未找到该提交的可见 CI。
+
+待验
+仅在本机 arm64 运行，使用临时签名、测试信任及隔离数据。命令行执行入口，未在 Finder 操作。未切换日常应用、历史库或配对，未调用真实模型。Intel 实机、跨机分发与钥匙串、物理多机断网和成员退出、现场升级回退、真实 Codeup MR 和 CI、3–5 人实际项目交付仍待验。
+
 Codex Team 0.9.0-alpha.24 (56) 备份和还原时保留已有文件 / 2026-12-25
 
 基线 beddf6d（PR #62）。在两种 Python 上复现 create 和 restore 覆盖中途写入的同名文件。本版在指定目标的上级目录内创建私有临时副本，完成校验后以 macOS renameatx_np 和 RENAME_EXCL 放入整份目录。目标已存在或文件系统不支持排他重命名时停止。目标为 History 时锁定所属收件箱。没有修改历史库、清单、MCP 和设备间协议格式。

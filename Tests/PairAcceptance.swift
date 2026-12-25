@@ -31,6 +31,10 @@ struct SessionKey: DeviceKeyStore {
     static func main() async {
         do {
             let args = CommandLine.arguments
+            if args.count == 2, args[1] == "--version" {
+                print("CodexTeamPair \(AppVersion.version) \(AppVersion.build)")
+                return
+            }
             if let action = args.dropFirst().first, ["verify-team","verify-pair"].contains(action) {
                 guard args.count == 3, !args[2].isEmpty else { throw Problem("待验 · 请指定本轮记录目录") }
                 let folder = URL(fileURLWithPath:args[2],isDirectory:true)

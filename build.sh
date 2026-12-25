@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.24
-build=56
+suffix=-alpha.25
+build=57
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -23,7 +23,7 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
 fi
 flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
 flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift InboxExport.swift InboxComparison.swift DevPlan.swift GitHubCI.swift GitHubPR.swift ModelQuota.swift IntakeHistory.swift)
-if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" ]]; then
+if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" || "${1:-}" == "--test-pair-kit" ]]; then
     compile_pair_test() {
         swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"
     }
@@ -36,19 +36,49 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
         fi
         exit 0
     fi
+    if [[ $# -gt 1 ]]; then echo "验收包打包不接受额外参数" >&2; exit 2; fi
     name="CodexTeam-Pair-$build"
     kit="$temp/inbox/$name"
     mkdir -m 700 "$temp/inbox"
-    mkdir "$kit"
+    mkdir -m 755 "$kit"
     for arch in arm64 x86_64; do compile_pair_test "$arch" "$temp/inbox/$arch"; done
     lipo -create "$temp/inbox/arm64" "$temp/inbox/x86_64" -output "$kit/CodexTeamPair"
+    chmod 755 "$kit/CodexTeamPair"
     codesign --force --sign - "$kit/CodexTeamPair"
     codesign --verify --strict --all-architectures "$kit/CodexTeamPair"
     install -m 755 Tests/run_pair.sh "$kit/双机验收.command"
     install -m 755 Tests/run_team.sh "$kit/多人验收.command"
+    archive="$temp/inbox/$name.zip"
+    unpacked="$temp/inbox/unpacked"
+    python3 -I -B Tests/check_pair_kit.py "$kit" "$archive" "$version$suffix" "$build" "$unpacked"
+    if [[ "$1" == "--test-pair-kit" ]]; then
+        # Run the actual Finder entry points and keep all local receipts in this build's temp tree.
+        (
+            cd "$unpacked/$name"
+            export TMPDIR="$temp/inbox"
+            check_kit_receipts() {
+                local launcher=$1 kind=$2 report
+                shift 2
+                if [[ $# != 1 || ! -d "$1" ]]; then
+                    echo "验收包自测未生成唯一的记录目录" >&2
+                    return 1
+                fi
+                report=$(printf '4\n%s\n' "$1" | "./$launcher")
+                if [[ "$report" != *"本机回环记录一致 · ${kind}待验 · 构建 $build · "* ]]; then
+                    echo "验收包自测未能离线核对本轮${kind}记录" >&2
+                    return 1
+                fi
+            }
+            printf '3\n' | ./双机验收.command
+            check_kit_receipts 双机验收.command 双机 "$TMPDIR"/CodexTeam-PairRecords.*
+            printf '3\n4\n' | ./多人验收.command
+            check_kit_receipts 多人验收.command 多机 "$TMPDIR"/CodexTeam-Records.*
+        )
+        echo "PASS pair kit loopback · 双机、多人入口本机演练及离线核对通过 · 物理多机待验"
+    fi
     mkdir -p dist
-    ditto -c -k --keepParent "$kit" "dist/$name.zip"
-    echo "dist/$name.zip"
+    mv -f "$archive" "dist/$name.zip"
+    LC_ALL=C shasum -a 256 "dist/$name.zip"
     exit 0
 fi
 if [[ $# == 0 || "${1:-}" == "--app-kit" || "${1:-}" == "--test-app-kit" ]]; then
