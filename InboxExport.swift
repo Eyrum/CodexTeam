@@ -141,6 +141,7 @@ struct MemberInboxPayload {
     struct Result {
         let target: DevPlan.Target
         let output: MemberInboxExport
+        let original: InboxReplyComparison.Original
     }
 
     // No suspension between checking the user's selections and publishing.
@@ -159,6 +160,10 @@ struct MemberInboxPayload {
         } catch {
             throw Problem("未导出本批清单，请选择本人可写的本机文件夹重试")
         }
-        return zip(ordered,payloads).map { Result(target:$0.target,output:$1.result(in:destination)) }
+        return zip(ordered,payloads).map { selection,payload in
+            let output = payload.result(in:destination)
+            let original = InboxReplyComparison.Original(member:selection.target.member,file:output.file,data:payload.data)
+            return Result(target:selection.target,output:output,original:original)
+        }
     }
 }

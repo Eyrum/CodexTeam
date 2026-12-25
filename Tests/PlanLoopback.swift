@@ -263,6 +263,16 @@ extension InviteLoopback {
                 }
                 let report = try InboxBatchComparison(files:paths,expected:indices.count)
                 try check(report.matched && report.lines.contains { $0.contains("交付与评审记录一致 1 单") })
+                let originals = results.map(\.original)
+                let responses = paths.enumerated().compactMap { $0.offset % 2 == 1 ? $0.element : nil }
+                let pinned = try InboxReplyComparison(originals:originals,replies:responses.reversed())
+                try check(pinned.matched && Set(pinned.entries.keys) == Set(indices.map { $0+1 }))
+                try check(pinned.entries[2]?.message.contains("交付与评审记录一致 1 单") == true)
+                let incomplete = try InboxReplyComparison(originals:originals,replies:Array(responses.dropFirst()))
+                try check(!incomplete.matched && incomplete.entries[results[0].target.member]?.message.contains("缺少") == true)
+                let extra = try InboxReplyComparison(originals:originals,replies:responses + [URL(fileURLWithPath:wrongMember)])
+                try check(!extra.matched && extra.foreign == 1 && extra.entries.values.allSatisfy(\.matched))
+                print("PASS batch replies · members \(results.map(\.target.member)) · reversed, missing and foreign")
                 let args = ["Tests/compare_inbox.py","compare-many",String(indices.count)] + paths.reversed().map(\.path)
                 let text = try await runInboxTool(participant,topic:topic,arguments:args)
                 try check(text.hasPrefix(([report.summary]+report.lines).joined(separator:"\n") + "\n"))

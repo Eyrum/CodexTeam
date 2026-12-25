@@ -101,4 +101,46 @@ func testInboxComparison() throws {
     }
     for count in [1,5] { try check((try? InboxBatchComparison(files:files,expected:count)) == nil) }
     print("PASS batch inbox files · full rounds, ordering, missing, duplicates, mixed results and strict loading")
+
+    // Enumerate ordered B selections (including duplicates) for every
+    // 2–4 member subset. Matching uses all 64 digits, even for shared prefixes.
+    let aFiles = try [files[0],files[1],file(a,digest),file(a,String(repeating:"c",count:64))]
+    let bFiles = try [files[3],files[2],file(b,digest),file(b,String(repeating:"c",count:64))]
+    let originals = try aFiles.enumerated().map { index,url in
+        InboxReplyComparison.Original(member:index+1,file:url,data:try Data(contentsOf:url))
+    }
+    var passed = 0, blocked = 0
+    for mask in 1..<16 where mask.nonzeroBitCount >= 2 {
+        let chosen = originals.filter { mask & (1 << ($0.member-1)) != 0 }
+        for code in 0..<(1 << (2*chosen.count)) {
+            let order = chosen.indices.map { (code >> ($0*2)) & 3 }
+            let report = try InboxReplyComparison(originals:chosen,replies:order.map { bFiles[$0] })
+            try check(report.matched == (order.sorted() == chosen.map { $0.member-1 }))
+            try check(report.foreign == order.filter { mask & (1 << $0) == 0 }.count)
+            for source in chosen {
+                let count = order.filter { $0 == source.member-1 }.count
+                let entry = report.entries[source.member]
+                try check(entry?.matched == (count == 1))
+                try check(entry?.message.contains(count == 0 ? "缺少" : count == 1 ? "一致" : "重复") == true)
+            }
+            if report.matched { passed += 1 } else { blocked += 1 }
+        }
+    }
+    try check(passed == 60 && blocked == 548)
+    let pair = Array(originals.prefix(2))
+    for (record,marker) in [(waiting,"等待"),(another,"主题不同"),(pending,"待回执"),(missing,"缺单")] {
+        let report = try InboxReplyComparison(originals:pair,replies:[bFiles[1],file(record,id)])
+        try check(!report.matched && report.entries[1]?.message.contains(marker) == true && report.entries[2]?.matched == true)
+    }
+    for invalid in [[],[link],[aFiles[0]],[folder],Array(repeating:bFiles[0],count:17)] {
+        try check((try? InboxReplyComparison(originals:pair,replies:invalid)) == nil)
+    }
+    try check((try? InboxReplyComparison(originals:[pair[0],pair[0]],replies:bFiles)) == nil)
+    // Replace both halves with an internally consistent pair from another batch.
+    try originals[2].data.write(to:aFiles[0])
+    try check(try InboxBatchComparison(files:[aFiles[0],bFiles[2],aFiles[1],bFiles[1]],expected:2).matched)
+    try check((try? InboxReplyComparison(originals:pair,replies:[bFiles[2],bFiles[1]])) == nil)
+    try fm.removeItem(at:aFiles[0])
+    try check((try? InboxReplyComparison(originals:pair,replies:bFiles)) == nil)
+    print("PASS batch reply files · \(passed) matched, \(blocked) blocked, original replacement and missing, wrong side and mixed results")
 }

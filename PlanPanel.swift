@@ -304,11 +304,36 @@ private struct BatchExportPanel: View {
     @State private var selection = [Int:InboxSelection]()
     @State private var results = [InboxSelection.Result]()
     @State private var choosing = false
+    @State private var choosingReplies = false
+    @State private var comparing = false
+    @State private var report: InboxReplyComparison?
     @State private var issue = ""
+
+    private func invalidateReport() {
+        report = nil
+        issue = "连接或开发单已变化，请重新核实并导出本批"
+    }
+
+    private func compareReplies(_ files: [URL]) {
+        guard selection.values.allSatisfy(\.isCurrent) else { invalidateReport(); return }
+        let originals = results.map(\.original)
+        comparing = true
+        Task { @MainActor in
+            defer { comparing = false }
+            do {
+                let comparison = try await Task.detached(priority:.userInitiated) {
+                    try InboxReplyComparison(originals:originals,replies:files)
+                }.value
+                guard selection.values.allSatisfy(\.isCurrent) else { invalidateReport(); return }
+                report = comparison
+            } catch let problem as Problem { issue = problem.localizedDescription }
+            catch { issue = "无法核对清单，请检查原始文件" }
+        }
+    }
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            Text("批量导出 A 端清单").font(.title2.bold())
+            Text(results.isEmpty ? "批量导出 A 端清单" : "核对本批成员清单").font(.title2.bold())
             if results.isEmpty {
                 Text("选择 2–4 条可信连接。每组导出当前主题的全部开发单，含其他父任务、已关闭和筛选隐藏的单。")
                     .fixedSize(horizontal:false,vertical:true)
@@ -325,20 +350,30 @@ private struct BatchExportPanel: View {
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
             } else {
-                Label("已保存 \(results.count) 份清单",systemImage:"checkmark.circle").font(.headline)
-                Text("请私下把每个轮次只交给对应成员。收到 B 端文件后，在主窗口选择「离线核对…」→「多组连接」。")
+                if comparing {
+                    ProgressView("正在核对本批原件和回传清单…").controlSize(.small)
+                } else if !issue.isEmpty {
+                    Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                } else if let report {
+                    Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                        .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
+                } else {
+                    Label("已保存 \(results.count) 份 A 端清单",systemImage:"checkmark.circle").font(.headline)
+                }
+                Text("请私下把轮次交给对应成员。每次选齐已收到的 B 端清单，顺序不限。保留本批 A 端原件，勿移动或修改。")
                     .fixedSize(horizontal:false,vertical:true)
                 ScrollView {
                     VStack(alignment:.leading,spacing:12) {
                         ForEach(results,id:\.target.member) { item in
                             if let source = selection[item.target.member] {
-                                BatchResultRow(peer:source.peer,source:source,item:item)
+                                BatchResultRow(peer:source.peer,source:source,item:item,
+                                               entry:report?.entries[item.target.member],invalidate:invalidateReport)
                             }
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(height:300)
-                Text("清单没有自动发送。轮次和单号对照表仅在本窗口显示，请勿分享截图。")
-                    .font(.callout).foregroundStyle(.secondary)
+                Text("清单未签名，结果仅反映导出时的记录。请另行确认身份、提交和 CI。轮次和单号对照表仅在本窗口显示，请勿分享截图。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             HStack {
                 if results.isEmpty {
@@ -348,11 +383,25 @@ private struct BatchExportPanel: View {
                 }
                 Spacer()
                 Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .disabled(comparing || choosingReplies)
                 if results.isEmpty {
                     Button("选择文件夹…") {
                         issue = ""
                         choosing = true
                     }.buttonStyle(.borderedProminent).disabled(!(2...4).contains(selection.count) || choosing)
+                } else {
+                    Button("核对 B 端清单…") {
+                        issue = ""
+                        report = nil
+                        choosingReplies = true
+                    }.buttonStyle(.borderedProminent).disabled(comparing || choosingReplies)
+                        .fileImporter(isPresented:$choosingReplies,allowedContentTypes:[.json],allowsMultipleSelection:true) { response in
+                            guard case .success(let files) = response else {
+                                issue = "无法打开 B 端清单，请重新选择"
+                                return
+                            }
+                            compareReplies(files)
+                        }
                 }
             }
         }.padding(22).frame(width:560)
@@ -403,6 +452,8 @@ private struct BatchResultRow: View {
     @ObservedObject var peer: Peer
     let source: InboxSelection
     let item: InboxSelection.Result
+    let entry: InboxReplyComparison.Entry?
+    let invalidate: () -> Void
     var body: some View {
         let output = item.output
         VStack(alignment:.leading,spacing:5) {
@@ -410,6 +461,11 @@ private struct BatchResultRow: View {
             Text(verbatim:"\(item.target.topic.projectId) / \(item.target.topic.conversationId)")
             Text(verbatim:output.file.lastPathComponent).font(.callout.monospaced()).foregroundStyle(.secondary)
             if peer.planTarget == item.target && source.isCurrent {
+                if let entry {
+                    Label(entry.message,systemImage:entry.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(entry.matched ? Color.green : .orange)
+                        .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                }
                 HStack {
                     Text(verbatim:output.round.uuidString).font(.callout.monospaced()).textSelection(.enabled)
                     Spacer()
@@ -423,9 +479,10 @@ private struct BatchResultRow: View {
                     Text(verbatim:output.mapping.joined(separator:"\n")).font(.callout.monospaced()).textSelection(.enabled)
                 }
             } else {
-                Text("连接或开发单已变化，请重新导出这一组。").foregroundStyle(.orange)
+                Text("连接或开发单已变化，请重新导出。").foregroundStyle(.orange)
             }
         }.padding(10).background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:10))
+            .onChange(of:source.isCurrent) { _,current in if !current { invalidate() } }
     }
 }
 

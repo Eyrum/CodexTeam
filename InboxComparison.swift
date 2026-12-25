@@ -79,7 +79,7 @@ struct InboxRecord: Decodable, Sendable {
         return data
     }
 
-    static func load(_ file: URL) throws -> Self {
+    static func load(_ file: URL, matching original: Data? = nil) throws -> Self {
         guard file.isFileURL else { throw Self.invalid }
         let fd = open(file.path,O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Problem("无法读取清单，请选择本机原始 JSON 文件") }
@@ -89,6 +89,7 @@ struct InboxRecord: Decodable, Sendable {
         guard fstat(fd,&info) == 0, info.st_mode & S_IFMT == S_IFREG,
               (1...off_t(limit)).contains(info.st_size),
               let data = try? handle.read(upToCount:limit+1), data.count == info.st_size,
+              original == nil || original == data,
               let record = try? JSONDecoder().decode(Self.self,from:data)
         else { throw Self.invalid }
         // Reject duplicate or unknown keys, missing nulls and rewritten files.
@@ -154,6 +155,77 @@ struct InboxComparison: Sendable {
         total = keys.count
         submitted = a.jobs.values.filter { $0.state == "submitted" }.count
         self.issues = issues
+    }
+}
+
+// Only the exporting window knows which member produced each A record.
+// Pin the exact bytes committed by the export, even if a different complete
+// A/B pair is subsequently placed at the same paths.
+struct InboxReplyComparison: Sendable {
+    struct Original: Sendable {
+        let member: Int
+        let file: URL
+        let data: Data
+    }
+
+    struct Entry: Sendable {
+        let matched: Bool
+        let message: String
+    }
+
+    let entries: [Int:Entry]
+    let foreign: Int
+    var matched: Bool { foreign == 0 && entries.values.allSatisfy(\.matched) }
+    var summary: String {
+        if matched { return "本批 \(entries.count) 组导出记录一致" }
+        let waiting = entries.values.filter { !$0.matched }.count
+        let extra = foreign > 0 ? " · 另有 \(foreign) 份不属于本批，请移除" : ""
+        return "待核对 · \(entries.count - waiting)/\(entries.count) 组一致" + extra
+    }
+
+    init(originals: [Original], replies: [URL]) throws {
+        guard (2...4).contains(originals.count), Set(originals.map(\.member)).count == originals.count,
+              originals.allSatisfy({ DevPlan.members.contains($0.member) }) else {
+            throw Problem("成员清单不完整，请重新导出本批")
+        }
+        guard (1...16).contains(replies.count) else { throw Problem("请选择 1–16 份 B 端清单") }
+        var byRound = [String:Int]()
+        var records = [Int:InboxRecord]()
+        for original in originals {
+            guard let a = try? InboxRecord.load(original.file,matching:original.data),
+                  a.side == .coordinator, byRound[a.round] == nil else {
+                throw Problem("成员 \(original.member) 的 A 端原件缺失、已变化或轮次重复，请检查原件或重新导出")
+            }
+            byRound[a.round] = original.member
+            records[original.member] = a
+        }
+        var responses = [Int:[InboxRecord]]()
+        var unrelated = 0
+        for (index,file) in replies.enumerated() {
+            guard let b = try? InboxRecord.loadSelection(file), b.side == .participant else {
+                throw Problem("第 \(index+1) 份不是可读取的 B 端原始清单，请重新选择")
+            }
+            guard let member = byRound[b.round] else { unrelated += 1; continue }
+            responses[member,default:[]].append(b)
+        }
+        foreign = unrelated
+        var result = [Int:Entry]()
+        for (member,a) in records {
+            let files = responses[member] ?? []
+            guard files.count == 1, let b = files.first else {
+                let message = files.isEmpty ? "缺少 B 端清单" : "B 端清单重复，共 \(files.count) 份"
+                result[member] = Entry(matched:false,message:message)
+                continue
+            }
+            do {
+                let report = try InboxComparison(a,b)
+                result[member] = Entry(matched:report.matched,
+                                       message:report.matched ? report.summary : report.issues.joined(separator:"\n"))
+            } catch let problem as Problem {
+                result[member] = Entry(matched:false,message:problem.localizedDescription)
+            }
+        }
+        entries = result
     }
 }
 
