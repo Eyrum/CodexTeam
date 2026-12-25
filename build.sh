@@ -5,8 +5,8 @@ app="Codex Team.app"
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
-suffix=-alpha.34
-build=66
+suffix=-alpha.35
+build=67
 cat > "$temp/AppVersion.swift" <<SWIFT
 enum AppVersion {
     static let version = "$version$suffix"
@@ -28,6 +28,10 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
         swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"
     }
     if [[ "$1" == "--test-pair" || "$1" == "--test-team" ]]; then
+        if [[ "$1" == "--test-team" && "${2:-}" == field && $# -gt 3 ]]; then
+            echo "现场清单只接受一份多人记录目录" >&2
+            exit 2
+        fi
         compile_pair_test "$(uname -m)" "$temp/check"
         if [[ "$1" == "--test-team" ]]; then
             bash Tests/run_team.sh "$temp/check" "${2:-local}" "${3:-}"
@@ -88,6 +92,12 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
             check_kit_receipts 多人验收.command 多机 "$TMPDIR"/CodexTeam-Records.*
             diff -rq "$TMPDIR"/CodexTeam-Records.* "$TMPDIR/team-copy"
             check_kit_receipts 多人验收.command 多机 "$TMPDIR/team-copy"
+            sheet=$(printf '6\n%s\n' "$TMPDIR/team-copy" | ./多人验收.command)
+            if [[ "$sheet" != *"本机回环 · 5 份角色记录一致 · 启动会话 1"* || "$sheet" != *"仍需跨机演练"* ]]; then
+                echo "现场清单未正确区分本机演练" >&2
+                exit 1
+            fi
+            echo "PASS team field checklist · 本机演练、现场待验"
         )
         echo "PASS pair kit loopback · 双机、多人入口本机演练、另存、单份检查及整轮核对通过 · 物理多机待验"
     fi

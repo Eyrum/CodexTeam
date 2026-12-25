@@ -76,7 +76,7 @@ struct TeamReceipt: AcceptanceReceipt {
         return "\(role) · \(count) 名成员"
     }
 
-    static func verify(in folder: URL, savingTo destination: String? = nil) throws -> String {
+    private static func checkedRound(in folder: URL) throws -> ([TeamReceipt], Summary) {
         let records = try load(in:folder,maximumRoles:5).sorted { $0.slot < $1.slot }
         let first = records[0]
         guard records.allSatisfy({ $0.run == first.run && $0.count == first.count && $0.mode == first.mode })
@@ -90,11 +90,60 @@ struct TeamReceipt: AcceptanceReceipt {
             guard member.jobs == host.jobs.filter({ $0.member == member.slot })
             else { throw Problem("待验 · 成员 \(member.slot) 与协调者记录不一致") }
         }
+        return (records,summary)
+    }
+
+    static func verify(in folder: URL, savingTo destination: String? = nil) throws -> String {
+        let (records,summary) = try checkedRound(in:folder)
+        let host = records[0]
         if let destination { try saveCopies(records,to:destination) }
         let kind = host.mode == "lan" ? "多机局域网记录一致 · 现场仍需人工核对"
             : (host.mode == "bonjour" ? "同机 Bonjour " : "本机回环") + "记录一致 · 多机待验"
         return "\(kind) · 构建 \(host.build) · 轮次 \(host.run.uuidString) · \(host.count) 名成员 · 启动会话 \(summary.distinctBoots)\n"
             + "交接 \(summary.handoff.joined(separator:" → ")) · 回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 已归档 · 成员 \(summary.departed) 退出 · 保留 \(summary.retained.count) 条连接"
+    }
+
+    // A complete LAN exercise still uses simulated jobs. Never infer a field
+    // result, device identity or project delivery from these unsigned files.
+    static func fieldChecklist(in folder: URL?) throws -> String {
+        let exercise: String
+        if let folder {
+            let (records,summary) = try checkedRound(in:folder)
+            let host = records[0]
+            let mode = host.mode == "lan" ? "多机局域网" : host.mode == "bonjour" ? "同机 Bonjour" : "本机回环"
+            let next = host.mode == "lan" ? "请当面核实设备与各端结果" : "仍需跨机演练"
+            exercise = """
+            \(mode) · \(records.count) 份角色记录一致 · 启动会话 \(summary.distinctBoots) · \(next)
+            模拟单回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 成员 \(summary.departed) 退出后保留 \(summary.retained.count) 条连接
+            """
+        } else {
+            exercise = "未载入多人记录。用菜单 1 和 2 跨机演练，收齐同一轮全部 JSON 后再选 6。"
+        }
+        return """
+        # Codex Team 现场核对清单
+
+        验收程序 \(AppVersion.version)（构建 \(AppVersion.build)） · 日期 ____ · 项目代号 ____ · 复核人代号 ____
+
+        \(exercise)
+
+        演练记录未签名，只反映模拟流程。现场各项均待验。请在内部副本逐项填写结论和脱敏记录号，缺少权限或证据时保留待验。
+
+        | 现场项目 | 需核实的记录 | 结论 | 记录号 |
+        | --- | --- | --- | --- |
+        | 物理设备 | 3–5 人及各自的 Mac、构建与包摘要、各端实际结果 | 待验 | |
+        | 项目分工 | 真实任务、领取人、开发与测试结果、交接和关闭回执 | 待验 | |
+        | 授权与撤销 | 各成员的项目范围、额度、撤销后拒绝新请求 | 待验 | |
+        | 评审与交付 | 原单、差异、评审、修复后提交、验收及两端记录 | 待验 | |
+        | GitHub PR | 任务、作者、来源与目标、提交、基准和可见 CI | 待验 | |
+        | Codeup MR | 本人权限、任务、作者、分支、源提交及目标基准 | 待验 | |
+        | Codeup CI | 对应源版本、检查明细、重跑和验收前复核结果 | 待验 | |
+        | 断线恢复 | 实际断网时间、重连前后计数、补发无重复、其他成员可继续 | 待验 | |
+        | 成员退出 | 专用配对撤销、其他连接保留、替换设备隔离 | 待验 | |
+        | 升级 | 独立备份、旧版到新版、钥匙串与原主题、待同步和评审 | 待验 | |
+        | 回退 | 保留新版副本、旧版独立还原、原单与进度、重启接单关闭 | 待验 | |
+
+        发现越权、重复执行或数据回退时停止并记录失败。不要粘贴凭据、私有链接、原始 JSON 或日志。
+        """
     }
 }
 

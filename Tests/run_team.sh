@@ -5,7 +5,7 @@ unset CODEXTEAM_RECEIPT_DESTINATION
 if [[ $# == 0 ]]; then
     binary="$(cd "$(dirname "$0")" && pwd)/CodexTeamPair"
     printf 'Codex Team · 多人分工自动验收\n仅使用临时数据。请在可信局域网内运行，勿分享验收码、终端截图或日志。\n'
-    read -r -p '1 协调者  /  2 成员加入  /  3 本机自测  /  4 核对整轮  /  5 检查单份记录  > ' choice
+    read -r -p '1 协调者  /  2 成员加入  /  3 本机自测  /  4 核对整轮  /  5 检查单份记录  /  6 现场核对清单  > ' choice
     case "$choice" in
         1) mode=host ;;
         2) mode=join ;;
@@ -14,6 +14,8 @@ if [[ $# == 0 ]]; then
            exec "$binary" verify-team "$folder" ;;
         5) IFS= read -r -p '单份 JSON 文件的完整路径（无需引号） > ' file
            exec "$binary" inspect-team "$file" ;;
+        6) IFS= read -r -p '多人记录目录完整路径（无需引号，回车查看空表） > ' folder
+           exec "$binary" field-team ${folder:+"$folder"} ;;
         *) echo '已取消'; exit 2 ;;
     esac
     if [[ "$mode" != join ]]; then
@@ -26,6 +28,7 @@ if [[ $# == 0 ]]; then
 else
     binary=$1
     mode=$2
+    if [[ "$mode" == field ]]; then exec "$binary" field-team ${3:+"$3"}; fi
     if [[ "$mode" == verify ]]; then exec "$binary" verify-team "${3:-}"; fi
     if [[ "$mode" == inspect ]]; then exec "$binary" inspect-team "${3:-}"; fi
     count=${3:-2}
@@ -63,7 +66,7 @@ if [[ "$mode" == join ]]; then
     exit 0
 fi
 if [[ ! "$count" =~ ^[2-4]$ || ! "$mode" =~ ^(local|bonjour|host)$ ]]; then
-    echo '用法：./build.sh --test-team [local|bonjour|host] [2|3|4] 或 join 或 verify 目录 或 inspect 文件' >&2
+    echo '用法：./build.sh --test-team [local|bonjour|host] [2|3|4] 或 join 或 verify 目录 或 inspect 文件 或 field [目录]' >&2
     exit 2
 fi
 keys=""

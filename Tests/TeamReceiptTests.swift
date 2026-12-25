@@ -26,6 +26,33 @@ func testTeamReceipts() throws {
     require(report.contains("本机回环") && report.contains("多机待验"),"receipt mode")
     let all = try files.contentsOfDirectory(at:root,includingPropertiesForKeys:nil).sorted { $0.path < $1.path }
     let original = try all.map { try Data(contentsOf:$0) }
+    let empty = try TeamReceipt.fieldChecklist(in:nil)
+    require(empty.contains("未载入多人记录") && !empty.contains("角色记录一致"),"blank checklist")
+    let local = try TeamReceipt.fieldChecklist(in:root)
+    require(local.contains("本机回环 · 3 份角色记录一致 · 启动会话 1 · 仍需跨机演练")
+            && local.contains("1/2 → 2/2") && local.contains("成员 2 退出后保留 1 条连接"),"local checklist")
+    // Synthetic modes test the presentation only, not physical devices.
+    for mode in ["bonjour","lan"] {
+        for (index,bytes) in original.enumerated() {
+            var fixture = String(decoding:bytes,as:UTF8.self).replacingOccurrences(of:"local",with:mode)
+            if mode == "lan" {
+                fixture = fixture.replacingOccurrences(of:"\"distinctBoots\":1",with:"\"distinctBoots\":3")
+            }
+            try Data(fixture.utf8).write(to:all[index])
+        }
+        let sheet = try TeamReceipt.fieldChecklist(in:root)
+        require(sheet.contains(mode == "lan" ? "多机局域网 · 3 份角色记录一致 · 启动会话 3 · 请当面核实"
+                                           : "同机 Bonjour · 3 份角色记录一致 · 启动会话 1 · 仍需跨机演练"),"field mode")
+        for page in [empty,local,sheet] {
+            require(page.contains(AppVersion.version) && page.contains("构建 \(AppVersion.build)")
+                    && !page.contains(id.uuidString) && !page.contains(root.path)
+                    && !jobs.contains { page.contains($0.prefix) },"checklist privacy")
+            let rows = page.split(separator:"\n").filter { $0.hasPrefix("| ") }.dropFirst(2)
+            require(rows.count == 11 && rows.allSatisfy { $0.hasSuffix("| 待验 | |") },"field items still pending")
+        }
+    }
+    for index in all.indices { try original[index].write(to:all[index]) }
+    print("PASS team field checklist · blank, local, synthetic Bonjour and LAN, no identifiers, 11 pending")
     let copy = root.appendingPathComponent("副本")
     let saved = try TeamReceipt.verify(in:root,savingTo:copy.path)
     let verified = try TeamReceipt.verify(in:copy)
@@ -63,6 +90,7 @@ func testTeamReceipts() throws {
     try files.removeItem(at:copy)
     print("PASS team save · verified local set and single LAN member fixture")
     func reject(_ label: String, missing: String? = nil, repeated: String? = nil, conflict: String? = nil) {
+        require((try? TeamReceipt.fieldChecklist(in:root)) == nil,label + " yielded a checklist")
         do {
             _ = try TeamReceipt.verify(in:root,savingTo:copy.path)
             require(false,label)
