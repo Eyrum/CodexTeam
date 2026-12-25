@@ -141,13 +141,13 @@ extension InviteLoopback {
         Bridge.drain(owners[0])
         let reply = try JSONDecoder().decode(Packet.self,from:Data(contentsOf:request.appendingPathExtension("reply")))
         try check(reply.text.contains(ids[0].uuidString) && !ids.dropFirst().contains { reply.text.contains($0.uuidString) })
-        try rejects { _ = try owners[0].exportMemberInbox(targets[0],to:exports) }
+        try rejects { _ = try owners[0].exportMemberInbox(targets[0],request:.reply(""),to:exports) }
         try rejects { _ = try owners[1].exportMemberInbox(targets[2],to:exports) }
         let round = UUID().uuidString
         let participant = workers[1], participantTarget = participant.planTarget!
-        try rejects { _ = try owners[1].exportMemberInbox(targets[1],replyingTo:round,to:exports) }
-        try rejects { _ = try participant.exportMemberInbox(participantTarget,replyingTo:"not-a-round",to:exports) }
-        try rejects { _ = try participant.exportMemberInbox(workers[2].planTarget!,replyingTo:round,to:exports) }
+        try rejects { _ = try owners[1].exportMemberInbox(targets[1],request:.reply(round),to:exports) }
+        try rejects { _ = try participant.exportMemberInbox(participantTarget,request:.reply("not-a-round"),to:exports) }
+        try rejects { _ = try participant.exportMemberInbox(workers[2].planTarget!,request:.reply(round),to:exports) }
         try check(FileManager.default.contentsOfDirectory(atPath:exports.path).isEmpty)
         if audit {
             // Keep all pairs live. Each worker exports from the primary
@@ -170,10 +170,15 @@ extension InviteLoopback {
                 try await wait("extra assignment") { arrived }
             }
             try await settle(1)
-            for i in 1...3 {
+            for i in owners.indices {
                 let owner = owners[i], worker = workers[i], target = targets[i]
                 let original = owner.jobs
                 let a = try owner.exportMemberInbox(target,to:exports)
+                if i == 0 {
+                    let path = try await exportInbox(owner,topic:topic,scope:target.scope,side:"A",round:a.round.uuidString)
+                    try check(Data(contentsOf:a.file) == Data(contentsOf:URL(fileURLWithPath:path)))
+                    print("PASS inbox A · primary native and MCP files identical")
+                }
                 let raw = try String(contentsOf:a.file,encoding:.utf8)
                 let permissions = try FileManager.default.attributesOfItem(atPath:a.file.path)[.posixPermissions] as? Int
                 let sensitive = [topic.projectId,topic.conversationId,plan.title,repo,"private-","confidential",
@@ -200,19 +205,19 @@ extension InviteLoopback {
             try owners[1].bind(nil)
             try await wait("export unbind") { participant.waitingForTopic }
             try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
-            try rejects { _ = try participant.exportMemberInbox(participantTarget,replyingTo:round,to:exports) }
+            try rejects { _ = try participant.exportMemberInbox(participantTarget,request:.reply(round),to:exports) }
             try owners[1].bind(topic)
             try await wait("export rebound") { owners[1].planTarget != nil && participant.planTarget != nil }
             try rejects { _ = try owners[1].exportMemberInbox(staleTarget,to:exports) }
-            try rejects { _ = try participant.exportMemberInbox(participantTarget,replyingTo:round,to:exports) }
+            try rejects { _ = try participant.exportMemberInbox(participantTarget,request:.reply(round),to:exports) }
             let rebound = participant.planTarget!
             try participant.bind(nil)
             try await wait("export reverse unbind") { owners[1].waitingForTopic }
-            try rejects { _ = try participant.exportMemberInbox(rebound,replyingTo:round,to:exports) }
+            try rejects { _ = try participant.exportMemberInbox(rebound,request:.reply(round),to:exports) }
             try participant.bind(topic)
             try await wait("export reverse rebound") { owners[1].planTarget != nil && participant.planTarget != nil }
-            try rejects { _ = try participant.exportMemberInbox(rebound,replyingTo:round,to:exports) }
-            try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 3)
+            try rejects { _ = try participant.exportMemberInbox(rebound,request:.reply(round),to:exports) }
+            try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 4)
             print("PASS member inbox isolation · main only, wrong member, same round, local and remote rebind")
             return
         }
@@ -387,7 +392,7 @@ extension InviteLoopback {
         try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         precondition(fourth.removalImpact == nil)
         try await wait("revoke one") { !workers[3].online }
-        try rejects { _ = try workers[3].exportMemberInbox(former,replyingTo:round,to:exports) }
+        try rejects { _ = try workers[3].exportMemberInbox(former,request:.reply(round),to:exports) }
         precondition(owners.prefix(3).allSatisfy { $0.planTarget != nil })
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let newStore = TestKeyStore()
@@ -420,8 +425,8 @@ extension InviteLoopback {
         let newExport = try fourth.exportMemberInbox(fourth.planTarget!,to:exports)
         try check(newExport.mapping.count == 1 && newExport.mapping[0].hasSuffix(fourth.jobs[0].id.uuidString.prefix(8)))
         let number = newExport.round.uuidString
-        try rejects { _ = try replacementWorker.exportMemberInbox(former,replyingTo:number,to:exports) }
-        let b = try replacementWorker.exportMemberInbox(replacementWorker.planTarget!,replyingTo:number,to:exports)
+        try rejects { _ = try replacementWorker.exportMemberInbox(former,request:.reply(number),to:exports) }
+        let b = try replacementWorker.exportMemberInbox(replacementWorker.planTarget!,request:.reply(number),to:exports)
         try check(b.mapping == newExport.mapping && b.side == .participant && b.round == newExport.round)
         try check(FileManager.default.contentsOfDirectory(atPath:exports.path).count == 3)
         print("PASS member export · pending ACK, revocation, stale targets and replacement A/B")

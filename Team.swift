@@ -1,6 +1,7 @@
 import SwiftUI
 import CryptoKit
 import AppKit
+import UniformTypeIdentifiers
 
 @main enum Team {
     @MainActor static func start(_ peer: Peer, additional: [Peer] = []) {
@@ -161,6 +162,7 @@ struct Dashboard: View {
     var memberSettings = false
     @Environment(\.dismiss) private var dismiss
     @State private var showPlans = false
+    @State private var showComparison = false
     @State private var code = ""
     @State private var message = ""
     @State private var mode = "ask"
@@ -474,6 +476,8 @@ struct Dashboard: View {
                     if peer.topic != nil { Text("发布评审").tag("review") }
                 }.labelsHidden().pickerStyle(.segmented).frame(width: peer.topic == nil ? 160 : 242)
                 Spacer()
+                Button("离线核对…") { showComparison = true }
+                    .help("只读两份开发单清单，无需连接或运行模型")
                 Button("填入验收题") {
                     mode = "delegate"
                     message = "请计算 37 × 19，只返回 TEAM- 加上计算结果。"
@@ -500,6 +504,7 @@ struct Dashboard: View {
             if memberSettings { settings } else { mainPanel }
         }
         .sheet(isPresented:$showPlans) { PlanPanel(members:[peer] + additional) }
+        .sheet(isPresented:$showComparison) { InboxComparisonPanel() }
         .sheet(isPresented: $showImport) {
             if let topic = peer.topic { HistoryImportPanel(peer: peer, topic: topic) }
         }
@@ -523,6 +528,93 @@ struct Dashboard: View {
         .onChange(of: peer.online) { _, online in
             tip = ""
             if !online { parent = ""; review = ""; mode = "ask"; message = "" }
+        }
+    }
+}
+
+// Deliberately independent of Dashboard's peers, history and permissions.
+private struct InboxComparisonPanel: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var records: [MemberInboxExport.Side:InboxRecord] = [:]
+    @State private var side = MemberInboxExport.Side.coordinator
+    @State private var choosing = false
+    @State private var loading = false
+    @State private var report: InboxComparison?
+    @State private var issue = ""
+
+    private func source(_ role: MemberInboxExport.Side) -> some View {
+        HStack {
+            Text(role == .coordinator ? "A 端 · 发起方" : "B 端 · 回应方").font(.headline)
+            Spacer()
+            if let record = records[role] {
+                Text("\(record.jobs.count) 单 · 轮次 \(record.round.prefix(12))").monospacedDigit()
+            }
+            Button(records[role] == nil ? "选择清单…" : "重新选择…") {
+                side = role
+                records[role] = nil
+                report = nil
+                issue = ""
+                choosing = true
+            }.disabled(loading || choosing)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("离线核对开发单").font(.title2.bold())
+            Text("请选择同一轮的两份原始 JSON 文件。只读取所选文件，不连接设备或更改开发单。")
+                .foregroundStyle(.secondary)
+            source(.coordinator)
+            source(.participant)
+            Divider()
+            if loading {
+                ProgressView("正在读取清单…").controlSize(.small)
+            } else if !issue.isEmpty {
+                Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+            } else if let report {
+                Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
+                if !report.matched {
+                    Text("用核对码查找各端保留的单号前缀，再核实原单。").foregroundStyle(.secondary)
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:8) {
+                            ForEach(report.issues.indices,id:\.self) { index in
+                                Text(verbatim:report.issues[index])
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(height:160)
+                }
+            }
+            Text("文件未签名。结果只反映导出时的记录，设备身份、平台提交和 CI 仍需独立核对。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.textSelection(.enabled).padding(22).frame(width:540)
+        .fileImporter(isPresented:$choosing,allowedContentTypes:[.json]) { selection in
+            guard case .success(let file) = selection else {
+                issue = "无法打开清单，请重新选择"
+                return
+            }
+            let expected = side
+            loading = true
+            Task { @MainActor in
+                defer { loading = false }
+                do {
+                    let record = try await Task.detached(priority:.userInitiated) {
+                        let access = file.startAccessingSecurityScopedResource()
+                        defer { if access { file.stopAccessingSecurityScopedResource() } }
+                        return try InboxRecord.load(file)
+                    }.value
+                    guard record.side == expected else { throw Problem("请为 \(expected.rawValue) 端选择对应的文件") }
+                    records[expected] = record
+                    if let a = records[.coordinator], let b = records[.participant] {
+                        report = try InboxComparison(a,b)
+                    }
+                } catch let problem as Problem { issue = problem.localizedDescription }
+                catch { issue = "清单读取失败，请检查两端原始文件" }
+            }
         }
     }
 }

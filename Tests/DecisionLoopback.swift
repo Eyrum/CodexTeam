@@ -45,6 +45,22 @@ extension InviteLoopback {
         guard rebound == rebind, (process.terminationStatus == 0) == !expectFailure,
               !text.contains("fixture/project"), !peer.jobs.contains(where:{ text.contains($0.id.uuidString) })
         else { throw Problem("收件箱脚本退出状态或脱敏异常，请先构建本版应用") }
+        if arguments.count == 4, arguments[1] == "compare" {
+            let expected: String
+            do {
+                let first = try InboxRecord.load(URL(fileURLWithPath:arguments[2]))
+                let second = try InboxRecord.load(URL(fileURLWithPath:arguments[3]))
+                // Read in reverse order to exercise A/B role normalization.
+                let report = try InboxComparison(second,first)
+                expected = report.matched
+                    ? report.summary + " · 设备身份、平台提交和 CI 仍需独立核对"
+                    : report.issues.map { "待核对 · " + $0 }.joined(separator:"\n")
+            } catch let problem as Problem {
+                expected = "待核对 · " + problem.localizedDescription
+            }
+            guard text == expected + "\n" else { throw Problem("应用和脚本的清单核对结果不同") }
+            print("PASS offline comparison · Swift and Python agree · \(expectFailure ? "blocked" : "matched")")
+        }
         return text
     }
 
@@ -68,13 +84,13 @@ extension InviteLoopback {
             let folder = Bridge.folder.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
             let original = peer.jobs, pending = peer.pendingSync, intake = peer.intake
-            let native = try peer.exportMemberInbox(target,replyingTo:round.lowercased(),to:folder)
+            let native = try peer.exportMemberInbox(target,request:.reply(round.lowercased()),to:folder)
             let permissions = try FileManager.default.attributesOfItem(atPath:native.file.path)[.posixPermissions] as? Int
             guard native.side == .participant, native.round.uuidString == round.uppercased(),
                   native.file.lastPathComponent.hasPrefix("CodexTeam-B-"), permissions == 0o600,
                   native.mapping.count == original.count, peer.jobs == original,
                   peer.pendingSync == pending, peer.intake == intake,
-                  (try? peer.exportMemberInbox(target,replyingTo:round,to:folder)) == nil,
+                  (try? peer.exportMemberInbox(target,request:.reply(round),to:folder)) == nil,
                   try Data(contentsOf:native.file) == Data(contentsOf:file)
             else { throw Problem("B 端窗口导出和脚本不一致，或导出改变了原单") }
             print("PASS inbox B · \(original.count) · native and MCP files identical")

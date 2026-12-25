@@ -1,0 +1,152 @@
+import Darwin
+import Foundation
+
+// The same whitelist and compact representation apply to both export
+// and import. Neither reading nor comparison has access to a live Peer.
+struct InboxRecord: Decodable, Sendable {
+    struct Row: Decodable, Sendable {
+        let direction, state: String
+        let sync: String?
+        let accepted, closed: Bool
+        let delivery, reviews: String?
+    }
+
+    static let version = "CodexTeam.inbox.2"
+    private static let limit = 1024 * 1024
+    private static var invalid: Problem { Problem("记录格式无效，请保留原文件并重新导出") }
+
+    let format: String
+    let side: MemberInboxExport.Side
+    let round, topic: String
+    let pair: String?
+    let state: String
+    let overlap: Int
+    let jobs: [String:Row]
+
+    private static func digest(_ value: String?) -> Bool {
+        guard let value, value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    // Foundation's .sortedKeys can order digit runs numerically on macOS.
+    // The Python reader requires lexicographic order, including job keys.
+    private static func object(_ fields: [String:Data]) throws -> Data {
+        let encoder = JSONEncoder()
+        var data = Data("{".utf8)
+        for (key,value) in fields.sorted(by:{ $0.key < $1.key }) {
+            if data.count > 1 { data.append(UInt8(ascii:",")) }
+            data.append(try encoder.encode(key))
+            data.append(UInt8(ascii:":"))
+            data.append(value)
+        }
+        data.append(UInt8(ascii:"}"))
+        return data
+    }
+
+    func encoded() throws -> Data {
+        if format == "CodexTeam.inbox.1" { throw Problem("旧文件仅含状态，请双方用构建 48 或更新版本重新导出") }
+        guard format == Self.version, Self.digest(round), Self.digest(topic),
+              (state == "ready" && Self.digest(pair)) || (state == "waiting" && pair == nil),
+              overlap >= 0, overlap <= jobs.values.filter({ $0.sync == "conflict" }).count
+        else { throw Self.invalid }
+        let encoder = JSONEncoder()
+        var rows: [String:Data] = [:]
+        for (key,row) in jobs {
+            guard Self.digest(key), row.direction == "incoming" || row.direction == "outgoing",
+                  row.state != "sending" || row.direction == "outgoing",
+                  row.sync == nil || row.sync == "pending" || row.sync == "conflict",
+                  DevLifecycle.validReview(state:row.state,accepted:row.accepted,closed:row.closed)
+            else { throw Self.invalid }
+            var fields = try [
+                "direction":encoder.encode(row.direction), "state":encoder.encode(row.state),
+                "sync":encoder.encode(row.sync), "accepted":encoder.encode(row.accepted),
+                "closed":encoder.encode(row.closed)
+            ]
+            if state == "ready" && row.state == "submitted" {
+                guard Self.digest(row.delivery), Self.digest(row.reviews)
+                else { throw Problem("交付或评审核对值无效，请重新导出") }
+                fields["delivery"] = try encoder.encode(row.delivery)
+                fields["reviews"] = try encoder.encode(row.reviews)
+            } else if row.delivery != nil || row.reviews != nil { throw Self.invalid }
+            rows[key] = try Self.object(fields)
+        }
+        let data = try Self.object([
+            "format":encoder.encode(format), "side":encoder.encode(side.rawValue), "state":encoder.encode(state),
+            "topic":encoder.encode(topic), "round":encoder.encode(round), "pair":encoder.encode(pair),
+            "overlap":encoder.encode(overlap), "jobs":Self.object(rows)
+        ])
+        guard data.count <= Self.limit else { throw Problem("清单超过 1 MiB，请保留原单并人工核对") }
+        return data
+    }
+
+    static func load(_ file: URL) throws -> Self {
+        guard file.isFileURL else { throw Self.invalid }
+        let fd = open(file.path,O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Problem("无法读取清单，请选择本机原始 JSON 文件") }
+        let handle = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd,&info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              (1...off_t(limit)).contains(info.st_size),
+              let data = try? handle.read(upToCount:limit+1), data.count == info.st_size,
+              let record = try? JSONDecoder().decode(Self.self,from:data)
+        else { throw Self.invalid }
+        // Reject duplicate or unknown keys, missing nulls and rewritten files.
+        guard try record.encoded() == data else { throw Self.invalid }
+        return record
+    }
+}
+
+struct InboxComparison: Sendable {
+    let total, submitted: Int
+    let issues: [String]
+    var matched: Bool { issues.isEmpty }
+
+    var summary: String {
+        guard matched else { return "待核对 · \(issues.count) 项" }
+        let result = submitted > 0 ? "PR/MR 交付与评审记录一致 \(submitted) 单" : "仅核对状态，无 PR/MR 交付"
+        return "两份收件箱记录一致 · \(total) 单 · \(result)"
+    }
+
+    init(_ first: InboxRecord, _ second: InboxRecord) throws {
+        guard first.side != second.side else { throw Problem("缺少另一端记录，请分别提供 A 和 B") }
+        let (a,b) = first.side == .coordinator ? (first,second) : (second,first)
+        guard a.round == b.round else { throw Problem("核对轮次不同，请双方重新导出") }
+        guard a.topic == b.topic else { throw Problem("项目或主题不同，请核对原绑定") }
+        let ready = a.state == "ready" && b.state == "ready"
+        guard !ready || a.pair == b.pair else { throw Problem("两份记录来自不同绑定，请核对原设备并重新导出") }
+        var issues: [String] = []
+        for record in [a,b] where record.state != "ready" {
+            issues.append("\(record.side.rawValue) 端仍在等待对方绑定")
+        }
+        for record in [a,b] where record.overlap > 0 {
+            issues.append("\(record.side.rawValue) 端有 \(record.overlap) 张冲突单同时待发")
+        }
+        let keys = Set(a.jobs.keys).union(b.jobs.keys)
+        if keys.isEmpty { issues.append("双方均无可核对的开发单") }
+        for key in keys.sorted() {
+            var reasons: [String] = []
+            let left = a.jobs[key], right = b.jobs[key]
+            for (side,row) in [("A",left),("B",right)] {
+                guard let row else { reasons.append(side + " 端缺单"); continue }
+                if let sync = row.sync {
+                    reasons.append(side + (sync == "conflict" ? " 端有冲突" : " 端待回执"))
+                }
+            }
+            if let left, let right {
+                if left.direction == right.direction { reasons.append("两端方向相同") }
+                if left.state != right.state { reasons.append("状态不一致") }
+                if left.accepted != right.accepted { reasons.append("验收不一致") }
+                if left.closed != right.closed { reasons.append("关闭不一致") }
+                if ready, left.state == "submitted", right.state == "submitted" {
+                    if left.delivery != right.delivery { reasons.append("交付记录不一致") }
+                    if left.reviews != right.reviews { reasons.append("评审记录不一致") }
+                }
+            }
+            if !reasons.isEmpty { issues.append("\(key.prefix(12)) · " + reasons.joined(separator:"、")) }
+        }
+        total = keys.count
+        submitted = a.jobs.values.filter { $0.state == "submitted" }.count
+        self.issues = issues
+    }
+}

@@ -504,7 +504,7 @@ struct DevelopmentPanel: View {
                 Text("\(topic.projectId) / \(topic.conversationId)").foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
                 if let target = peer.planTarget, target.topic == topic {
-                    Button(peer.member == 1 ? "导出 B 端清单…" : "导出核对清单…") { exportTarget = target }
+                    Button("导出核对清单…") { exportTarget = target }
                         .disabled(inbox.isEmpty)
                         .help("仅导出此成员在当前主题的全部开发单状态和脱敏核对值")
                 }
@@ -651,15 +651,16 @@ private struct MemberExportPanel: View {
     @State private var result: MemberInboxExport?
     @State private var choosingFolder = false
     @State private var roundInput = ""
-    @State private var selectedRound: String?
+    @State private var startRound = false
+    @State private var request: MemberInboxExport.Request?
     @State private var error = ""
 
-    private var isReply: Bool { target.member == 1 }
+    private var isReply: Bool { target.member == 1 && !startRound }
     private var validRound: Bool { !isReply || MemberInboxExport.parseRound(roundInput) != nil }
 
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            Text(isReply ? "导出 B 端清单 · 主连接" : "导出核对清单 · \(target.label)")
+            Text(target.member == 1 ? "导出核对清单 · 主连接" : "导出核对清单 · \(target.label)")
                 .font(.title2.bold()).lineLimit(1)
             Text("\(target.topic.projectId) / \(target.topic.conversationId)").foregroundStyle(.secondary)
             if peer.planTarget != target {
@@ -671,7 +672,7 @@ private struct MemberExportPanel: View {
                     Spacer()
                     Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([result.file]) }
                 }
-                if isReply {
+                if result.side == .participant {
                     Text("请只把 B 端文件交给提供轮次的协作者。请勿发送截图或下方对照表。重连后请双方重新导出。")
                 } else {
                     Text("私下把本轮编号发给这位成员，请对方从主连接导出 B 端文件。重连后请双方重新导出。")
@@ -689,6 +690,13 @@ private struct MemberExportPanel: View {
                         .frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(height:100)
             } else {
+                if target.member == 1 {
+                    Picker("本端角色",selection:$startRound) {
+                        Text("A · 发起核对").tag(true)
+                        Text("B · 使用收到的轮次").tag(false)
+                    }.pickerStyle(.segmented).disabled(choosingFolder)
+                        .onChange(of:startRound) { _,_ in roundInput = ""; error = "" }
+                }
                 if isReply {
                     Text("请核实当前协作者和主题，粘贴对方提供的核对轮次。不要输入邀请码或设备密钥。")
                     TextField("本轮 UUID",text:$roundInput)
@@ -697,6 +705,8 @@ private struct MemberExportPanel: View {
                     if !roundInput.isEmpty && !validRound {
                         Text("请使用完整的 36 位 UUIDv4，保留连字符，不含空格。").foregroundStyle(.orange)
                     }
+                } else {
+                    Text("保存后会生成新的轮次编号。请将编号私下发给这位协作者，收到 B 端清单后在主窗口点「离线核对…」。")
                 }
                 Text("将导出此连接当前主题的全部 \(peer.jobs.count) 单，含已关闭和当前筛选隐藏的单。")
                 Text("文件包含方向、状态、验收、关闭、同步标记和交付核对值。文件未加密或签名，请仅与这位成员核对。")
@@ -708,20 +718,20 @@ private struct MemberExportPanel: View {
                 if result == nil && peer.planTarget == target {
                     Button("选择文件夹…") {
                         error = ""
-                        selectedRound = isReply ? roundInput : nil
+                        request = isReply ? .reply(roundInput) : .start
                         choosingFolder = true
                     }.buttonStyle(.borderedProminent).disabled(peer.jobs.isEmpty || !validRound)
                 }
             }
         }.padding(20).textSelection(.enabled).frame(width:500)
         .fileImporter(isPresented:$choosingFolder,allowedContentTypes:[.folder]) { selection in
-            guard case .success(let folder) = selection else {
+            guard let request, case .success(let folder) = selection else {
                 error = "无法打开文件夹，请重新选择"
                 return
             }
             let access = folder.startAccessingSecurityScopedResource()
             defer { if access { folder.stopAccessingSecurityScopedResource() } }
-            do { result = try peer.exportMemberInbox(target,replyingTo:selectedRound,to:folder) }
+            do { result = try peer.exportMemberInbox(target,request:request,to:folder) }
             catch { self.error = error.localizedDescription }
         }
     }

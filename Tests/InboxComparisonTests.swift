@@ -1,0 +1,78 @@
+import Foundation
+
+func testInboxComparison() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+    defer { try? fm.removeItem(at:folder) }
+    let path = folder.appendingPathComponent("test.json")
+    let id = String(repeating:"a",count:64), other = String(repeating:"a",count:63) + "b"
+    let digest = String(repeating:"f",count:64)
+    func check(_ ok: Bool, line: Int = #line) throws {
+        if !ok { throw Problem("离线核对断言失败 · \(line)") }
+    }
+    func row(_ direction: String = "incoming", _ state: String = "completed",
+             sync: String? = nil, accepted: Bool = true, closed: Bool = true) -> InboxRecord.Row {
+        .init(direction:direction,state:state,sync:sync,accepted:accepted,closed:closed,delivery:nil,reviews:nil)
+    }
+    func read(_ side: MemberInboxExport.Side, _ jobs: [String:InboxRecord.Row],
+              waiting: Bool = false, overlap: Int = 0, topic: String? = nil) throws -> InboxRecord {
+        let record = InboxRecord(format:InboxRecord.version,side:side,round:digest,topic:topic ?? digest,
+                                 pair:waiting ? nil : digest,state:waiting ? "waiting" : "ready",
+                                 overlap:overlap,jobs:jobs)
+        try record.encoded().write(to:path)
+        return try InboxRecord.load(path)
+    }
+    let a = try read(.coordinator,[id:row("outgoing")])
+    let b = try read(.participant,[id:row()])
+    try check(try InboxComparison(a,b).matched)
+    try check(try InboxComparison(b,a).summary.contains("仅核对状态"))
+    try check((try? InboxComparison(a,a)) == nil)
+    let another = try read(.participant,[id:row()],topic:other)
+    try check((try? InboxComparison(a,another)) == nil)
+    let missing = try read(.participant,[other:row()])
+    let gaps = try InboxComparison(a,missing).issues
+    try check(gaps.count == 2 && gaps[0].contains("B 端缺单") && gaps[1].contains("A 端缺单"))
+    try check(!gaps.joined().contains(id))
+    let empty = try InboxComparison(read(.coordinator,[:]),read(.participant,[:]))
+    try check(!empty.matched && empty.issues.first?.contains("均无") == true)
+    let waiting = try read(.participant,[id:row()],waiting:true)
+    try check(try InboxComparison(a,waiting).issues == ["B 端仍在等待对方绑定"])
+    let conflicts = try read(.coordinator,[id:row("outgoing",sync:"conflict")],overlap:1)
+    let pending = try read(.participant,[id:row("outgoing","claimed",sync:"pending",accepted:false,closed:false)])
+    let issues = try InboxComparison(pending,conflicts).issues.joined()
+    for label in ["同时待发","A 端有冲突","B 端待回执","方向相同","状态不一致","验收不一致","关闭不一致"] {
+        try check(issues.contains(label))
+    }
+
+    let original = String(decoding:try b.encoded(),as:UTF8.self)
+    let variants = [
+        ("\"jobs\":","\"private\":\"secret\",\"jobs\":"), ("\"closed\":true","\"closed\":true,\"closed\":true"),
+        ("\"sync\":null", "\"sync\":\"unknown\""), (",\"sync\":null",""), ("\"closed\":true","\"closed\":1"),
+        ("\"overlap\":0","\"overlap\":1"), ("\"overlap\":0","\"overlap\":false"), (id,id.uppercased()),
+        ("completed","submitted"), ("completed","sending"), ("completed","blocked"), ("completed","unknown"),
+        ("incoming","unknown"), ("\"accepted\":true","\"accepted\":false"), ("\"pair\":\"\(digest)\"","\"pair\":null"),
+        ("CodexTeam.inbox.2","CodexTeam.inbox.1"), ("\"side\":\"B\"","\"side\":\"C\""), ("ready","waiting")
+    ]
+    for (old,new) in variants {
+        let changed = original.replacingOccurrences(of:old,with:new)
+        try check(changed != original)
+        try Data(changed.utf8).write(to:path)
+        do {
+            _ = try InboxRecord.load(path)
+            throw Problem("异常文件未被拦截")
+        } catch let error as Problem {
+            try check(error.localizedDescription != "异常文件未被拦截" && !error.localizedDescription.contains("secret"))
+        }
+    }
+    for damaged in [Data(),Data((original + "\n").utf8),Data(original.utf8.dropLast()),Data(count:1024*1024 + 1)] {
+        try damaged.write(to:path)
+        try check((try? InboxRecord.load(path)) == nil)
+    }
+    try Data(original.utf8).write(to:path)
+    let link = folder.appendingPathComponent("link.json")
+    try fm.createSymbolicLink(at:link,withDestinationURL:path)
+    try check((try? InboxRecord.load(link)) == nil && (try? InboxRecord.load(folder)) == nil)
+    try check(try Data(contentsOf:path) == Data(original.utf8))
+    print("PASS offline inbox files · roles, scope, missing, sync, flags, \(variants.count) malformed variants, size and symlink")
+}

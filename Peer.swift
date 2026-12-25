@@ -1505,24 +1505,23 @@ extension Peer {
 
     // Capture a single pinned connection after the folder chooser returns.
     // No bridge request, cross-member lookup or suspension before writing.
-    func exportMemberInbox(_ target: DevPlan.Target, replyingTo number: String? = nil,
+    func exportMemberInbox(_ target: DevPlan.Target, request: MemberInboxExport.Request = .start,
                            to folder: URL) throws -> MemberInboxExport {
         let side: MemberInboxExport.Side
         let round: UUID
-        if member == 1 {
-            guard let number, let parsed = MemberInboxExport.parseRound(number) else {
+        switch request {
+        case .reply(let number):
+            guard member == 1 else { throw Problem("请在主连接上填写收到的核对轮次") }
+            guard let parsed = MemberInboxExport.parseRound(number) else {
                 throw Problem("请粘贴对方提供的本轮 UUID，不要输入邀请码或设备密钥")
             }
             side = .participant
             round = parsed
-        } else {
-            guard (2...4).contains(member), number == nil else {
-                throw Problem("请在主连接上填写收到的核对轮次")
-            }
+        case .start:
             side = .coordinator
             round = UUID()
         }
-        guard target == planTarget, let tags = try inboxTags(round:round) else {
+        guard DevPlan.members.contains(member), target == planTarget, let tags = try inboxTags(round:round) else {
             throw Problem("成员连接或主题已变化，请重新打开该成员的开发单")
         }
         return try MemberInboxExport(folder:folder,side:side,topic:target.topic,tags:tags,items:inbox,

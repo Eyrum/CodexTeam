@@ -26,15 +26,13 @@ struct InboxTags {
 // Only the file goes through the offline comparison tool. The round and
 // local mapping stay out of the file. See Tests/compare_inbox.py for v2.
 struct MemberInboxExport {
-    enum Side: String { case coordinator = "A", participant = "B" }
+    enum Side: String, Decodable, Sendable { case coordinator = "A", participant = "B" }
+    enum Request { case start, reply(String) }
 
     let side: Side
     let round: UUID
     let file: URL
     let mapping: [String]
-
-    private static let format = "CodexTeam.inbox.2"
-    private static let limit = 1024 * 1024
 
     // Match the CLI's canonical UUIDv4 input, including the RFC variant.
     // A well-formed round still needs to match the other file at comparison.
@@ -43,21 +41,6 @@ struct MemberInboxExport {
               id.uuidString.lowercased() == text.lowercased(),
               id.uuid.6 & 0xf0 == 0x40, id.uuid.8 & 0xc0 == 0x80 else { return nil }
         return id
-    }
-
-    // Foundation's .sortedKeys can order digit runs numerically on macOS.
-    // The file reader requires plain lexicographic order, including job keys.
-    private static func object(_ fields: [String:Data]) throws -> Data {
-        let encoder = JSONEncoder()
-        var data = Data("{".utf8)
-        for (key,value) in fields.sorted(by:{ $0.key < $1.key }) {
-            if data.count > 1 { data.append(UInt8(ascii:",")) }
-            data.append(try encoder.encode(key))
-            data.append(UInt8(ascii:":"))
-            data.append(value)
-        }
-        data.append(UInt8(ascii:"}"))
-        return data
     }
 
     init(folder: URL, side: Side, topic: Topic, tags: InboxTags, items: [DevInboxItem],
@@ -73,7 +56,7 @@ struct MemberInboxExport {
         func tag(_ parts: String...) throws -> String {
             // Match Python's compact ensure_ascii encoding, including UTF-16
             // surrogate pairs for supplementary characters in topic names.
-            let json = String(decoding:try encoder.encode([Self.format] + parts),as:UTF8.self)
+            let json = String(decoding:try encoder.encode([InboxRecord.version] + parts),as:UTF8.self)
             var ascii = Data()
             for unit in json.utf16 {
                 if unit < 127 { ascii.append(UInt8(unit)) }
@@ -83,34 +66,23 @@ struct MemberInboxExport {
         }
         let topicTag = try tag("topic",topic.projectId,topic.conversationId)
         let roundTag = try tag("round")
-        var rows: [String:Data] = [:], labels: [String] = []
+        var rows: [String:InboxRecord.Row] = [:], labels: [String] = []
         for item in items {
             let job = item.job
             let label = try tag("job",topicTag,job.id.uuidString)
             let accepted = job.accepted == true, closed = job.closed == true
             let sync: DevInboxItem.Sync? = conflicts.contains(job.id) ? .conflict :
                 pending.contains(job.id) ? .pending : nil
-            guard item.sync == sync, !job.incoming || job.state != .sending,
-                  DevLifecycle.validReview(state:job.state.rawValue,accepted:accepted,closed:closed)
-            else { throw Problem("开发单状态有变化，请重新核对") }
-            var fields = try [
-                "direction":encoder.encode(job.incoming ? "incoming" : "outgoing"),
-                "state":encoder.encode(job.state.rawValue), "sync":encoder.encode(sync?.rawValue),
-                "accepted":encoder.encode(accepted), "closed":encoder.encode(closed)
-            ]
-            if let delivery = tags.deliveries[job.id] {
-                fields["delivery"] = try encoder.encode(delivery.delivery)
-                fields["reviews"] = try encoder.encode(delivery.reviews)
-            }
-            rows[label] = try Self.object(fields)
+            guard item.sync == sync else { throw Problem("开发单状态有变化，请重新核对") }
+            let delivery = tags.deliveries[job.id]
+            rows[label] = .init(direction:job.incoming ? "incoming" : "outgoing",state:job.state.rawValue,
+                                sync:sync?.rawValue,accepted:accepted,closed:closed,
+                                delivery:delivery?.delivery,reviews:delivery?.reviews)
             labels.append("\(label.prefix(12)) · \(job.id.uuidString.prefix(8))")
         }
-        let data = try Self.object([
-            "format":encoder.encode(Self.format), "side":encoder.encode(side.rawValue), "state":encoder.encode("ready"),
-            "topic":encoder.encode(topicTag), "round":encoder.encode(roundTag), "pair":encoder.encode(tags.pair),
-            "overlap":encoder.encode(pending.intersection(conflicts).count), "jobs":Self.object(rows)
-        ])
-        guard data.count <= Self.limit else { throw Problem("清单超过 1 MiB，请保留原单并人工核对") }
+        let record = InboxRecord(format:InboxRecord.version,side:side,round:roundTag,topic:topicTag,
+                                 pair:tags.pair,state:"ready",overlap:pending.intersection(conflicts).count,jobs:rows)
+        let data = try record.encoded()
         self.side = side
         round = tags.round
         mapping = labels

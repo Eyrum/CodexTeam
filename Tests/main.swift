@@ -80,6 +80,7 @@ try MainActor.assumeIsolated { try runTrustedDiscoveryTests() }
 try runDevSyncTests()
 try runDevLifecycleTests()
 try testDevInbox()
+try testInboxComparison()
 try testClarifications()
 try testPRReviews()
 try testTeamReceipts()
