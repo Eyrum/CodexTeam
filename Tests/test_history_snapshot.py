@@ -1,0 +1,567 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
+import errno
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+from threading import Barrier
+import unittest
+from unittest.mock import Mock, patch
+
+import history_snapshot as snapshot
+
+
+class HistorySnapshotTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.source = self.root / "原库 ?#%.sqlite"
+        self.copy = self.root / "备份"
+        self.destination = self.root / "恢复"
+        self.db = sqlite3.connect(self.source)
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA wal_autocheckpoint=0")
+        self.db.execute("PRAGMA user_version=1")
+        for table, columns in snapshot.TABLES.items():
+            self.db.execute(f"CREATE TABLE {table} ({','.join(columns)})")
+        self.db.execute("INSERT INTO development VALUES('scope','task',?)",
+                        (json.dumps(dict(taskId="task", text="private-payload")),))
+        self.db.execute("INSERT INTO development_pending VALUES('scope','task','revision')")
+        self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
+        self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
+        self.db.commit()
+
+    def inbox_store(self):
+        source = self.root / "private-box" / "History" / snapshot.DATABASE
+        source.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(source)) as db:
+            self.db.backup(db)
+        return source
+
+    def test_busy_inbox_and_aliases_refused_before_open(self):
+        source = self.inbox_store()
+        box = source.parent.parent
+        alias = self.root / "alias"
+        alias.symlink_to(box, target_is_directory=True)
+        history = self.root / "alias-history"
+        history.symlink_to(source.parent, target_is_directory=True)
+        fd = os.open(box, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.object(sqlite3, "connect") as connect:
+            for path in (source, alias / "History" / snapshot.DATABASE, history / snapshot.DATABASE):
+                with self.assertRaisesRegex(SystemExit, "收件箱正在使用") as failed:
+                    snapshot.main(["create", str(path), str(self.copy)])
+                self.assertNotIn(box.name, str(failed.exception))
+                self.assertFalse(self.copy.exists())
+            connect.assert_not_called()
+        saved = snapshot.backup(self.source, self.copy)
+        self.assertEqual(snapshot.verify(self.copy), saved)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+
+    def test_backup_locks_through_verification_then_releases_on_error_and_success(self):
+        source = self.inbox_store()
+
+        def fail_verification(directory):
+            self.assertTrue((directory / snapshot.MANIFEST).is_file())
+            with self.assertRaisesRegex(ValueError, "收件箱正在使用"):
+                snapshot.backup(source, self.root / "competing")
+            raise ValueError("模拟校验失败")
+
+        with patch.object(snapshot, "verify", fail_verification):
+            with self.assertRaisesRegex(ValueError, "模拟校验失败"):
+                snapshot.backup(source, self.root / "failed")
+        self.assertFalse((self.root / "competing").exists())
+        self.assertFalse((self.root / "failed").exists())
+        saved = snapshot.backup(source, self.copy)
+        self.assertEqual(snapshot.backup(source, self.root / "retry"), saved)
+
+    def test_inbox_replaced_during_backup(self):
+        source = self.inbox_store()
+        box = source.parent.parent
+        with self.assertRaisesRegex(ValueError, "收件箱路径已改变"):
+            with snapshot.exclusive_source(source):
+                box.rename(self.root / "moved")
+                self.inbox_store()
+        snapshot.backup(source, self.copy)
+
+    def test_closed_wal_reader_requires_stable_file_without_sidecars(self):
+        source = self.inbox_store()
+        # Reproduce the system SQLite failure on either Python version.
+        original = sqlite3.connect
+        copyfile = shutil.copyfile
+        reader = Mock()
+        reader.execute.side_effect = sqlite3.OperationalError("unable to open database file")
+
+        def connect(path, **kwargs):
+            if path == source.resolve().as_uri() + "?mode=ro":
+                return reader
+            return original(path, **kwargs)
+
+        def change_during_copy(src, dest):
+            copyfile(src, dest)
+            if suffix:
+                Path(str(src) + suffix).touch()
+            else:
+                with src.open("ab") as stream:
+                    stream.write(b"changed")
+
+        with patch.object(sqlite3, "connect", connect):
+            saved = snapshot.backup(source, self.copy)
+            self.assertEqual(saved["counts"]["development_pending"], 1)
+            for suffix in ("-wal", "-shm", "-journal", ""):
+                with self.subTest(suffix=suffix), patch.object(shutil, "copyfile", change_during_copy):
+                    with self.assertRaisesRegex(ValueError, "日志" if suffix else "发生变化"):
+                        snapshot.backup(source, self.destination)
+                    self.assertFalse(self.destination.exists())
+                    if suffix:
+                        Path(str(source) + suffix).unlink()
+
+    def test_redirected_history_rejected(self):
+        source = self.inbox_store()
+        target = self.root / "redirected"
+        source.parent.rename(target)
+        source.parent.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "History"):
+            snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
+
+    def test_cli_wal_and_old_copy_are_independent(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            self.db.execute("DELETE FROM development_pending")
+            self.db.commit()
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(out.getvalue().count("PASS"), 3)
+        self.assertEqual({p.name for p in self.copy.iterdir()}, {"snapshot.json", "events.sqlite"})
+        self.assertEqual({p.name for p in self.destination.iterdir()}, {"events.sqlite"})
+        manifest = (self.copy / "snapshot.json").read_text()
+        for value in ("private-payload", "private-alias", str(self.source)):
+            self.assertNotIn(value, manifest + out.getvalue())
+        counts = json.loads(manifest)["counts"]
+        self.assertNotIn(snapshot.INBOUND, counts)
+        self.assertIn("接收冲突 旧库未记录", out.getvalue())
+        self.assertEqual((counts["development"], counts["development_pending"], counts["unconfirmed"]), (1, 1, 1))
+        with closing(sqlite3.connect(self.destination / "events.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT r FROM development_pending").fetchall(), [("revision",)])
+            self.assertEqual(db.execute("SELECT name FROM member_alias").fetchall(), [("private-alias",)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM development_pending").fetchone(), (0,))
+        for path in (self.copy, self.destination, self.copy / "snapshot.json",
+                     self.copy / "events.sqlite", self.destination / "events.sqlite"):
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_inbound_conflict_without_outbox(self):
+        self.db.execute("DELETE FROM development_pending")
+        self.db.execute("CREATE TABLE development_inbound_conflict(s,i,PRIMARY KEY(s,i))")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope','task')")
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        self.assertEqual(saved["counts"][snapshot.INBOUND], 1)
+        self.assertEqual(saved["counts"]["development_pending"], 0)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM development_inbound_conflict").fetchall(), [("scope", "task")])
+        self.db.execute("UPDATE development_inbound_conflict SET s='other'")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "接收冲突记录缺少原单"):
+            snapshot.backup(self.source, self.root / "orphan")
+        self.db.execute("ALTER TABLE development_inbound_conflict ADD COLUMN invalid")
+        with self.assertRaisesRegex(ValueError, "表结构"):
+            snapshot.backup(self.source, self.root / "invalid")
+
+    def test_existing_directories_never_overwritten(self):
+        saved = snapshot.backup(self.source, self.copy)
+        with self.assertRaises(FileExistsError):
+            snapshot.backup(self.source, self.copy)
+        self.destination.mkdir()
+        old = self.destination / "events.sqlite"
+        old.write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            snapshot.restore(self.copy, self.destination)
+        self.assertEqual(old.read_bytes(), b"existing")
+        self.assertEqual(snapshot.verify(self.copy), saved)
+
+    def test_backup_preserves_competing_database_and_does_not_add_manifest(self):
+        target = self.copy / snapshot.DATABASE
+        describe = snapshot.describe
+
+        def insert_target(path):
+            result = describe(path)
+            if not target.exists():
+                self.copy.mkdir(exist_ok=True)
+                target.write_bytes(b"competing database")
+            return result
+
+        with patch.object(snapshot, "describe", insert_target):
+            with self.assertRaises(FileExistsError):
+                snapshot.backup(self.source, self.copy)
+        self.assertEqual(target.read_bytes(), b"competing database")
+        self.assertEqual(list(self.copy.iterdir()), [target])
+        self.assertFalse(list(self.root.glob(".history-*")))
+
+    def test_restore_preserves_target_created_after_verification(self):
+        snapshot.backup(self.source, self.copy)
+        publish = snapshot.publish_exclusive
+        marker = b"other writer"
+        for kind in ("database", "empty", "file", "symlink"):
+            with self.subTest(kind=kind):
+                target = self.root / kind
+
+                def insert_target(fd, staged, name):
+                    self.assertFalse(target.exists())
+                    if kind == "symlink":
+                        target.symlink_to(self.root / "missing")
+                    elif kind == "file":
+                        target.write_bytes(marker)
+                    else:
+                        target.mkdir()
+                        if kind == "database":
+                            (target / snapshot.DATABASE).write_bytes(marker)
+                    before = target.lstat()
+                    try:
+                        publish(fd, staged, name)
+                    finally:
+                        self.assertTrue(os.path.samestat(before, target.lstat()))
+
+                with patch.object(snapshot, "publish_exclusive", insert_target):
+                    with self.assertRaises(FileExistsError):
+                        snapshot.restore(self.copy, target)
+                if kind == "database":
+                    self.assertEqual((target / snapshot.DATABASE).read_bytes(), marker)
+                elif kind == "empty":
+                    self.assertEqual(list(target.iterdir()), [])
+                elif kind == "file":
+                    self.assertEqual(target.read_bytes(), marker)
+                else:
+                    self.assertTrue(target.is_symlink())
+                self.assertFalse(list(self.root.glob(".history-*")))
+
+    def test_two_verified_restores_publish_only_one_complete_copy(self):
+        first = snapshot.backup(self.source, self.copy)
+        self.db.execute("DELETE FROM development_pending")
+        self.db.commit()
+        other = self.root / "other"
+        second = snapshot.backup(self.source, other)
+        self.assertNotEqual(first, second)
+        ready = Barrier(2, timeout=10)
+        publish = snapshot.publish_exclusive
+
+        def race(fd, staged, name):
+            ready.wait()
+            publish(fd, staged, name)
+
+        def restore_once(source):
+            try:
+                return snapshot.restore(source, self.destination)
+            except FileExistsError:
+                return None
+
+        with patch.object(snapshot, "publish_exclusive", race), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(restore_once, (self.copy, other)))
+        self.assertIn(results, ([first, None], [None, second]))
+        self.assertEqual(snapshot.describe(self.destination / snapshot.DATABASE), results[0] or results[1])
+        self.assertFalse(list(self.root.glob(".history-*")))
+
+    def test_restore_lock_alias_and_unsupported_volume(self):
+        saved = snapshot.backup(self.source, self.copy)
+        box = self.root / "box"
+        box.mkdir()
+        alias = self.root / "box-alias"
+        alias.symlink_to(box, target_is_directory=True)
+        target = alias / "History"
+        with snapshot.open_directory(box, lock=True):
+            with self.assertRaisesRegex(ValueError, "收件箱正在使用"):
+                snapshot.restore(self.copy, target)
+            self.assertEqual(list(box.iterdir()), [])
+            self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+        with patch.object(snapshot.ctypes, "CDLL") as lib, patch.object(snapshot.ctypes, "get_errno", return_value=errno.ENOTSUP):
+            lib.return_value.renameatx_np.return_value = -1
+            with self.assertRaisesRegex(ValueError, "不支持排他重命名"):
+                snapshot.restore(self.copy, target)
+        self.assertEqual(list(box.iterdir()), [])
+        self.assertEqual(snapshot.restore(self.copy, target), saved)
+        self.assertEqual(snapshot.describe(target / snapshot.DATABASE), saved)
+
+    def test_restore_rejects_extra_staged_log_and_releases_lock(self):
+        saved = snapshot.backup(self.source, self.copy)
+        target = self.root / "History"
+        copyfile = shutil.copyfile
+
+        def add_log(source, dest):
+            copyfile(source, dest)
+            Path(str(dest) + "-wal").touch()
+
+        with patch.object(shutil, "copyfile", add_log):
+            with self.assertRaisesRegex(ValueError, "恢复检查失败"):
+                snapshot.restore(self.copy, target)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
+        self.assertEqual(snapshot.restore(self.copy, target), saved)
+
+    def test_missing_source_symlink_and_future_version(self):
+        other = self.root / "missing"
+        with self.assertRaises(ValueError):
+            snapshot.backup(other, self.copy)
+        self.assertFalse(other.exists())
+        other.symlink_to(self.source)
+        with self.assertRaises(ValueError):
+            snapshot.backup(other, self.copy)
+        self.db.execute("PRAGMA user_version=2")
+        with self.assertRaisesRegex(ValueError, "版本"):
+            snapshot.backup(self.source, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone(), (2,))
+
+    def use_build_15_layout(self):
+        for name in ("help_draft_attempt", "member_alias", "dev_plan", "dev_child", "dev_handoff"):
+            self.db.execute(f"DROP TABLE {name}")
+        self.db.commit()
+
+    def test_build_15_round_trip(self):
+        self.use_build_15_layout()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(output.getvalue().count("父任务 旧库未记录"), 3)
+        restored = snapshot.describe(self.destination / snapshot.DATABASE)
+        self.assertEqual(restored, snapshot.verify(self.copy))
+        self.assertEqual(restored["counts"], dict(e=1, development=1, development_pending=1,
+                                                  remembered_topic=0, unconfirmed=1))
+
+    def test_build_15_rejects_partial_upgrade_and_orphan(self):
+        self.use_build_15_layout()
+        self.db.execute("CREATE TABLE dev_plan(id,j)")
+        with self.assertRaisesRegex(ValueError, "表结构"):
+            snapshot.backup(self.source, self.copy)
+        self.db.execute("DROP TABLE dev_plan")
+        self.db.execute("DELETE FROM development")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "缺少原单"):
+            snapshot.backup(self.source, self.copy)
+        self.assertFalse(self.copy.exists())
+
+    def test_wrong_schema_and_orphan_revision(self):
+        self.db.execute("UPDATE development_pending SET s='other'")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "缺少原单"):
+            snapshot.backup(self.source, self.copy)
+        self.assertFalse((self.copy / "snapshot.json").exists())
+        self.db.execute("DROP TABLE dev_child")
+        with self.assertRaisesRegex(ValueError, "表结构"):
+            snapshot.backup(self.source, self.destination)
+
+    @staticmethod
+    def reviewed_job():
+        reviews = ["00000000-0000-4000-8000-00000000000" + str(n) for n in range(3)]
+        return dict(taskId="task", state="submitted", incoming=True, repository="fixture/mobile",
+                    prURL="https://github.com/fixture/mobile/pull/12", headSHA="c"*40, tests="third",
+                    originalDelivery=dict(headSHA="a"*40, tests="private-payload\nfirst"),
+                    prReviews=[dict(reviewId=r, reviewedSHA=sha*40, text="request")
+                               for r, sha in zip(reviews, "ABB")],
+                    prReplies=[dict(reviewId=reviews[0], text="fix", delivery=dict(headSHA="b"*40, tests="second")),
+                               dict(reviewId=reviews[1], text="explanation"),
+                               dict(reviewId=reviews[2], text="fix", delivery=dict(headSHA="c"*40, tests="third"))])
+
+    def test_review_text_limits(self):
+        job = self.reviewed_job()
+        original = job["originalDelivery"]
+        original["tests"] = "a\n" + "b" * 5998
+        for entry, field in [(job["prReviews"][0], "text"), (job["prReplies"][0], "text"),
+                             (job["prReplies"][0]["delivery"], "tests")]:
+            for invalid in ("a\nb", "a\rb", "a\tb", "a\x00b", "a\u2028b", "a\u200eb", "汉"*201, "a"*601):
+                entry[field] = invalid
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    snapshot.check_review(job)
+            entry[field] = "汉"*200
+            snapshot.check_review(job)
+        original["tests"] += "x"
+        with self.assertRaises(ValueError):
+            snapshot.check_review(job)
+
+    def test_variation_selectors_in_review_fields(self):
+        job = self.reviewed_job()
+        for scalar in (0xE0100, 0xE0101, 0xE0102):
+            text = "核对葛" + chr(scalar) + "的显示"
+            job["prReviews"][0]["text"] = text
+            job["prReplies"][0]["text"] = text
+            job["prReplies"][0]["delivery"]["tests"] = text
+            snapshot.check_review(job)
+
+    def test_foundation_character_sets_before_backup_and_restore(self):
+        for index, (path, value) in enumerate([("$.originalDelivery.tests", "\u200b"),
+                                               ("$.prReviews[0].text", "a\U00013439b")]):
+            self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
+            self.db.commit()
+            copy = self.root / str(index)
+            manifest = snapshot.backup(self.source, copy)
+            sealed = copy / snapshot.DATABASE
+            with closing(sqlite3.connect(sealed)) as db:
+                for connection in (self.db, db):
+                    connection.execute("UPDATE development SET j=json_set(j,?,?)", (path, value))
+                    connection.commit()
+            manifest["sha256"] = snapshot.digest(sealed)
+            (copy / snapshot.MANIFEST).write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "评审"):
+                snapshot.backup(self.source, self.root / f"bad-{index}")
+            with self.assertRaisesRegex(ValueError, "评审"):
+                snapshot.verify(copy)
+            with self.assertRaisesRegex(ValueError, "评审"):
+                snapshot.restore(copy, self.destination)
+            self.assertFalse(self.destination.exists())
+
+    def test_inconsistent_review_stops_restore(self):
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        db_file = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(db_file)) as db:
+            db.execute("UPDATE development SET j=json_set(j,'$.tests','private-payload')")
+            db.commit()
+        # A previous build could seal a structurally sound SQLite file even
+        # when the current summary differed from the last repair.
+        saved["sha256"] = snapshot.digest(db_file)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "评审"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(self.destination.exists())
+        with self.assertRaises(SystemExit) as error:
+            snapshot.main(["verify", str(self.copy)])
+        self.assertNotIn("private-payload", str(error.exception))
+
+    def test_review_pending_explanation_and_fixes(self):
+        job = self.reviewed_job()
+        pending = dict(job, prReviews=job["prReviews"][:1], headSHA="a"*40, tests="initial")
+        del pending["originalDelivery"], pending["prReplies"]
+        explanation = dict(pending, prReplies=[dict(reviewId=pending["prReviews"][0]["reviewId"], text="answer")])
+        codeup = dict(job, incoming=False, repository="codeup:demo/product/mobile",
+                      prURL="https://codeup.aliyun.com/demo/product/mobile/change/12", accepted=True, closed=True)
+        for n, row in enumerate([pending, explanation, job, codeup]):
+            self.db.execute("UPDATE development SET j=?", (json.dumps(row),))
+            self.db.commit()
+            path = self.root / str(n)
+            self.assertEqual(snapshot.backup(self.source, path), snapshot.verify(path))
+
+    def test_ambiguous_job_and_wrong_task_id(self):
+        for n, raw in enumerate(['{"taskId":"other"}', '{"taskId":"task","taskId":"task"}',
+                                 'private-payload', '[]']):
+            with self.subTest(n=n):
+                self.db.execute("UPDATE development SET j=?", (raw,))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "开发单"):
+                    snapshot.backup(self.source, self.root / str(n))
+
+    def test_broken_review_chain_stops_backup(self):
+        changes = [
+            "json_remove(j,'$.originalDelivery')",
+            "json_set(j,'$.originalDelivery.headSHA','bad')",
+            "json_set(j,'$.prReviews[1].reviewedSHA',json_extract(j,'$.originalDelivery.headSHA'))",
+            "json_set(j,'$.prReplies[1].reviewId',json_extract(j,'$.prReviews[0].reviewId'))",
+            "json_set(j,'$.prReviews[2].reviewId',json_extract(j,'$.prReviews[1].reviewId'),"
+            "'$.prReplies[2].reviewId',json_extract(j,'$.prReviews[1].reviewId'))",
+            "json_set(j,'$.prReplies[2].delivery.headSHA',json_extract(j,'$.originalDelivery.headSHA'),"
+            "'$.headSHA',json_extract(j,'$.originalDelivery.headSHA'))",
+            "json_set(j,'$.prReplies[2].delivery.tests','wrong')",
+            "json_set(j,'$.prReplies',json('{}'))",
+            "json_set(j,'$.prReviews[1]',json('null'))",
+            "json_set(j,'$.prReplies[2].delivery',json('false'))",
+            "json_set(j,'$.state','claimed')",
+            "json_set(j,'$.prURL','https://github.com/other/mobile/pull/12')",
+            "json_set(j,'$.repository','codeup:demo/product/mobile')",
+            "json_set(j,'$.closed',json('true'))",
+            "json_set(j,'$.accepted',1)",
+            "json_set(json_remove(j,'$.prReplies[2]'),'$.accepted',json('true'),"
+            "'$.headSHA',json_extract(j,'$.prReplies[0].delivery.headSHA'),'$.tests','second')",
+        ]
+        for n, expression in enumerate(changes):
+            with self.subTest(expression=expression):
+                self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
+                self.db.execute("UPDATE development SET j=" + expression)
+                self.db.commit()
+                path = self.root / str(n)
+                with self.assertRaisesRegex(ValueError, "评审"):
+                    snapshot.backup(self.source, path)
+                self.assertFalse((path / snapshot.DATABASE).exists())
+
+    def add_handoff(self):
+        for plan in ("work", "other"):
+            self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (plan, json.dumps(dict(id=plan))))
+        for member, scope, task, state in ((1, "one", "old", "rejected"), (2, "two", "new", "completed")):
+            job = dict(taskId=task, incoming=False, closed=True, state=state, accepted=state == "completed")
+            self.db.execute("INSERT INTO development VALUES(?,?,?)", (scope, task, json.dumps(job)))
+            self.db.execute("INSERT INTO dev_child VALUES('work',?,?,?)", (member, scope, task))
+        self.db.execute("INSERT INTO dev_handoff VALUES('old','new')")
+        self.db.commit()
+
+    def test_plan_counts_and_invalid_links(self):
+        self.add_handoff()
+        counts = snapshot.backup(self.source, self.copy)["counts"]
+        self.assertEqual((counts["dev_plan"], counts["dev_child"], counts["dev_handoff"]), (2, 2, 1))
+        for sql, reason in (
+                ("DELETE FROM dev_plan WHERE id='work'", "分工"),
+                ("UPDATE dev_plan SET j='{}' WHERE id='work'", "父任务"),
+                ("DELETE FROM development WHERE i='old'", "分工"),
+                ("UPDATE development SET j='{}' WHERE i='old'", "分工"),
+                ("UPDATE dev_child SET member=5 WHERE i='old'", "分工"),
+                ("UPDATE dev_child SET member=2 WHERE i='old'", "原成员"),
+                ("DELETE FROM dev_child WHERE i='old'", "交接"),
+                ("DELETE FROM dev_child WHERE i='new'", "交接"),
+                ("UPDATE dev_child SET parent='other' WHERE i='new'", "交接"),
+                ("INSERT INTO dev_handoff VALUES('new','old')", "交接"),
+                ("UPDATE development SET j=json_remove(j,'$.closed') WHERE i='old'", "交接"),
+                ("UPDATE development SET j=json_set(j,'$.state','completed') WHERE i='old'", "交接")):
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.copy / snapshot.DATABASE)) as db:
+                db.execute(sql)
+                with self.assertRaisesRegex(ValueError, reason):
+                    snapshot.check_plans(db)
+                db.rollback()
+
+    def test_detached_handoff_stops_backup_and_restore(self):
+        self.add_handoff()
+        snapshot.backup(self.source, self.copy)
+        self.db.execute("DELETE FROM dev_child WHERE i='old'")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "交接"):
+            snapshot.backup(self.source, self.destination)
+        self.assertFalse((self.destination / snapshot.DATABASE).exists())
+        # Even a matching manifest from an older tool must pass the new link checks.
+        db_file = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(db_file)) as db:
+            db.execute("UPDATE dev_handoff SET previous='gone'")
+            db.commit()
+        manifest = self.copy / snapshot.MANIFEST
+        data = json.loads(manifest.read_text())
+        data["sha256"] = snapshot.digest(db_file)
+        manifest.write_text(json.dumps(data))
+        target = self.root / "stage"
+        with self.assertRaisesRegex(ValueError, "交接"):
+            snapshot.restore(self.copy, target)
+        self.assertFalse(target.exists())
+
+    def test_altered_manifest_database_and_sidecars_rejected(self):
+        saved = snapshot.backup(self.source, self.copy)
+        for suffix in ("-shm", "-wal", "-journal"):
+            sidecar = self.copy / ("events.sqlite" + suffix)
+            sidecar.touch()
+            with self.assertRaisesRegex(ValueError, "日志"):
+                snapshot.restore(self.copy, self.destination)
+            sidecar.unlink()
+        manifest = self.copy / "snapshot.json"
+        manifest.write_text(json.dumps(dict(saved, counts={})))
+        with self.assertRaisesRegex(ValueError, "清单"):
+            snapshot.restore(self.copy, self.destination)
+        manifest.write_text(json.dumps(saved))
+        (self.copy / "events.sqlite").write_bytes(b"truncated")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(self.destination.exists())

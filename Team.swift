@@ -1,15 +1,28 @@
 import SwiftUI
 import CryptoKit
 import AppKit
+import UniformTypeIdentifiers
 
 @main enum Team {
-    @MainActor static func start(_ peer: Peer) {
-        do { try Bridge.prepare() } catch { peer.record("MCP 目录不可用") }
+    // Initialized only by an app or loopback launch, before creating any Peer.
+    @MainActor private static let inboxOwner = Result { try InboxOwner(directory:Bridge.folder) }
+
+    @MainActor static func start(_ peer: Peer, additional: [Peer] = []) {
+        guard case .success(let owner) = inboxOwner else { return }
         peer.refreshLogin()
         Task {
+            var receiving = true
             while !Task.isCancelled {
-                Bridge.drain(peer)
+                if receiving {
+                    if owner.isCurrent {
+                        Bridge.drain(peer)
+                    } else {
+                        receiving = false
+                        peer.record("收件箱目录已变化，已停止接收本机 MCP 请求。请核对目录后重启应用。")
+                    }
+                }
                 peer.tick()
+                for member in additional { member.tick() }
                 try? await Task.sleep(for: .milliseconds(350))
             }
         }
@@ -28,38 +41,117 @@ import AppKit
         case "--loopback":
             guard let encoded = env["TEAM_TEST_KEY"], let key = Data(base64Encoded: encoded), key.count == 32,
                   env["TEAM_BOX"] != nil else { exit(2) }
-            let peer = Peer()
-            peer.testing = true
             do {
+                _ = try inboxOwner.get()
+                let peer = Peer()
+                peer.testing = true
                 if let port = env["TEAM_PORT"] { try peer.join("127.0.0.1:\(port)#\(encoded)") }
                 else { try peer.host(address: "127.0.0.1", key: key, port: 0) }
-                peer.allow = env["TEAM_TEST_ALLOW"] == "1"
+                peer.testIntakeOnConnect = env["TEAM_TEST_ALLOW"] == "1"
                 start(peer)
                 RunLoop.main.run()
             } catch { print(error.localizedDescription); exit(1) }
-        default: TeamApp.main()
+        default:
+            if case .failure(let error) = inboxOwner {
+                NSApplication.shared.activate()
+                let alert = NSAlert()
+                alert.messageText = "无法启动 Codex Team"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle:"关闭")
+                alert.runModal()
+                exit(1)
+            }
+            TeamApp.main()
         }
     }
 }
 
 @MainActor struct TeamApp: App {
     @StateObject private var peer: Peer
+    private let additional: [Peer]
     init() {
-        let node = Peer()
+        let quota = ModelQuota()
+        let node = Peer(quota:quota)
         _peer = StateObject(wrappedValue: node)
-        Team.start(node)
+        additional = DevPlan.members.dropFirst().map { Peer(member:$0,quota:quota) }
+        Team.start(node,additional:additional)
     }
     var body: some Scene {
-        Window("Codex Team", id: "team") { Dashboard(peer: peer) }
+        Window("Codex Team", id: "team") { Dashboard(peer:peer,additional:additional) }
             .windowResizability(.contentMinSize).defaultSize(width: 640, height: 660)
         MenuBarExtra("Codex Team", systemImage: peer.busy ? "bolt.horizontal.circle.fill" : "bubble.left.and.bubble.right") {
-            TeamMenu(peer: peer)
+            TeamMenu(peer:peer,additional:additional)
         }
+    }
+}
+
+struct IntakeControls: View {
+    @ObservedObject var peer: Peer
+
+    var body: some View {
+        let version = peer.intakeVersion
+        ForEach(Peer.Intake.allCases, id:\.self) { permission in
+            Toggle(permission.rawValue, isOn:Binding(
+                get: { peer.intake.contains(permission) },
+                set: { peer.setIntake(permission,enabled:$0,version:version) }
+            )).disabled(!peer.intake.contains(permission) && !peer.canEnable(permission))
+        }
+    }
+}
+
+struct IntakeHistoryButton: View {
+    @ObservedObject var peer: Peer
+    let binding: UUID
+    @State private var showing = false
+
+    var body: some View {
+        Button("授权记录") { showing = true }
+            .popover(isPresented:$showing) {
+                if binding == peer.bindingID, let topic = peer.topic, let entries = peer.intakeHistory {
+                    VStack(alignment:.leading,spacing:12) {
+                        HStack {
+                            Text("成员 \(peer.member) · \(topic.projectId)").font(.headline)
+                            Spacer()
+                            Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
+                        }
+                        if peer.member == 1 {
+                            let version = peer.intakeVersion
+                            let active = Peer.Intake.allCases.filter { peer.intake.contains($0) }
+                            HStack {
+                                Text("当前主题 \(topic.conversationId) · " + (active.isEmpty
+                                     ? "接单已关闭" : active.map(\.rawValue).joined(separator:"、")))
+                                Spacer()
+                                Button("关闭全部接单") { peer.closeIntake(version:version) }
+                                    .disabled(active.isEmpty)
+                            }
+                        }
+                        Divider()
+                        if entries.isEmpty {
+                            Text("此设备在本项目暂无授权变更记录。").foregroundStyle(.secondary)
+                        } else {
+                            ScrollView {
+                                LazyVStack(alignment:.leading,spacing:10) {
+                                    ForEach(entries) { entry in
+                                        VStack(alignment:.leading,spacing:3) {
+                                            Text(entry.date.formatted(date:.abbreviated,time:.standard))
+                                                .font(.caption).foregroundStyle(.secondary)
+                                            Text(entry.change.summary)
+                                        }
+                                    }
+                                }.frame(maxWidth:.infinity,alignment:.leading)
+                            }.frame(height:min(260,CGFloat(entries.count) * 72))
+                        }
+                        Text("仅保留本机本次运行最近 \(IntakeHistory.capacity) 条变更。这里显示此可信设备在本项目的所有主题，最新在前。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.padding(18).frame(width:430).fixedSize(horizontal:false,vertical:true)
+                }
+            }
     }
 }
 
 struct TeamMenu: View {
     @ObservedObject var peer: Peer
+    let additional: [Peer]
     @Environment(\.openWindow) var openWindow
     var body: some View {
         Text(peer.checking ? "模型自检中…" : peer.busy ? "Codex 正在处理任务" : peer.status)
@@ -67,8 +159,20 @@ struct TeamMenu: View {
             openWindow(id: "team")
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
-        Toggle("允许自动接单", isOn: $peer.allow).disabled(!peer.online)
-        Button("断开连接") { peer.stop() }
+        if peer.online {
+            Divider()
+            if peer.waitingForTopic {
+                Text("等待对方绑定同一主题 · 接单已暂停")
+            } else {
+                Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
+            }
+            IntakeControls(peer:peer)
+            let version = peer.intakeVersion
+            Button("关闭全部接单") { peer.closeIntake(version:version) }.disabled(peer.intake.isEmpty)
+            Divider()
+        }
+        Button("断开主连接") { peer.stop() }
+        Button("断开全部连接") { for node in [peer] + additional { node.stop() } }
         Divider()
         Button("退出 Codex Team") { peer.stopWake(); NSApp.terminate(nil) }
     }
@@ -76,6 +180,11 @@ struct TeamMenu: View {
 
 struct Dashboard: View {
     @ObservedObject var peer: Peer
+    var additional: [Peer] = []
+    var memberSettings = false
+    @Environment(\.dismiss) private var dismiss
+    @State private var showPlans = false
+    @State private var showComparison = false
     @State private var code = ""
     @State private var message = ""
     @State private var mode = "ask"
@@ -86,6 +195,7 @@ struct Dashboard: View {
     @State private var parent = ""
     @State private var review = ""
     @State private var showJobs = false
+    @State private var recheck: Peer.PRRecheck?
     @State private var showTrust = false
     @State private var showImport = false
     @State private var address = Dashboard.localIP()
@@ -172,7 +282,10 @@ struct Dashboard: View {
 
     var bindingControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !peer.resumeNote.isEmpty { Text(peer.resumeNote).font(.callout).foregroundStyle(.secondary) }
+            if !peer.resumeNote.isEmpty {
+                Text(peer.resumeNote).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal:false,vertical:true)
+            }
             if !peer.importNote.isEmpty { Text(peer.importNote).font(.callout).foregroundStyle(.secondary) }
             if let request = peer.invites.incoming, let offer = request.topic {
                 HStack {
@@ -196,7 +309,7 @@ struct Dashboard: View {
                             catch { tip = error.localizedDescription }
                         }.disabled(peer.invites.pending)
                     }
-                    if peer.canImport {
+                    if !memberSettings && peer.canImport {
                         Button("迁移旧历史…") { showImport = true }.disabled(peer.invites.pending)
                     }
                     Button("解除绑定") {
@@ -204,17 +317,37 @@ struct Dashboard: View {
                         catch { tip = error.localizedDescription }
                     }.disabled(peer.invites.pending)
                 }
-                HStack {
-                    TextField("关联任务 ID（可选）", text: $parent)
-                    Button("取回回执") {
-                        waiting = true
-                        peer.submit(Packet(id: UUID(), kind: "recover", text: "", topic: topic,
-                                           parentTaskId: parent.uppercased())) { ok, text in
-                            waiting = false
-                            tip = ok ? "已取回原回执" : text
-                        }
-                    }.disabled(peer.invites.pending || parent.isEmpty || waiting)
-                    TextField("引用评审 ID（可选）", text: $review)
+                if let budget = peer.projectBudget {
+                    HStack(spacing:10) {
+                        Picker("此成员在本项目的上限",selection:Binding(
+                            get: { budget.usage.limit },
+                            set: { limit in
+                                do { try peer.setProjectLimit(limit,for:budget); tip = "" }
+                                catch { tip = error.localizedDescription }
+                            }
+                        )) {
+                            ForEach(0...ModelQuota.maximum,id:\.self) { value in Text("\(value) 次").tag(value) }
+                        }.pickerStyle(.menu).fixedSize().disabled(peer.invites.pending)
+                        Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        IntakeHistoryButton(peer:peer,binding:peer.bindingID).id(peer.bindingID)
+                    }
+                    .help("本次启动内，同一可信设备在此项目的所有主题共用上限。文本任务与起草建议各扣一次，所有成员合计最多 8 次。")
+                }
+                if !memberSettings {
+                    HStack {
+                        TextField("关联任务 ID（可选）", text: $parent)
+                        Button("取回回执") {
+                            waiting = true
+                            peer.submit(Packet(id: UUID(), kind: "recover", text: "", topic: topic,
+                                               parentTaskId: parent.uppercased())) { ok, text in
+                                waiting = false
+                                tip = ok ? "已取回原回执" : text
+                            }
+                        }.disabled(peer.invites.pending || parent.isEmpty || waiting)
+                        TextField("引用评审 ID（可选）", text: $review)
+                    }
                 }
                 Text("此主题的任务、结果和发布的评审会保存在双方本机。").font(.caption).foregroundStyle(.secondary)
             } else if peer.supportsHistory {
@@ -242,18 +375,46 @@ struct Dashboard: View {
         }
     }
 
-    var body: some View {
+    @MainActor private var settings: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("成员 \(peer.member) · 连接设置").font(.title2.bold())
+                Text(peer.status).foregroundStyle(.secondary)
+                Spacer()
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            HStack {
+                Button(peer.trustCode != nil ? "核对设备" : "设备信任") { showTrust = true }
+                if peer.online { Button("断开") { peer.stop() } }
+                Spacer()
+                Text(peer.remoteInfo?.label ?? "尚未连接可信设备").foregroundStyle(.secondary)
+            }
+            if peer.online {
+                bindingControls
+                if let target = peer.prRecheck {
+                    PRRecheckBanner(job:target.job,reopen:{ recheck = target },
+                                    dismiss:{ peer.dismissPRRecheck(target) })
+                }
+            } else { pairing }
+            if !tip.isEmpty { Text(tip).foregroundStyle(.orange) }
+            Divider()
+            Text("双方核对设备并保存后，断开并使用可信连接重新加入。绑定父任务的项目和主题后即可分派。返回后保持连接。")
+                .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        }.padding(22).frame(width:640)
+    }
+
+    @MainActor private var mainPanel: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Image(systemName: "bubble.left.and.bubble.right.fill").font(.title).foregroundStyle(.teal)
                 Text("Codex Team").font(.title.bold())
                 Spacer()
+                if !additional.isEmpty { Button("任务分工") { showPlans = true } }
                 if peer.topic != nil {
-                    let count = peer.jobs.filter { $0.incoming && $0.state == .pending }.count
-                    Button(count == 0 ? "开发单" : "开发单 (\(count))") { showJobs = true }
+                    let count = peer.inbox.filter { $0.matches(.attention) }.count
+                    Button(count == 0 ? "开发单" : "开发单 · 待我处理 \(count)") { showJobs = true }
                         .disabled(peer.invites.pending)
                 }
-                Button("复制 MCP 配置") { copyConfig() }
                 Circle().fill(peer.online ? Color.green : Color.secondary).frame(width: 8, height: 8)
                 Text(peer.status)
                 if peer.online { Button("断开") { peer.stop(); tip = "" } }
@@ -266,6 +427,9 @@ struct Dashboard: View {
                     let features = [peer.supportsHistory ? "历史" : nil, peer.invites.supported ? "主题邀请" : nil,
                                     peer.supportsDevelopment ? "开发单" : nil, peer.supportsProgress ? "进度" : nil,
                                     peer.canRetry ? "重连" : nil, peer.supportsSync ? "补发" : nil, peer.supportsLifecycle ? "验收" : nil,
+                                    peer.supportsClarification ? "澄清" : nil, peer.supportsHelp ? "求助" : nil,
+                                    peer.supportsPRReview ? "PR 评审" : nil,
+                                    peer.supportsCodeup ? "Codeup MR" : nil,
                                     peer.trustedMode && peer.remoteInfo?.capabilities.contains("discoveryV1") == true ? "发现" : nil]
                         .compactMap { $0 }.joined(separator: " · ")
                     Text(features.isEmpty ? "仅文本协作" : "共同能力　\(features)")
@@ -277,9 +441,20 @@ struct Dashboard: View {
             HStack {
                 Text(peer.login)
                 Button("重新检查") { peer.refreshLogin() }.buttonStyle(.link)
+                Button("复制 MCP 配置") { copyConfig() }.buttonStyle(.link)
                 Spacer()
-                Text(peer.busy ? "正在处理接到的任务…" : "本次启动还可接 \(peer.remaining) 单")
+                Text(peer.busy ? "正在处理接到的任务…" : "本次启动合计剩余 \(peer.sessionRemaining) 次")
             }.foregroundStyle(.secondary)
+            if let query = peer.lastMCPQuery {
+                HStack(spacing:6) {
+                    Text("上次查询")
+                    Text(query.time, style:.time)
+                    Text("· MCP \(query.check.tool.label)")
+                    Text(query.check.hint ?? "与本机应用一致")
+                        .foregroundStyle(query.check.hint == nil ? Color.secondary : Color.orange)
+                }.font(.caption).textSelection(.enabled)
+                    .help("仅显示本次启动后最后一次 connection_status 查询。脚本也可发起查询，无法据此确认其他会话的版本。")
+            }
             HStack(spacing: 10) {
                 Image(systemName: peer.healthy == nil ? "circle.dashed" : peer.healthy == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(peer.healthy == nil ? Color.secondary : peer.healthy == true ? .green : .orange)
@@ -299,9 +474,18 @@ struct Dashboard: View {
             if !peer.online { pairing }
             else {
                 bindingControls
-                Toggle("允许对方自动唤起本机 Codex", isOn: $peer.allow).toggleStyle(.switch)
-                Text(peer.checking ? "自检时暂不接单，结束后恢复原设置。" : "接单会使用本机 ChatGPT 额度。仅发送可共享的文本，关闭窗口后仍可接单。")
-                    .font(.callout).foregroundStyle(.secondary)
+                if let target = peer.prRecheck {
+                    PRRecheckBanner(job:target.job, reopen:{ recheck = target },
+                                    dismiss:{ peer.dismissPRRecheck(target) })
+                }
+                HStack(spacing:16) {
+                    Text("允许接收").font(.callout.weight(.medium))
+                    IntakeControls(peer:peer).toggleStyle(.switch)
+                }
+                Text(peer.topic == nil
+                     ? "未绑定时仅可接收文本任务，会调用本机 Codex。绑定主题后需重新开启。"
+                     : "文本任务会调用本机 Codex。新开发单仍需本人批准。关闭窗口后授权保留，换绑或断线后关闭。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -324,6 +508,8 @@ struct Dashboard: View {
                     if peer.topic != nil { Text("发布评审").tag("review") }
                 }.labelsHidden().pickerStyle(.segmented).frame(width: peer.topic == nil ? 160 : 242)
                 Spacer()
+                Button("离线核对…") { showComparison = true }
+                    .help("只读两份开发单清单，无需连接或运行模型")
                 Button("填入验收题") {
                     mode = "delegate"
                     message = "请计算 37 × 19，只返回 TEAM- 加上计算结果。"
@@ -343,6 +529,14 @@ struct Dashboard: View {
             }
             Text(message.utf8.count > 6000 ? "消息超过 6000 字节" : tip).foregroundStyle(.secondary).lineLimit(2)
         }.padding(24).frame(minWidth: 630, minHeight: 650)
+    }
+
+    var body: some View {
+        Group {
+            if memberSettings { settings } else { mainPanel }
+        }
+        .sheet(isPresented:$showPlans) { PlanPanel(members:[peer] + additional) }
+        .sheet(isPresented:$showComparison) { InboxComparisonPanel() }
         .sheet(isPresented: $showImport) {
             if let topic = peer.topic { HistoryImportPanel(peer: peer, topic: topic) }
         }
@@ -352,11 +546,162 @@ struct Dashboard: View {
         .sheet(isPresented:$showJobs) {
             if let topic = peer.topic { DevelopmentPanel(peer:peer, topic:topic) }
         }
+        .sheet(item:$recheck) { target in
+            PRAcceptancePanel(peer:peer,job:target.job,binding:target.binding,topic:target.topic) { result in
+                recheck = nil
+                tip = result
+            }.id(target.id)
+        }
+        .onChange(of:peer.lifecycleBinding) { _,binding in
+            if recheck?.binding != binding { recheck = nil }
+        }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in peer.stopWake() }
         .onChange(of: peer.topic) { _,_ in showJobs = false; showImport = false }
         .onChange(of: peer.online) { _, online in
             tip = ""
             if !online { parent = ""; review = ""; mode = "ask"; message = "" }
+        }
+    }
+}
+
+// Deliberately independent of Dashboard's peers, history and permissions.
+private struct InboxComparisonPanel: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var records: [MemberInboxExport.Side:InboxRecord] = [:]
+    @State private var side = MemberInboxExport.Side.coordinator
+    @State private var choosing = false
+    @State private var loading = false
+    @State private var report: InboxComparison?
+    @State private var multiple = false
+    @State private var expectedGroups = 2
+    @State private var batch: InboxBatchComparison?
+    @State private var issue = ""
+
+    private func clearResults() {
+        records.removeAll()
+        report = nil
+        batch = nil
+        issue = ""
+    }
+
+    private func source(_ role: MemberInboxExport.Side) -> some View {
+        HStack {
+            Text(role == .coordinator ? "A 端 · 发起方" : "B 端 · 回应方").font(.headline)
+            Spacer()
+            if let record = records[role] {
+                Text("\(record.jobs.count) 单 · 轮次 \(record.round.prefix(12))").monospacedDigit()
+            }
+            Button(records[role] == nil ? "选择清单…" : "重新选择…") {
+                side = role
+                records[role] = nil
+                report = nil
+                issue = ""
+                choosing = true
+            }.disabled(loading || choosing)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("离线核对开发单").font(.title2.bold())
+            Picker("核对范围",selection:$multiple) {
+                Text("一组连接").tag(false)
+                Text("多组连接").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().disabled(loading || choosing)
+                .onChange(of:multiple) { _,_ in clearResults() }
+            if multiple {
+                Text("每组使用独立轮次。请一次选中各组的 A、B 两份 JSON，顺序不限。")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Picker("预期组数",selection:$expectedGroups) {
+                        ForEach(2...4,id:\.self) { Text("\($0) 组").tag($0) }
+                    }.frame(width:160).onChange(of:expectedGroups) { _,_ in clearResults() }
+                    Spacer()
+                    Button("选择多份清单…") {
+                        clearResults()
+                        choosing = true
+                    }
+                }.disabled(loading || choosing)
+            } else {
+                Text("请选择同一轮的两份原始 JSON 文件。只读取所选文件，不连接设备或更改开发单。")
+                    .foregroundStyle(.secondary)
+                source(.coordinator)
+                source(.participant)
+            }
+            Divider()
+            if loading {
+                ProgressView("正在读取清单…").controlSize(.small)
+            } else if !issue.isEmpty {
+                Label(issue,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+            } else if let batch {
+                Label(batch.summary,systemImage:batch.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.headline).foregroundStyle(batch.matched ? Color.green : .orange)
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:10) {
+                        ForEach(batch.entries.indices,id:\.self) { index in
+                            let entry = batch.entries[index]
+                            HStack(alignment:.firstTextBaseline,spacing:8) {
+                                Image(systemName:entry.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                                    .foregroundStyle(entry.matched ? Color.green : .orange).accessibilityHidden(true)
+                                VStack(alignment:.leading,spacing:3) {
+                                    if !entry.label.isEmpty {
+                                        Text(verbatim:entry.label).font(.headline).monospacedDigit()
+                                    }
+                                    Text(verbatim:entry.detail).font(.callout).fixedSize(horizontal:false,vertical:true)
+                                }
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:190)
+            } else if let report {
+                Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
+                if !report.matched {
+                    Text("用核对码查找各端保留的单号前缀，再核实原单。").foregroundStyle(.secondary)
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:8) {
+                            ForEach(report.issues.indices,id:\.self) { index in
+                                Text(verbatim:report.issues[index])
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(height:160)
+                }
+            }
+            Text("文件未签名。结果只反映导出时的记录，设备身份、平台提交和 CI 仍需独立核对。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("返回") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.textSelection(.enabled).padding(22).frame(width:540)
+        .fileImporter(isPresented:$choosing,allowedContentTypes:[.json],allowsMultipleSelection:multiple) { selection in
+            guard case .success(let files) = selection, let file = files.first else {
+                issue = "无法打开清单，请重新选择"
+                return
+            }
+            let expected = side
+            let groups = multiple ? expectedGroups : nil
+            loading = true
+            Task { @MainActor in
+                defer { loading = false }
+                do {
+                    if let groups {
+                        batch = try await Task.detached(priority:.userInitiated) {
+                            try InboxBatchComparison(files:files,expected:groups)
+                        }.value
+                        return
+                    }
+                    let record = try await Task.detached(priority:.userInitiated) {
+                        try InboxRecord.loadSelection(file)
+                    }.value
+                    guard record.side == expected else { throw Problem("请为 \(expected.rawValue) 端选择对应的文件") }
+                    records[expected] = record
+                    if let a = records[.coordinator], let b = records[.participant] {
+                        report = try InboxComparison(a,b)
+                    }
+                } catch let problem as Problem { issue = problem.localizedDescription }
+                catch { issue = "清单读取失败，请检查两端原始文件" }
+            }
         }
     }
 }
@@ -399,6 +744,7 @@ private struct DeviceTrustPanel: View {
     @State private var endpoint = ""
     @State private var problem = ""
     @State private var confirmRemoval = false
+    @State private var removalSnapshot: Peer.RemovalConfirmation?
 
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {
         problem = ""
@@ -411,7 +757,7 @@ private struct DeviceTrustPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("设备信任").font(.title2.bold())
+                Text("设备信任 · 成员 \(peer.member)").font(.title2.bold())
                 Spacer()
                 Button("完成") { dismiss() }
             }
@@ -470,17 +816,32 @@ private struct DeviceTrustPanel: View {
                 Text(peer.status).foregroundStyle(.secondary)
             }
             Divider()
-            Text("本机仅保存一台可信 Mac。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
+            Text("每个成员位置仅保存一台可信 Mac。撤销只影响当前位置。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
                 .foregroundStyle(.secondary)
-            Button("撤销本机信任…", role: .destructive) { confirmRemoval = true }
-                .confirmationDialog("将断开连接、请求停止唤醒的会话并删除本机保存的设备密钥。对端副本和历史保留。",
-                                    isPresented: $confirmRemoval, titleVisibility: .visible) {
-                    Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust() } }
+            Button("撤销本机信任…", role: .destructive) {
+                removalSnapshot = peer.removalConfirmation
+                confirmRemoval = true
+            }
+                .confirmationDialog("断开成员 \(peer.member) 并删除本机保存的设备密钥？",
+                                    isPresented: $confirmRemoval, titleVisibility: .visible, presenting: removalSnapshot) { snapshot in
+                    Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust(confirming:snapshot) } }
                     Button("取消", role: .cancel) {}
+                } message: { _ in
+                    Text(removalWarning)
                 }
             if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
         }
         .padding(24).frame(width: 490).textFieldStyle(.roundedBorder)
         .disabled(peer.accessingKeychain).interactiveDismissDisabled(peer.accessingKeychain)
+    }
+
+    private var removalWarning: String {
+        let scope: String
+        if let impact = peer.removalImpact, let topic = peer.topic {
+            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。其他主题未检查。"
+        } else {
+            scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单和待同步记录。"
+        }
+        return scope + "\n将请求停止已唤醒的会话。历史和对端副本会保留，但删除密钥后本机无法再通过原连接补发记录。其他成员的连接不受影响。"
     }
 }

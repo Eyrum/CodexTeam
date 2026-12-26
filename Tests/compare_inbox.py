@@ -1,0 +1,281 @@
+"""Export one scoped snapshot or compare redacted inbox pairs offline."""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import unicodedata
+from uuid import UUID
+
+if __package__:
+    from . import check_inbox
+else:
+    import check_inbox
+
+
+FORMAT = "CodexTeam.inbox.2"
+LIMIT = 1024 * 1024
+STATES = {"sending", "pending", "approved", "claimed", "rejected", "submitted",
+          "blocked", "completed", "cancelled"}
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def require(valid, message="记录格式无效，请保留原文件并重新导出"):
+    if not valid:
+        raise ValueError(message)
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def locator(run, task):
+    # Local lookup only. The exchange file keeps its existing topic-scoped labels.
+    data = f"CodexTeam/inbox/item/1|{str(run).upper()}|{task}"
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def validate(record):
+    require(isinstance(record, dict) and set(record) == {
+        "format", "round", "topic", "side", "pair", "state", "overlap", "jobs"})
+    require(record["format"] != "CodexTeam.inbox.1",
+            "旧文件仅含状态，请双方用构建 48 或更新版本重新导出")
+    require(record["format"] == FORMAT and record["side"] in ("A", "B"))
+    require(digest(record["round"]) and digest(record["topic"]))
+    require((record["state"] == "ready" and digest(record["pair"])) or
+            (record["state"] == "waiting" and record["pair"] is None))
+    jobs = record["jobs"]
+    require(isinstance(jobs, dict))
+    for key, row in jobs.items():
+        require(digest(key) and isinstance(row, dict))
+        fields = {"direction", "state", "accepted", "closed", "sync"}
+        if record["state"] == "ready" and row.get("state") == "submitted":
+            fields.update(("delivery", "reviews"))
+            require(digest(row.get("delivery")) and digest(row.get("reviews")),
+                    "交付或评审核对值无效，请重新导出")
+        require(set(row) == fields)
+        state, accepted, closed = row["state"], row["accepted"], row["closed"]
+        require(row["direction"] in ("incoming", "outgoing") and state in STATES)
+        require(row["sync"] in ("pending", "conflict", None))
+        require(type(accepted) is bool and type(closed) is bool)
+        # Mirror DevLifecycle.validReview, including closed non-deliveries.
+        if state in ("submitted", "completed"):
+            require(not closed or accepted)
+        elif state in ("rejected", "blocked", "cancelled"):
+            require(not accepted)
+        else:
+            require(not accepted and not closed)
+        require(state != "sending" or row["direction"] == "outgoing")
+    conflicts = sum(row["sync"] == "conflict" for row in jobs.values())
+    require(type(record["overlap"]) is int and 0 <= record["overlap"] <= conflicts)
+
+
+def snapshot(project, conversation, side, round_id):
+    try:
+        run = UUID(round_id)
+        require(run.version == 4 and str(run) == round_id.lower())
+    except ValueError:
+        raise ValueError("请用 uuidgen 生成一次性核对轮次，双方使用同一值") from None
+    status, probe, rows, *_ = check_inbox.checked_lists(project, conversation, str(run))
+    require(status["trusted"] and probe and probe["state"] in ("waiting", "ready"),
+            "请使用支持同步的可信连接并绑定同一主题")
+    ready = probe["state"] == "ready"
+    require((isinstance(probe.get("deliveries"), dict) if ready else "deliveries" not in probe),
+            "交付核对回执异常，请检查构建版本和绑定")
+    deliveries = dict(probe.get("deliveries", {}))
+
+    # Domain-separated labels for this round only. The shared round value,
+    # topic names, original UUIDs and local binding revision stay off disk.
+    def tag(*parts):
+        return hmac.digest(run.bytes, encoded([FORMAT, *parts]), "sha256").hex()
+
+    names = [unicodedata.normalize("NFC", name.strip()) for name in (project, conversation)]
+    topic = tag("topic", *names)
+    jobs = {}
+    local = []
+    for row in rows:
+        task = str(UUID(row["taskId"])).upper()
+        key = tag("job", topic, task)
+        require(key not in jobs, "同一主题存在重复单号")
+        require(all(row.get(field) in (None, "true") for field in ("accepted", "closed")))
+        jobs[key] = dict(direction=row["direction"], state=row["state"], sync=row.get("sync"),
+                         accepted=row.get("accepted") == "true", closed=row.get("closed") == "true")
+        if ready and row["state"] == "submitted":
+            tags = deliveries.pop(locator(run, task), None)
+            require(isinstance(tags, dict) and set(tags) == {"delivery", "reviews"},
+                    "缺少完整的交付与评审核对值，请核对原单")
+            jobs[key].update(tags)
+        local.append((key[:12], task[:8]))
+    require(not deliveries, "交付核对回执与清单不符，请重新导出")
+    record = dict(format=FORMAT, side=side, round=tag("round"), topic=topic,
+                  pair=probe.get("pairTag"), state=probe["state"], overlap=probe["overlap"], jobs=jobs)
+    validate(record)
+    return record, local
+
+
+def save(record, path):
+    validate(record)
+    raw = encoded(record)
+    require(len(raw) <= LIMIT, "清单超过 1 MiB，请保留原单并人工核对")
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
+        output.write(raw)
+
+
+def load(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= LIMIT)
+        raw = source.read(LIMIT + 1)
+    record = json.loads(raw)
+    # Reject duplicate keys, extra fields and rewritten encodings.
+    require(len(raw) == info.st_size and raw == encoded(record))
+    validate(record)
+    return record
+
+
+def differences(first, second):
+    for record in (first, second):
+        validate(record)
+    require(first["side"] != second["side"], "缺少另一端记录，请分别提供 A 和 B")
+    a, b = (first, second) if first["side"] == "A" else (second, first)
+    require(a["round"] == b["round"], "核对轮次不同，请双方重新导出")
+    require(a["topic"] == b["topic"], "项目或主题不同，请核对原绑定")
+    issues = []
+    for item in (a, b):
+        if item["state"] != "ready":
+            issues.append(item["side"] + " 端仍在等待对方绑定")
+    ready = a["state"] == b["state"] == "ready"
+    if ready:
+        require(a["pair"] == b["pair"], "两份记录来自不同绑定，请核对原设备并重新导出")
+    for item in (a, b):
+        if item["overlap"]:
+            issues.append(f"{item['side']} 端有 {item['overlap']} 张冲突单同时待发")
+    keys = a["jobs"].keys() | b["jobs"].keys()
+    if not keys:
+        issues.append("双方均无可核对的开发单")
+    for key in sorted(keys):
+        left, right = a["jobs"].get(key), b["jobs"].get(key)
+        reasons = []
+        for side, row in (("A", left), ("B", right)):
+            if row is None:
+                reasons.append(side + " 端缺单")
+            elif row["sync"] is not None:
+                reasons.append(side + (" 端有冲突" if row["sync"] == "conflict" else " 端待回执"))
+        if left and right:
+            if left["direction"] == right["direction"]:
+                reasons.append("两端方向相同")
+            for field, name in (("state", "状态"), ("accepted", "验收"), ("closed", "关闭")):
+                if left[field] != right[field]:
+                    reasons.append(name + "不一致")
+            if ready and left["state"] == right["state"] == "submitted":
+                for field, name in (("delivery", "交付记录"), ("reviews", "评审记录")):
+                    if left[field] != right[field]:
+                        reasons.append(name + "不一致")
+        if reasons:
+            issues.append(key[:12] + " · " + "、".join(reasons))
+    return issues
+
+
+def pair_summary(record):
+    count = sum(row["state"] == "submitted" for row in record["jobs"].values())
+    result = f"PR/MR 交付与评审记录一致 {count} 单" if count else "仅核对状态，无 PR/MR 交付"
+    return f"两份收件箱记录一致 · {len(record['jobs'])} 单 · {result}"
+
+
+def compare_many(paths, expected):
+    """Group by full round, using short tags only for the local report."""
+    require(2 <= expected <= 4 and 1 <= len(paths) <= 16,
+            "请选择 2–4 组，每组 A、B 各一份，最多检查 16 份清单")
+    groups = {}
+    for index, path in enumerate(paths, 1):
+        try:
+            record = load(path)
+        except (OSError, ValueError, TypeError, RecursionError, KeyError):
+            raise ValueError(f"第 {index} 份清单无法读取或格式无效，请检查原始文件") from None
+        groups.setdefault(record["round"], []).append(record)
+    details = []
+    valid = 0
+    if len(groups) != expected:
+        details.append(f"应有 {expected} 个独立轮次，实际 {len(groups)} 个，请核对选择范围")
+    for index, (run, group) in enumerate(sorted(groups.items()), 1):
+        label = f"第 {index} 组 · 轮次 {run[:12]} · "
+        problems = []
+        for side in ("A", "B"):
+            count = sum(item["side"] == side for item in group)
+            if not count:
+                problems.append(f"缺少 {side} 端清单")
+            elif count > 1:
+                problems.append(f"轮次重复，{side} 端有 {count} 份清单")
+        if not problems:
+            try:
+                problems = differences(*group)
+            except ValueError as error:
+                problems = [str(error)]
+            if not problems:
+                valid += 1
+                details.append(label + pair_summary(group[0]))
+        details.extend(label + "待核对 · " + problem for problem in problems)
+    matched = len(groups) == expected and valid == expected
+    summary = (f"{expected} 组清单分别一致" if matched else f"待核对 · {len(groups)} 个轮次中 {valid} 组一致")
+    return matched, [summary, *details]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="双端收件箱核对，导出时只读本机，比较时仅使用文件")
+    commands = parser.add_subparsers(dest="command", required=True)
+    export = commands.add_parser("export")
+    export.add_argument("project")
+    export.add_argument("topic")
+    export.add_argument("side", choices=("A", "B"))
+    export.add_argument("round")
+    export.add_argument("file")
+    compare = commands.add_parser("compare")
+    compare.add_argument("first")
+    compare.add_argument("second")
+    batch = commands.add_parser("compare-many", help="按独立轮次核对 2–4 组连接的清单")
+    batch.add_argument("expected", type=int, choices=(2, 3, 4), help="预期组数")
+    batch.add_argument("files", nargs="+", help="各组的 A、B 清单，顺序不限")
+    args = parser.parse_args()
+    if args.command == "export":
+        record, local = snapshot(args.project, args.topic, args.side, args.round)
+        save(record, args.file)
+        print(f"已导出 {args.side} 端 {len(local)} 单 · {record['state']} · 仅交换 JSON 文件")
+        for label, prefix in local:
+            print(label, "· 本机单号前缀", prefix)
+        return 0
+    if args.command == "compare-many":
+        matched, lines = compare_many(args.files, args.expected)
+        for line in lines:
+            print(line)
+        print("仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对")
+        return 0 if matched else 1
+    first, second = load(args.first), load(args.second)
+    issues = differences(first, second)
+    if issues:
+        for issue in issues:
+            print("待核对 ·", issue)
+        return 1
+    print(pair_summary(first) + " · 设备身份、平台提交和 CI 仍需独立核对")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except FileExistsError:
+        sys.exit("待核对 · 输出文件已存在，请指定新文件")
+    except FileNotFoundError:
+        sys.exit("待核对 · 请确认两端记录齐全，应用和文件目录存在")
+    except (OSError, subprocess.SubprocessError, RecursionError, KeyError, TypeError,
+            IndexError, AttributeError, json.JSONDecodeError, UnicodeError):
+        sys.exit("待核对 · 请检查两端原始文件、运行版本和当前主题")
+    except ValueError as error:
+        sys.exit(f"待核对 · {error}")

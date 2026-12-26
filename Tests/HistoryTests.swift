@@ -75,5 +75,130 @@ func testHistoryStore() throws {
     try db.put(event(a.id,"collision"),in:"collision",pending:false)
     try check((try? db.importConfirmed(from:source,into:"collision")) == nil,"拒绝同 ID 冲突")
     try check(db.jobs(in:"collision").isEmpty,"冲突回滚")
+    let old = dir.appendingPathComponent("build25.sqlite")
+    let parent = UUID().uuidString
+    try check(sqlite3_open(old.path,&handle) == SQLITE_OK,"旧版父任务库")
+    let schema = """
+        PRAGMA user_version=1;
+        CREATE TABLE dev_plan(id TEXT PRIMARY KEY,j TEXT NOT NULL);
+        INSERT INTO dev_plan VALUES('\(parent)','{"id":"\(parent)","title":"旧任务","topic":{"projectId":"product","conversationId":"release"}}');
+        """
+    try check(sqlite3_exec(handle,schema,nil,nil,nil) == SQLITE_OK,"旧版父任务记录")
+    sqlite3_close(handle)
+    let upgraded = try HistoryStore(url:old)
+    guard let original = try upgraded.plans().first else { throw Problem("旧版父任务丢失") }
+    try check(!original.archived && original.revision == nil && original.title == "旧任务","旧父任务默认进行中")
+    let saved = try upgraded.setArchived(true,plan:original)
+    try check(HistoryStore(url:old).plans() == [saved] && saved.archived,"重启保留归档")
+    try upgraded.setAlias("  后端  ",for:"device-A")
+    try check(HistoryStore(url:old).alias(for:"device-A") == "后端" && upgraded.alias(for:"device-B").isEmpty,"备注随设备保留")
+    try upgraded.setAlias(" ",for:"device-A")
+    try check(upgraded.alias(for:"device-A").isEmpty,"清除原备注")
+    try testPlanHistory(dir.appendingPathComponent("chains.sqlite"))
     print("HistoryStore 测试通过")
+}
+
+private func testPlanHistory(_ url: URL) throws {
+    let db = try HistoryStore(url:url)
+    let plan = try DevPlan(title:"release",topic:Topic("test","history"))
+    try db.createPlan(plan)
+    func snapshot() throws -> DevPlan.Progress {
+        .init(children:try HistoryStore(url:url).children(of:plan),conflicts:[])
+    }
+    func assign(_ member: Int, after previous: DevPlan.Child? = nil) throws -> DevJob {
+        let target = DevPlan.Target(member:member,topic:plan.topic,scope:"member-\(member)",binding:UUID())
+        let job = try DevJob(request:["repository":"org/test","text":"same body"])
+        try db.addChild(job,to:plan,target:target,replacing:previous)
+        return job
+    }
+    func rejected(_ job: DevJob, member: Int) throws -> DevPlan.Child {
+        let end = try job.mirroring(job.received().changing("reject")).applying(.close)
+        try db.saveJob(end,replacing:job,in:"member-\(member)")
+        return try snapshot().children.first { $0.id == job.id }!
+    }
+    let first = try rejected(assign(1),member:1)
+    let independent = try rejected(assign(1),member:1)
+    let second = try rejected(assign(2,after:first),member:2)
+    let last = try assign(1,after:second)
+    let before = try snapshot()
+    let chain = before.chains[0]
+    precondition(before.total == 2 && before.children.count == 4 && before.exceptions == 1)
+    precondition(chain.history.map(\.id) == [first.id,second.id] && chain.current.id == last.id)
+    precondition(before.chains[1].current == independent && before.chains[1].history.isEmpty)
+    for id in [first.id,second.id,last.id] {
+        precondition(chain.matches(" " + id.uuidString.prefix(10).lowercased() + "\n"))
+    }
+    precondition(!chain.matches("same body") && !chain.matches(independent.id.uuidString))
+    precondition(before.stage(chain.history[0]) == .replaced && before.stage(chain.history[1]) == .replacing)
+    precondition(chain.history.allSatisfy { before.reminder(for:$0,connected:false,archived:false) == nil })
+    precondition(before.reminder(for:chain.current,connected:true,archived:false) == .inbox(.checkDelivery))
+    precondition(before.reminder(for:chain.current,connected:false,archived:false) == .reconnect)
+    precondition(before.reminder(for:independent,connected:false,archived:false) == .handoff)
+    precondition(before.reminder(for:independent,connected:true,archived:true) == nil)
+    let conflict = DevPlan.Progress(children:before.children,conflicts:[independent.id])
+    precondition(conflict.reminder(for:independent,connected:true,archived:false) == .inbox(.conflict))
+    let disputed = DevPlan.Progress(children:before.children,conflicts:[first.id,second.id])
+    precondition(disputed.exceptions == 2 && disputed.stage(chain.current) == .conflict)
+    precondition(disputed.reminder(for:chain.current,connected:true,archived:false) == .checkHistory)
+    precondition(disputed.reminder(for:chain.current,connected:true,archived:true) == nil)
+    precondition(disputed.canHandOff(independent) && !conflict.canHandOff(independent))
+    let revision = UUID()
+    try db.saveJob(first.job,replacing:first.job,in:first.scope,pending:revision)
+    let waiting = try snapshot()
+    precondition(waiting.pendingCount == 1 && waiting.stage(chain.current) == .syncing)
+    precondition(waiting.stage(chain.history[0]) == .syncing && waiting.stage(chain.history[1]) == .replacing)
+    precondition(waiting.reminder(for:chain.current,connected:true,archived:false) == .checkHistory)
+    // The same ID can exist in a different device's development partition.
+    let other = "different-device"
+    try db.saveJob(first.job,in:other)
+    for _ in 0..<2 { try db.recordInboundConflict(first.id,in:first.scope) }
+    let both = try snapshot()
+    precondition(both.pendingCount == 1 && both.stage(chain.current) == .conflict)
+    let cleared = try db.acknowledge(first.id,revision:revision,in:first.scope)
+    precondition(cleared)
+    let received = try snapshot()
+    guard received.pendingCount == 0, received.stage(chain.current) == .conflict,
+          received.stage(chain.history[0]) == .conflict, received.canHandOff(independent),
+          try db.inboundConflicts(in:first.scope) == [first.id], try db.inboundConflicts(in:other).isEmpty,
+          (try? db.recordInboundConflict(UUID(),in:first.scope)) == nil,
+          (try? db.saveJob(first.job,replacing:first.job,in:first.scope,pending:UUID())) == nil else {
+        throw Problem("接收冲突被回执清除或影响其他分区")
+    }
+    let stale = try DevJob(request:["taskId":first.id.uuidString,"text":"stale","repository":"org/test"])
+    guard (try? db.reconcileInbound(stale,replacing:stale,in:first.scope)) == nil,
+          try db.inboundConflicts(in:first.scope) == [first.id] else { throw Problem("旧核对覆盖了冲突记录") }
+    try db.reconcileInbound(first.job,replacing:first.job,in:first.scope)
+    guard try snapshot().children == before.children else { throw Problem("核对后交接历史变化") }
+    print("PASS inbound history · duplicate, independent ACK, stale check, device scope and handoff")
+    let claimed = try last.received().changing("approve").changing("dev_claim",["repository":last.repository])
+    let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"question")
+    let asking = try last.mirroring(question,supportsLifecycle:true,supportsClarification:true)
+    try db.saveJob(asking,replacing:last,in:"member-1")
+    let during = try snapshot()
+    precondition(during.reminder(for:during.chains[0].current,connected:true,archived:false) == .inbox(.answerQuestion))
+    // Each corrupt fixture must fail the read without dropping a task from progress.
+    var original: OpaquePointer?
+    guard sqlite3_open(url.path,&original) == SQLITE_OK else { throw Problem("无法打开测试库") }
+    defer { sqlite3_close(original) }
+    for sql in [
+        "INSERT INTO dev_handoff VALUES('\(last.id.uuidString)','\(first.id.uuidString)')",
+        "DELETE FROM development WHERE i='\(first.id.uuidString)'",
+        "DELETE FROM dev_child WHERE i='\(second.id.uuidString)'",
+        "UPDATE dev_child SET member=1 WHERE i='\(second.id.uuidString)'",
+        "UPDATE development SET j=json_remove(j,'$.closed') WHERE i='\(first.id.uuidString)'"
+    ] {
+        let copy = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        var handle: OpaquePointer?
+        guard sqlite3_open(copy.path,&handle) == SQLITE_OK else { throw Problem("无法打开测试库") }
+        defer { sqlite3_close(handle) }
+        guard let backup = sqlite3_backup_init(handle,"main",original,"main") else { throw Problem("复制测试库失败") }
+        let result = sqlite3_backup_step(backup,-1)
+        guard sqlite3_backup_finish(backup) == SQLITE_OK, result == SQLITE_DONE,
+              sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else { throw Problem("构造测试库失败") }
+        let damaged = try HistoryStore(url:copy)
+        guard (try? damaged.children(of:plan)) == nil else {
+            throw Problem("未发现损坏的交接记录")
+        }
+    }
+    print("PASS plan history · two handoffs, lookup, reminders, restart and integrity checks")
 }

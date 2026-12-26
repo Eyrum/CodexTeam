@@ -9,10 +9,17 @@ protocol DeviceKeyStore: Sendable {
 }
 
 actor DeviceKeychain: DeviceKeyStore {
+    let account: String
+
+    init(member: Int = 1) {
+        // Member 1 keeps the original account, including on upgrade.
+        account = member == 1 ? "paired-mac" : "paired-mac-\(member)"
+    }
+
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "local.codexteam.mac.device-trust.v1",
-         kSecAttrAccount as String: "paired-mac"]
+         kSecAttrAccount as String: account]
     }
 
     func load() throws -> Data {

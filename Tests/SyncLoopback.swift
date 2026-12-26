@@ -53,9 +53,21 @@ extension InviteLoopback {
         try await paired()
         try a.bind(topic)
         try b.bind(topic)
-        b.allow = true
+        try await wait("sync topic binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+        b.setIntake(.development,enabled:true,version:b.intakeVersion)
+        func rejectStale(_ snapshot: Peer.RemovalConfirmation) async throws {
+            do { try await b.revokeTrust(confirming:snapshot) }
+            catch {
+                guard try await right.load() == key, b.trustedMode else { throw Problem("旧确认撤销了设备") }
+                return
+            }
+            throw Problem("旧确认被接受")
+        }
         for id in [task, second] {
+            let before = b.removalConfirmation
             _ = try await call(a,"dev_submit",id,["repository":repo,"text":"fixture"])
+            try await rejectStale(before)
+            precondition(b.online && a.online)
             let received = b.jobs.first { $0.id == id }!
             try b.decide(received,approve:true)
             _ = try await call(b,"dev_claim",id,["repository":repo])
@@ -81,14 +93,18 @@ extension InviteLoopback {
         let reply = try await request.value
         let saved = try JSONSerialization.jsonObject(with:Data(reply.text.utf8)) as? [String:Any]
         precondition(reply.kind == "ok" && saved?["syncPending"] as? Bool == true)
+        let beforeProgress = b.removalConfirmation
         let test = ["phase":"testing","message":"offline test"]
         _ = try await call(b,"dev_progress",task,test)
+        try await rejectStale(beforeProgress)
         let duplicate = try await call(b,"dev_progress",task,test)
         precondition(duplicate?.progress?.seq == 2)
         try await recover()
         precondition(a.jobs.first { $0.id == task }?.progress == duplicate?.progress)
-        precondition(!a.allow && !b.allow && b.waking == nil && b.needsReview.contains(task))
+        precondition(a.intake.isEmpty && b.intake.isEmpty && b.waking == nil && b.needsReview.contains(task))
         precondition(a.needsReview.contains(task), "replayed progress does not prove execution")
+        precondition(b.inbox.count == 2 && b.inbox.allSatisfy { $0.attention == .checkExecution })
+        precondition(!a.inbox.contains { $0.matches(.attention) })
         try await drop()
         let report = ["prURL":"https://github.com/local/project/pull/1","headSHA":String(repeating:"a", count:40),"tests":"ok"]
         _ = try await call(b,"dev_report",task,report)
@@ -118,9 +134,13 @@ extension InviteLoopback {
         a.tick(); b.tick()
         try await Task.sleep(for:.milliseconds(150))
         precondition(b.pendingSync[second] != nil && a.jobs.isEmpty)
+        let previousBinding = b.removalConfirmation
         try a.bind(nil)
+        precondition(a.removalImpact == nil)
         try a.bind(topic)
         try await recover()
+        try await rejectStale(previousBinding)
+        precondition(b.online && a.online)
         precondition(a.jobs.first { $0.id == second }?.state == .blocked && a.jobs.count == 2)
         precondition(a.jobs.first { $0.id == task } == result)
         // Simulate a crash after the receiver commits but before the sender deletes its outbox entry.
@@ -154,6 +174,15 @@ extension InviteLoopback {
         let remaining = try db.pendingJobs(in:scope)
         precondition(remaining[unknown.id] != nil && a.jobs.count == 2)
         precondition(remaining[task] == revision && a.jobs.first { $0.id == task } == result)
+        for peer in [a,b] {
+            let row = peer.inbox.first { $0.id == task }
+            precondition(row?.attention == .conflict && row?.sync == .conflict)
+        }
+        precondition(b.inbox.first { $0.id == unknown.id }?.attention == .conflict)
+        // A conflict may also have a pending revision. Count its task only once.
+        precondition(a.removalImpact == .init(open:2,unsynced:1))
+        precondition(b.removalImpact == .init(open:3,unsynced:2))
+        print("PASS trust removal: conflict and pending counts deduplicated")
         try a.bind(topic)
         try b.bind(topic)
         a.stop()

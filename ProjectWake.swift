@@ -60,6 +60,7 @@ struct ProjectWake: Sendable {
 
     init(directory: URL, job: DevJob, topic: Topic) throws {
         guard job.incoming, job.state == .pending else { throw Problem("只能唤醒待批准的本机开发单") }
+        guard !job.isCodeup else { throw Problem("Codeup 暂仅支持手动领取，请在本人已核对的项目会话中操作。") }
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         guard root.lastPathComponent != ".git" else { throw Problem("选中了 .git，请选上一级仓库根目录。") }
         directoryID = try Self.identity(root)

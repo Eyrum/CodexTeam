@@ -2,19 +2,6 @@ import Foundation
 import CryptoKit
 import Network
 
-private actor TestKeyStore: DeviceKeyStore {
-    var key: Data?
-    func load() throws -> Data {
-        guard let key else { throw Problem("missing") }
-        return key
-    }
-    func save(_ value: Data) throws {
-        guard key == nil else { throw Problem("duplicate") }
-        key = value
-    }
-    func remove() { key = nil }
-}
-
 @main @MainActor enum InviteLoopback {
     static func wait(_ label: String, seconds: Int = 5, until ready: () -> Bool) async throws {
         for _ in 0..<(seconds * 50) {
@@ -43,7 +30,9 @@ private actor TestKeyStore: DeviceKeyStore {
         let first = host.trustedAddress
         try host.bind(topic)
         try guest.bind(topic)
-        guest.allow = true
+        try await wait("Bonjour topic binding") { host.lifecycleBinding != nil && guest.lifecycleBinding != nil }
+        guest.setIntake(.review,enabled:true,version:guest.intakeVersion)
+        guest.setIntake(.development,enabled:true,version:guest.intakeVersion)
         let review = Packet(id: UUID(), kind: "review", text: "bonjour fixture", topic: topic)
         let order = Packet(id: UUID(), kind: "dev_submit",
                            text: #"{"repository":"fixture/demo","text":"read only"}"#, topic: topic)
@@ -63,7 +52,10 @@ private actor TestKeyStore: DeviceKeyStore {
             guest.tick(); host.tick(); return guest.online && host.online
         }
         guard first != host.trustedAddress, guest.topic == topic && host.topic == topic,
-              !guest.allow, !host.allow else { throw Problem("restoration mismatch") }
+              guest.intake.isEmpty, host.intake.isEmpty else { throw Problem("restoration mismatch") }
+        guard guest.intakeHistory?.first?.change == .closed([.review,.development],topic:"recovery",reason:.lost),
+              guest.intakeHistory?.count == 3, host.intakeHistory?.isEmpty == true
+        else { throw Problem("断线后授权记录异常") }
         for node in [host, guest] {
             guard node.jobs.map({ $0.id }) == ids, node.jobs.first?.state == .pending,
                   node.waking == nil, node.history.contains(where: { $0.contains(review.id.uuidString) })
@@ -77,12 +69,85 @@ private actor TestKeyStore: DeviceKeyStore {
 
     static func main() async throws {
         guard ProcessInfo.processInfo.environment["TEAM_BOX"] != nil else { throw Problem("Missing test inbox") }
+        if CommandLine.arguments.dropFirst().first == "--test-stored-reviews" {
+            do { try await checkStoredReviews() }
+            catch {
+                print("FAIL stored reviews · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--test-review-restore" {
+            do { try await checkReviewRestore() }
+            catch {
+                print("FAIL review restore · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        let audit = CommandLine.arguments.dropFirst().first == "--test-inbox-sync"
+        if audit || CommandLine.arguments.dropFirst().first == "--test-decision-replay" {
+            do {
+                try await checkDecisionReplay(audit:audit)
+                if audit { try await checkStoredReviews(audit:true) }
+            }
+            catch {
+                print("FAIL decision replay · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--test-restore" {
+            do { try await checkRestore() }
+            catch {
+                print("FAIL trusted restore · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        if let flag = CommandLine.arguments.dropFirst().first, ["--test-plan-blocks","--test-plan-restore","--test-member-inbox"].contains(flag) {
+            let enforce = flag == "--test-plan-blocks"
+            do { try await checkPlans(mode:enforce ? .enforce : .observe,audit:flag == "--test-member-inbox") }
+            catch {
+                print("FAIL \(flag) · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--test-discovery" {
             try await checkBonjour()
             return
         }
+        if let mode = CommandLine.arguments.dropFirst().first, ["--test-pr","--test-ci-recovery","--observe-pr-ci"].contains(mode) {
+            do {
+                let args = Array(CommandLine.arguments.dropFirst(2))
+                if mode == "--observe-pr-ci" {
+                    let entries = try await GitHubCIObservation.run(args)
+                    print("观察结束 · \(entries.count) 次读取 · 仅观察 CI，未验收开发单")
+                } else if mode == "--test-ci-recovery" {
+                    let replay = try GitHubCIReplay.load(args)
+                    try await checkGitHub(TestKeyStore(), TestKeyStore(), replay:replay)
+                } else {
+                    try await checkGitHub(TestKeyStore(), TestKeyStore(), live:args)
+                }
+            } catch {
+                print("FAIL · " + error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        try await testGitHubCI()
+        try await checkGitHub(TestKeyStore(), TestKeyStore())
+        try await checkPlans()
+        try await checkIntake()
+        try await checkQuota()
         try await checkSync(TestKeyStore(), TestKeyStore())
+        try await checkRestore()
+        try await checkDecisionReplay()
+        try await checkReviewRestore()
+        try await checkStoredReviews()
         try await checkLifecycle(TestKeyStore(), TestKeyStore())
+        try await checkCodeup()
         let legacy = try JSONDecoder().decode(Packet.self, from: Data("""
             {"id":"\(UUID())","kind":"hello","text":"1","capabilities":["sharedHistoryV1","future"]}
             """.utf8))
@@ -98,6 +163,23 @@ private actor TestKeyStore: DeviceKeyStore {
         precondition(RuntimeInfo(hello: message).capabilities.isEmpty)
         message.capabilities = RuntimeInfo.supported.filter { $0 != "devSyncV1" }
         precondition(!RuntimeInfo(hello:message).capabilities.contains("devLifecycleV1"))
+        for needed in ["devSyncV1","deviceTrustV1","progress_v1","sharedHistoryV1","developmentV1","topicResumeV1","devLifecycleV1"] {
+            message.capabilities = RuntimeInfo.supported.filter { $0 != needed }
+            precondition(!RuntimeInfo(hello:message).capabilities.contains("devClarificationV1"))
+            precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
+            precondition(!RuntimeInfo(hello:message).capabilities.contains("devPRReviewV1"))
+            precondition(!RuntimeInfo(hello:message).capabilities.contains("codeupMRV1"))
+        }
+        message.capabilities = RuntimeInfo.supported.filter { $0 != "devClarificationV1" }
+        precondition(RuntimeInfo(hello:message).capabilities.contains("devLifecycleV1"))
+        precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
+        message.capabilities = RuntimeInfo.supported.filter { $0 != "devHelpV1" }
+        precondition(RuntimeInfo(hello:message).capabilities.contains("devClarificationV1"))
+        precondition(!RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
+        precondition(RuntimeInfo(hello:message).capabilities.contains("devPRReviewV1"))
+        message.capabilities = RuntimeInfo.supported.filter { $0 != "devPRReviewV1" }
+        precondition(RuntimeInfo(hello:message).capabilities.contains("devHelpV1"))
+        precondition(!RuntimeInfo(hello:message).capabilities.contains("devPRReviewV1"))
         message.appVersion = "0.4.1\n"
         message.appBuild = "8\t"
         message.capabilities = ["sharedHistoryV1", "developmentV1", "progress_v1", "progress_v1"]
@@ -135,10 +217,14 @@ private actor TestKeyStore: DeviceKeyStore {
         b.respond(to: b.invites.incoming!.id, accept: false)
         try await wait("reject") { !a.invites.pending }
         precondition(a.topic == nil && b.topic == nil)
+        b.setIntake(.text,enabled:true,version:b.intakeVersion)
+        precondition(b.intake == [.text])
         try a.invite(topic)
         try await wait("retry") { b.invites.incoming != nil }
         b.respond(to: b.invites.incoming!.id, accept: true)
         try await wait("accept") { a.topic == topic && b.topic == topic }
+        precondition(b.intake.isEmpty, "接受主题邀请不能沿用未绑定时的接单授权")
+        precondition(a.removalImpact == nil && b.removalImpact == nil, "邀请下的主题不能代表已保存的设备")
         try a.bind(nil)
         try a.invite(other)
         try await wait("conflict") { !a.invites.pending }
@@ -208,16 +294,38 @@ private actor TestKeyStore: DeviceKeyStore {
         try await d.joinTrusted(c.trustedAddress)
         try await wait("trusted reconnect") { c.online && d.online }
         for node in [c,d] {
-            precondition(node.canRetry && node.trustedMode && node.trustCode == nil && node.topic == nil && !node.allow)
+            precondition(node.canRetry && node.trustedMode && node.trustCode == nil && node.topic == nil && node.intake.isEmpty)
         }
         let request = Packet(id: UUID(), kind: "connection_status", text: "")
+        precondition(c.lastMCPQuery == nil && d.lastMCPQuery == nil)
         let inbox = Bridge.folder.appendingPathComponent(request.id.uuidString)
         try JSONEncoder().encode(request).write(to: inbox.appendingPathExtension("request"))
         Bridge.drain(c)
         let reply = try JSONDecoder().decode(Packet.self, from: Data(contentsOf: inbox.appendingPathExtension("reply")))
         let status = try JSONSerialization.jsonObject(with: Data(reply.text.utf8)) as? [String:Any]
         precondition(status?["trusted"] as? Bool == true && status?["online"] as? Bool == true)
+        precondition(c.lastMCPQuery?.check.state == .unknown && status?["mcp"] == nil)
         precondition(!reply.text.contains(code) && !reply.text.contains(l.base64EncodedString()))
+        let beforeQuery = (c.jobs, c.intake, c.history, c.sessionRemaining)
+        func queryVersion(_ version: String?, _ build: String?, expect: MCPVersionCheck.State) throws {
+            let query = Packet(id:UUID(), kind:"connection_status", text:"", appVersion:version, appBuild:build)
+            let file = Bridge.folder.appendingPathComponent(query.id.uuidString)
+            try JSONEncoder().encode(query).write(to:file.appendingPathExtension("request"))
+            Bridge.drain(c)
+            let result = try JSONDecoder().decode(Packet.self, from:Data(contentsOf:file.appendingPathExtension("reply")))
+            precondition(result.kind == "ok" && c.lastMCPQuery?.check.state == expect)
+            precondition(!result.text.contains("private") && c.lastMCPQuery?.check.tool.label.contains("private") == false)
+            precondition(c.jobs == beforeQuery.0 && c.intake == beforeQuery.1 && c.history == beforeQuery.2 && c.sessionRemaining == beforeQuery.3)
+            precondition(d.lastMCPQuery == nil)
+        }
+        try queryVersion(AppVersion.version, AppVersion.build, expect:.matched)
+        try queryVersion("0.0.1", AppVersion.build, expect:.different)
+        try queryVersion(AppVersion.version, "1", expect:.different)
+        try queryVersion("private-path", AppVersion.build, expect:.unknown)
+        try queryVersion(AppVersion.version, "7\nprivate", expect:.unknown)
+        try queryVersion(AppVersion.version, nil, expect:.unknown)
+        try queryVersion(AppVersion.version, AppVersion.build, expect:.matched)
+        print("PASS MCP query · local only, legacy, version, build, malformed, recovery, no history or quota change")
         // A dropped transport leaves the trusted listener alive. Only the guest retries.
         try c.bind(topic)
         try d.bind(topic)
@@ -241,16 +349,21 @@ private actor TestKeyStore: DeviceKeyStore {
         try await wait("verified import") {
             [c,d].allSatisfy { $0.history.contains { $0.contains(note.text) } }
         }
-        c.allow = true; d.allow = true
+        try await wait("verified import binding") { c.lifecycleBinding != nil && d.lifecycleBinding != nil }
+        for node in [c,d] {
+            node.setIntake(.text,enabled:true,version:node.intakeVersion)
+            precondition(node.intake == [.text])
+        }
         c.connectionLost("test drop")
         try await wait("guest backoff") { !d.online && d.trustedMode }
-        precondition(!c.allow && !d.allow && c.topic == nil && d.topic == nil)
+        precondition(c.intake.isEmpty && d.intake.isEmpty && c.topic == nil && d.topic == nil)
         try await wait("automatic trusted reconnect") {
             d.tick(); d.tick()
-            return c.online && d.online
+            return c.online && d.online && c.lifecycleBinding != nil && d.lifecycleBinding != nil
         }
         for node in [c,d] {
-            precondition(!node.allow && node.topic == topic && node.jobs == [job])
+            precondition(node.resumeNote.contains("双方已绑定") && node.resumeNote.contains("接单未开启"))
+            precondition(node.intake.isEmpty && node.topic == topic && node.jobs == [job])
             precondition(node.history.contains { $0.contains(note.text) } && node.waking == nil)
         }
         try d.bind(nil)
@@ -280,7 +393,7 @@ private actor TestKeyStore: DeviceKeyStore {
         try await wait("rejoin after manual approval") { c.online && d.online }
         c.connectionLost("drop before revoke")
         try await wait("revoke in backoff") { !d.online && d.trustedMode }
-        try await d.revokeTrust()
+        try await d.revokeTrust(confirming:d.removalConfirmation)
         try await wait("revoked") { !c.online && !d.online }
         do { try await d.joinTrusted(c.trustedAddress); fatalError("revoked credential reused") } catch {}
         precondition(!d.trustedMode)
@@ -318,7 +431,7 @@ private actor TestKeyStore: DeviceKeyStore {
             return d.online && replacementHost.online
         }
         precondition(!c.online && d.topic == topic && replacementHost.topic == topic)
-        precondition(!d.allow && !replacementHost.allow && d.jobs == [job])
+        precondition(d.intake.isEmpty && replacementHost.intake.isEmpty && d.jobs == [job])
         d.stop()
         try await wait("intentional disconnect") { !replacementHost.online }
         d.updateCandidate(changed)

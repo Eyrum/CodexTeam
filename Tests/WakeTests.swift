@@ -78,7 +78,17 @@ func testWake() throws {
     try check(try ProjectWake.git(dir,["branch","--show-current"]) == plan.branch)
     var args = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session","repository":repo]
     try check(ProjectWake.allowed("dev_claim",args,plan.binding))
+    try check(!ProjectWake.allowed("dev_sync_status",["projectId":"demo","conversationId":"session"],plan.binding))
     try check(!ProjectWake.allowed("dev_report",args,plan.binding))
+    let question = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session",
+                    "questionId":UUID().uuidString,"text":"scope?"]
+    try check(!ProjectWake.allowed("dev_clarify",question,plan.binding))
+    try check(!ProjectWake.allowed("dev_answer",question,plan.binding))
+    try check(!ProjectWake.allowed("dev_request_help",question,plan.binding))
+    let review = ["taskId":job.id.uuidString,"projectId":"demo","conversationId":"session",
+                  "reviewId":UUID().uuidString,"reviewedSHA":String(repeating:"a",count:40),"text":"review"]
+    try check(!ProjectWake.allowed("dev_request_changes",review,plan.binding))
+    try check(!ProjectWake.allowed("dev_respond_review",review,plan.binding))
     args["taskId"] = UUID().uuidString
     try check(!ProjectWake.allowed("dev_claim",args,plan.binding))
     args["taskId"] = job.id.uuidString

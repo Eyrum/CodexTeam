@@ -1,0 +1,138 @@
+import Foundation
+
+func testDevInbox() throws {
+    typealias Item = DevInboxItem
+    func item(_ job: DevJob, _ sync: Item.Sync? = nil, execution: Item.Execution? = nil,
+              waking: Bool = false, ready: Bool = true) -> Item {
+        Item(job:job, sync:sync, execution:execution, waking:waking, lifecycleReady:ready)
+    }
+    let original = try DevJob(request:["repository":"org/Project", "text":"private fixture"])
+    let incoming = try original.received()
+    let approved = try incoming.changing("approve")
+    let claimed = try approved.changing("dev_claim",["repository":incoming.repository])
+    let review = try claimed.changing("dev_progress",["phase":"waiting_approval","message":"done"])
+    let sender = try original.mirroring(review)
+    let request = try sender.applying(.requestCancel,note:"changed scope")
+    let requested = try review.receivingReview(request.reviewPacket())
+    let completed = try requested.applying(.complete,note:"passed")
+    let delivered = try request.mirroring(completed.executionOnly,supportsLifecycle:true)
+    let accepted = try delivered.applying(.accept)
+    let closed = try accepted.applying(.close)
+    let rejected = try original.mirroring(incoming.changing("reject"))
+    let submitted = try original.mirroring(claimed.changing("dev_report",[
+        "prURL":"https://github.com/org/Project/pull/1","headSHA":String(repeating:"a",count:40),"tests":"ok"]))
+
+    let cases: [(Item, Item.Attention?)] = [
+        (item(original), .checkDelivery), (item(incoming), .reviewRequest),
+        (item(approved,ready:false), .claim), (item(approved,waking:true), nil),
+        (item(claimed), nil), (item(claimed,.pending), nil),
+        (item(review), .reviewChanges), (item(review,execution:.running,waking:true), nil),
+        (item(review,execution:.needsReview), .checkExecution),
+        (item(sender,execution:.needsReview), nil), (item(request), nil),
+        (item(requested,execution:.running,waking:true), .reviewCancellation),
+        (item(requested,execution:.needsReview), .reviewCancellation),
+        (item(requested,ready:false), .restoreBinding),
+        (item(completed), nil), (item(delivered), .reviewDelivery),
+        (item(submitted), .reviewDelivery), (item(submitted,ready:false), nil),
+        (item(accepted), .close), (item(rejected), .close), (item(rejected,ready:false), nil),
+        (item(closed), nil), (item(closed,.pending), nil),
+        (item(closed,.pending,ready:false), .restoreBinding),
+        (item(requested,.conflict), .conflict), (item(closed,.conflict), .conflict)
+    ]
+    for (row, expected) in cases {
+        precondition(row.attention == expected && row.summary["attention"] == expected?.rawValue)
+        precondition(row.matches(.all) && row.matches(.attention) == (expected != nil))
+        precondition(row.matches(.sync) == (row.sync != nil))
+        precondition(row.matches(.closed) == (row.job.closed == true))
+        precondition(row.summary["execution"] == row.execution?.rawValue)
+        precondition(row.summary["sync"] == row.sync?.rawValue)
+        precondition(row.matchesSearch(" \(original.id.uuidString.prefix(8).lowercased()) "))
+        precondition(row.matchesSearch("ORG/pro") && row.matchesSearch("  "))
+        precondition(!row.matchesSearch("private fixture"))
+    }
+    let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
+        (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
+    ]
+    for (sync, ready, expected) in replayCases {
+        let restored = Item(job:approved,sync:sync,execution:nil,waking:false,lifecycleReady:ready,replaying:true)
+        precondition(restored.attention == expected && restored.matches(.sync))
+        precondition(restored.summary["replaying"] == (sync == .pending ? "true" : nil))
+    }
+    precondition(item(approved,.pending).attention == .claim && item(approved,.pending).summary["replaying"] == nil)
+    let summary = item(closed,.conflict).summary
+    precondition(summary == ["taskId":original.id.uuidString,"repository":"org/Project","direction":"outgoing",
+                            "state":"completed","closed":"true","accepted":"true","cancelRequested":"true",
+                            "sync":"conflict","attention":"conflict"])
+    print("Development inbox: \(cases.count) role, recovery, filter and summary checks passed")
+
+    let number = "01234567-89AB-4CDE-8FAB-0123456789AB"
+    for variant in ["8","9","A","B"] {
+        let valid = number.replacingOccurrences(of:"8FAB",with:variant + "FAB")
+        precondition(MemberInboxExport.parseRound(valid)?.uuidString == valid)
+        precondition(MemberInboxExport.parseRound(valid.lowercased())?.uuidString == valid)
+    }
+    for invalid in ["", "invitation", " " + number, number + "\n", number + "\0",
+                    number.replacingOccurrences(of:"-",with:""), "{\(number)}",
+                    number.replacingOccurrences(of:"4CDE",with:"1CDE"),
+                    number.replacingOccurrences(of:"8FAB",with:"7FAB"),
+                    number.replacingOccurrences(of:"8FAB",with:"CFAB"),
+                    number.replacingOccurrences(of:"8FAB",with:"FFAB")] {
+        precondition(MemberInboxExport.parseRound(invalid) == nil)
+    }
+    print("PASS inbox round · canonical UUIDv4, case, variant, version and delimiters")
+
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+    defer { try? fm.removeItem(at:folder) }
+    let tags = InboxTags(round:UUID(),pair:String(repeating:"d",count:64),deliveries:[:])
+    func export(_ rows: [Item], pending: Set<UUID> = [], conflicts: Set<UUID> = []) throws -> MemberInboxExport {
+        try MemberInboxPayload(side:.coordinator,topic:Topic("private","member"),tags:tags,items:rows,
+                               pending:pending,conflicts:conflicts).save(in:folder)
+    }
+    let overlap = [item(closed,.conflict)]
+    let both: Set<UUID> = [original.id]
+    for invalid in [[], [item(closed),item(closed)], [item(submitted)], overlap] as [[Item]] {
+        precondition((try? export(invalid)) == nil)
+    }
+    precondition((try? export([item(closed)],pending:[UUID()])) == nil)
+    let file = try export(overlap,pending:both,conflicts:both).file
+    let raw = try String(contentsOf:file,encoding:.utf8)
+    precondition(raw.contains("\"overlap\":1") && raw.contains("\"sync\":\"conflict\""))
+    precondition(!raw.contains("private") && !raw.contains(original.id.uuidString))
+    precondition((try? export([item(closed)])) == nil)
+    let saved = folder.appendingPathComponent("original")
+    try fm.moveItem(at:file,to:saved)
+    try fm.createSymbolicLink(at:file,withDestinationURL:saved)
+    precondition((try? export([item(closed)])) == nil)
+    let after = try String(contentsOf:saved,encoding:.utf8)
+    precondition(raw == after)
+    print("PASS member export file · overlap, missing tags, invalid lists, exclusive creation and symlink")
+
+    let owner = folder.appendingPathComponent("本机 清单")
+    try fm.createDirectory(at:owner,withIntermediateDirectories:false)
+    let target = owner.appendingPathComponent("batch")
+    let data = Data(raw.utf8)
+    let docs = [("a.json",data),("b.json",data)]
+    for invalid in [[docs[0],docs[0]], [docs[0],("../escape.json",data)], [docs[0],("bad\0.json",data)]] {
+        precondition((try? PrivateExport.publish(invalid,to:target)) == nil)
+    }
+    let leftovers = try fm.contentsOfDirectory(atPath:owner.path)
+    precondition(leftovers.isEmpty && !fm.fileExists(atPath:owner.appendingPathComponent("escape.json").path))
+    try fm.createDirectory(at:target,withIntermediateDirectories:false)
+    precondition((try? PrivateExport.publish(docs,to:target)) == nil)
+    let files = try fm.contentsOfDirectory(atPath:target.path)
+    precondition(files.isEmpty)
+    let link = owner.appendingPathComponent("link")
+    try fm.createSymbolicLink(at:link,withDestinationURL:target)
+    precondition((try? PrivateExport.publish(docs,to:link)) == nil)
+    precondition((try? PrivateExport.publish(docs,to:link.appendingPathComponent("new"))) == nil)
+    try fm.removeItem(at:target)
+    precondition((try? PrivateExport.publish(docs,to:link)) == nil)
+    try PrivateExport.publish(docs,to:target)
+    precondition((try? PrivateExport.publish([("a.json",Data())],to:target)) == nil)
+    let finalNames = try fm.contentsOfDirectory(atPath:owner.path).sorted()
+    let copies = try docs.map { try Data(contentsOf:target.appendingPathComponent($0.0)) }
+    precondition(finalNames == ["batch","link"] && copies == [data,data])
+    print("PASS private export · atomic set, duplicate and unsafe names, existing paths and failure cleanup")
+}

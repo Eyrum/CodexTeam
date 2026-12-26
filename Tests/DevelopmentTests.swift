@@ -97,6 +97,31 @@ func testDevelopment() throws {
     try db.saveJob(accepted,replacing:completeView,in:"accept",pending:revision)
     try check((try? other.saveJob(completeView,replacing:completeView,in:"accept")) == nil)
     try check(try other.jobs(in:"accept") == [accepted] && other.pendingJobs(in:"accept") == [accepted.id:revision])
+    // The original decision and its first outstanding receipt are immutable.
+    try check((try? other.queueSavedDecision(accepted,in:"accept")) == nil)
+    try check(try db.pendingJobs(in:"accept") == [accepted.id:revision])
+    try check(try db.acknowledge(accepted.id,revision:revision,in:"accept"))
+    try check((try? other.queueSavedDecision(closed,in:"accept")) == nil)
+    try check((try? other.queueSavedDecision(accepted,in:"wrong-device")) == nil)
+    try db.recordInboundConflict(accepted.id,in:"accept")
+    try check((try? other.queueSavedDecision(accepted,in:"accept")) == nil)
+    try check(try db.pendingJobs(in:"accept").isEmpty && db.jobs(in:"accept") == [accepted])
+    for item in [request,completeView,mirrored,confirmed,end,cancelledView] {
+        let scope = UUID().uuidString
+        try db.saveJob(item,in:scope)
+        try check((try? other.queueSavedDecision(item,in:scope)) == nil)
+        try check(try db.pendingJobs(in:scope).isEmpty && db.jobs(in:scope) == [item])
+    }
+    let reviewed = try mirrored.applying(.accept)
+    for item in [accepted,closed,closedCancel,reviewed] {
+        let scope = UUID().uuidString
+        try db.saveJob(item,in:scope)
+        let replay = try other.queueSavedDecision(item,in:scope)
+        try check(try !db.acknowledge(item.id,revision:revision,in:scope))
+        try check(try db.pendingJobs(in:scope) == [item.id:replay] && db.jobs(in:scope) == [item])
+        try check(try db.acknowledge(item.id,revision:replay,in:scope))
+    }
+    print("PASS saved decisions · roles, originals, conflict, independent revisions and stale acknowledgement")
     print("开发单测试通过")
 }
 
@@ -189,4 +214,151 @@ func testDevelopmentProgress() throws {
     try check((try? db.saveJob(second,replacing:claimed,in:"rollback",pending:UUID())) == nil, "failed transaction")
     try check(rival.jobs(in:"rollback") == [claimed] && rival.pendingJobs(in:"rollback").isEmpty, "atomic rollback")
     print("Development progress tests passed")
+}
+
+func testClarifications() throws {
+    func check(_ ok: Bool, _ line: Int = #line) throws {
+        if !ok { throw Problem("澄清断言失败 · \(line)") }
+    }
+    func mirror(_ owner: DevJob, _ snapshot: DevJob) throws -> DevJob {
+        try owner.mirroring(snapshot,supportsLifecycle:true,supportsClarification:true)
+    }
+    func receive(_ worker: DevJob, _ packet: DevJob) throws -> DevJob {
+        try worker.receivingReview(packet,supportsClarification:true)
+    }
+    func edited(_ job: DevJob, _ field: String, _ value: Any) throws -> DevJob {
+        var dict = try JSONSerialization.jsonObject(with:JSONEncoder().encode(job)) as! [String:Any]
+        dict[field] = value
+        return try JSONDecoder().decode(DevJob.self,from:JSONSerialization.data(withJSONObject:dict))
+    }
+    func row(_ job: DevJob, ready: Bool = true) -> DevInboxItem {
+        DevInboxItem(job:job,sync:nil,execution:nil,waking:false,lifecycleReady:ready)
+    }
+
+    let request = try DevJob(request:["repository":"org/demo","text":"test scope"])
+    let pending = try request.received()
+    let approved = try pending.changing("approve")
+    let claimed = try approved.changing("dev_claim",["repository":request.repository])
+    try check(!claimed.json().contains("questions") && !claimed.json().contains("answers"))
+    let id = UUID()
+    for job in [pending,approved,try request.mirroring(claimed)] {
+        try check((try? job.clarifying("dev_clarify",questionId:id,text:"scope")) == nil)
+    }
+    for text in [""," ","a\nb","a\tb",String(repeating:"问",count:201)] {
+        try check((try? claimed.clarifying("dev_clarify",questionId:id,text:text)) == nil)
+    }
+    let question = String(repeating:"问",count:200)
+    let asked = try claimed.clarifying("dev_clarify",questionId:id,text:question)
+    let received = try mirror(request,asked)
+    try check(received.canAnswer && !asked.canAsk && row(received).attention == .answerQuestion)
+    try check(row(received).summary["questionId"] == id.uuidString && !row(received).summary.values.contains(question))
+    try check(row(received,ready:false).attention == .restoreBinding)
+    try check(try asked.clarifying("dev_clarify",questionId:id,text:question) == asked)
+    try check((try? asked.clarifying("dev_clarify",questionId:UUID(),text:"next")) == nil)
+    try check((try? asked.clarifying("dev_answer",questionId:id,text:"x")) == nil)
+    try check((try? received.clarifying("dev_answer",questionId:UUID(),text:"x")) == nil)
+    try check((try? received.clarifying("dev_answer",questionId:id,text:"\n")) == nil)
+    try check((try? asked.wireJSON(supportsProgress:true,supportsLifecycle:true)) == nil)
+    try check((try? request.mirroring(asked,supportsLifecycle:true)) == nil)
+    try check((try? mirror(received,claimed)) == nil)
+    let changed = try claimed.clarifying("dev_clarify",questionId:id,text:"replacement")
+    try check((try? mirror(received,changed)) == nil)
+
+    let replied = try received.clarifying("dev_answer",questionId:id,text:"yes")
+    let packet = try replied.reviewPacket()
+    try check(packet.questions == nil && packet.answers?.first?.text == "yes")
+    try check((try? asked.receivingReview(packet)) == nil)
+    try check((try? receive(claimed,packet)) == nil)
+    let seen = try receive(asked,packet)
+    try check(try receive(seen,packet) == seen && seen.executionOnly == asked)
+    try check(try mirror(replied,seen.executionOnly) == replied)
+    try check((try? mirror(replied,seen)) == nil)
+    try check(row(seen).attention == .reviewAnswer && row(replied).attention == nil)
+    let forged = try received.clarifying("dev_answer",questionId:id,text:"no")
+    try check((try? receive(seen,forged.reviewPacket())) == nil)
+    try check((try? seen.clarifying("dev_clarify",questionId:id,text:"reuse")) == nil)
+    try check((try? replied.clarifying("dev_answer",questionId:id,text:"change")) == nil)
+    let duplicate = ["questionId":id.uuidString,"text":"x"]
+    let fresh = ["questionId":UUID().uuidString,"text":"more"]
+    for invalid in [[],[duplicate,duplicate],[duplicate,fresh],[["questionId":id.uuidString,"text":"\t"]]] {
+        try check((try? mirror(request,edited(asked,"questions",invalid))) == nil)
+    }
+    try check((try? receive(asked,edited(packet,"answers",[fresh]))) == nil)
+    try check((try? receive(asked,edited(packet,"answers",[duplicate,duplicate]))) == nil)
+    try check((try? receive(asked,edited(packet,"questions",[duplicate]))) == nil)
+    let progress = ["phase":"testing","message":"checked"]
+    let earlier = try asked.changing("dev_progress",progress)
+    let concurrent = try receive(earlier,packet)
+    try check(row(concurrent).attention == .reviewAnswer && concurrent.progress == earlier.progress)
+    let later = try concurrent.changing("dev_progress",["phase":"testing","message":"checked reply"])
+    try check(row(later).attention == nil && later.progress?.answeredThrough == id)
+    try check(try mirror(replied,later.executionOnly).answers == replied.answers)
+    try check((try? mirror(received,later.executionOnly)) == nil)
+
+    // Cancellation and terminal results can cross an in-flight question or answer.
+    let cancel = try received.applying(.requestCancel,note:"stop")
+    let stopping = try receive(asked,cancel.reviewPacket())
+    try check(!cancel.canAnswer && row(stopping).attention == .reviewCancellation)
+    let stopped = try stopping.applying(.cancel,note:"stopped")
+    let archived = try mirror(cancel,stopped.executionOnly).applying(.close)
+    let cancelled = try receive(stopped,archived.reviewPacket())
+    try check(cancelled.closed == true)
+    let late = try edited(archived,"answers",[duplicate])
+    try check((try? receive(cancelled,late)) == nil)
+    let finished = try asked.applying(.complete,note:"done")
+    let closed = try mirror(replied,finished.executionOnly).applying(.accept).applying(.close)
+    let result = try receive(finished,closed.reviewPacket())
+    try check(result.closed == true && result.answers == replied.answers && !result.canAsk)
+    try check(try mirror(closed,result.executionOnly) == closed)
+    try check((try? result.clarifying("dev_clarify",questionId:UUID(),text:"late")) == nil)
+
+    var owner = replied
+    var worker = seen
+    for round in 2...3 {
+        let next = UUID()
+        worker = try worker.clarifying("dev_clarify",questionId:next,text:"Q\(round)")
+        owner = try mirror(owner,worker.executionOnly)
+        try check(try owner.clarifying("dev_answer",questionId:id,text:"yes") == owner)
+        try check(try receive(worker,owner.reviewPacket()) == worker)
+        owner = try owner.clarifying("dev_answer",questionId:next,text:"A\(round)")
+        worker = try receive(worker,owner.reviewPacket())
+    }
+    try check(worker.answers?.count == 3 && !worker.canAsk && row(worker).summary["questionCount"] == "3")
+    try check((try? worker.clarifying("dev_clarify",questionId:UUID(),text:"fourth")) == nil)
+    try check((try? receive(worker,packet)) == nil)
+    let tooMany = try JSONSerialization.jsonObject(with:JSONEncoder().encode(worker.questions)) as! [[String:String]]
+    try check((try? mirror(owner,edited(worker.executionOnly,"questions",tooMany + [fresh]))) == nil)
+    print("Clarifications: roles, replay, immutable history, limits, crossed results and inbox passed")
+
+    let help = try claimed.clarifying("dev_request_help",questionId:id,text:"test plan?")
+    let ownerHelp = try request.mirroring(help,supportsLifecycle:true,supportsClarification:true,supportsHelp:true)
+    try check(row(ownerHelp).attention == .respondHelp && ownerHelp.helpToReview?.text == "test plan?")
+    try check(!row(ownerHelp).summary.values.contains("test plan?") && row(ownerHelp,ready:false).attention == .restoreBinding)
+    try check((try? mirror(request,help)) == nil)
+    try check((try? help.wireJSON(supportsProgress:true,supportsLifecycle:true,supportsClarification:true)) == nil)
+    try check((try? ownerHelp.clarifying("dev_answer",questionId:id,text:"bypass")) == nil)
+    try check((try? help.resolvingHelp(questionId:id,advice:"wrong side")) == nil)
+    try check((try? ownerHelp.resolvingHelp(questionId:UUID(),advice:"stale")) == nil)
+    try check((try? ownerHelp.resolvingHelp(questionId:id,advice:"a\nb")) == nil)
+    try check((try? received.resolvingHelp(questionId:id,advice:"not help")) == nil)
+    try check((try? ownerHelp.applying(.requestCancel,note:"stop").resolvingHelp(questionId:id,advice:nil)) == nil)
+    try check((try? help.clarifying("dev_clarify",questionId:UUID(),text:"second")) == nil)
+    try check((try? worker.clarifying("dev_request_help",questionId:UUID(),text:"fourth")) == nil)
+    let advice = try ownerHelp.resolvingHelp(questionId:id,advice:"recheck the task ID")
+    let advicePacket = try advice.reviewPacket()
+    try check(advicePacket.questions == nil && advicePacket.requiresHelp)
+    try check((try? receive(help,advicePacket)) == nil)
+    try check((try? asked.receivingReview(advicePacket,supportsClarification:true,supportsHelp:true)) == nil)
+    try check((try? help.receivingReview(packet,supportsClarification:true,supportsHelp:true)) == nil)
+    let advised = try help.receivingReview(advicePacket,supportsClarification:true,supportsHelp:true)
+    try check(row(advised).attention == .reviewAdvice && advised.answers?.first?.kind == .advice)
+    let rejected = try ownerHelp.resolvingHelp(questionId:id,advice:nil).reviewPacket()
+    let refused = try help.receivingReview(rejected,supportsClarification:true,supportsHelp:true)
+    try check(row(refused).attention == .helpDeclined && refused.answers?.first?.text == DevClarification.refusal)
+    try check((try? advised.receivingReview(rejected,supportsClarification:true,supportsHelp:true)) == nil)
+    let badDecline = try edited(rejected,"answers",[["questionId":id.uuidString,"text":"private draft","kind":"declined"]])
+    try check((try? help.receivingReview(badDecline,supportsClarification:true,supportsHelp:true)) == nil)
+    let fakeQuestion = try edited(help,"questions",[["questionId":id.uuidString,"text":"test","kind":"advice"]])
+    try check((try? request.mirroring(fakeQuestion,supportsLifecycle:true,supportsClarification:true,supportsHelp:true)) == nil)
+    print("Help request roles, refusal, capability negotiation and shared limit passed")
 }

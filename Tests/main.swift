@@ -76,6 +76,72 @@ try testTopicInvites()
 try testDevelopmentProgress()
 try testWake()
 runReconnectTests()
-try runTrustedDiscoveryTests()
+try MainActor.assumeIsolated { try runTrustedDiscoveryTests() }
 try runDevSyncTests()
 try runDevLifecycleTests()
+try testDevInbox()
+try testInboxComparison()
+try testClarifications()
+try testPRReviews()
+try testTeamReceipts()
+try testPairReceipts()
+
+func testMCPVersionCheck() throws {
+    func check(_ version: String?, _ build: String?, _ state: String) throws {
+        var local = [String:String]()
+        local["version"] = version
+        local["build"] = build
+        let raw = try JSONSerialization.data(withJSONObject:["local":local, "mcp":["version":"ignored"]])
+        let annotated = try MCPVersionCheck.annotate(String(decoding:raw,as:UTF8.self))
+        let status = try JSONSerialization.jsonObject(with:Data(annotated.utf8)) as? [String:[String:String]]
+        precondition(status?["local"] == local)
+        let info = status?["mcp"]
+        precondition(info?["version"] == AppVersion.version && info?["build"] == AppVersion.build)
+        precondition(info?["state"] == state && (info?["hint"] == nil) == (state == "matched"))
+    }
+    try check(AppVersion.version,AppVersion.build,"matched")
+    try check("0.9.0-alpha.1",AppVersion.build,"different")
+    try check(AppVersion.version,"2","different")
+    try check(nil,AppVersion.build,"unknown")
+    try check(AppVersion.version,"0","unknown")
+    try check("0.9.0-alpha.1\n","2","unknown")
+    precondition((try? MCPVersionCheck.annotate("{}")) == nil)
+    print("PASS MCP versions · tool identity, application version, build and unknown fields")
+}
+try testMCPVersionCheck()
+
+func testInboxOwner() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let inbox = folder.appendingPathComponent("inbox")
+    let alias = folder.appendingPathComponent("alias")
+    let moved = folder.appendingPathComponent("moved")
+    defer { try? fm.removeItem(at:folder) }
+
+    try withExtendedLifetime(InboxOwner(directory:inbox)) { first in
+        try fm.createSymbolicLink(at:alias, withDestinationURL:inbox)
+        for path in [inbox, alias] {
+            do {
+                _ = try InboxOwner(directory:path)
+                throw Problem("重复打开了收件箱")
+            } catch let problem as Problem {
+                precondition(problem.localizedDescription.contains("另一份 Codex Team 或历史备份与还原工具"))
+            }
+        }
+        precondition(first.isCurrent)
+        try fm.moveItem(at:inbox, to:moved)
+        precondition(!first.isCurrent)
+        let replacement = try InboxOwner(directory:inbox)
+        precondition(!first.isCurrent && replacement.isCurrent)
+        precondition((try? InboxOwner(directory:moved)) == nil)
+    }
+    let reopened = try InboxOwner(directory:moved)
+    precondition(reopened.isCurrent)
+    let file = folder.appendingPathComponent("private-file")
+    try Data("fixture".utf8).write(to:file)
+    precondition((try? InboxOwner(directory:file)) == nil)
+    let original = try Data(contentsOf:file)
+    precondition(original == Data("fixture".utf8))
+    print("PASS inbox ownership · alias, directory replacement, release and invalid path")
+}
+try testInboxOwner()

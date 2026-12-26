@@ -1,0 +1,484 @@
+"""Create, check or stage a local Codex Team history copy. Never replace a live store."""
+import argparse
+import atexit
+from contextlib import closing, contextmanager
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+
+
+DATABASE = "events.sqlite"
+MANIFEST = "snapshot.json"
+INBOUND = "development_inbound_conflict"
+TABLES = {
+    "e": ("s", "i", "j", "p"),
+    "development": ("s", "i", "j"),
+    "development_pending": ("s", "i", "r"),
+    "help_draft_attempt": ("s", "i", "q"),
+    "remembered_topic": ("device", "j"),
+    "member_alias": ("device", "name"),
+    "dev_plan": ("id", "j"),
+    "dev_child": ("parent", "member", "s", "i"),
+    "dev_handoff": ("previous", "successor"),
+}
+
+
+BUILD_15_TABLES = {"e", "development", "development_pending", "remembered_topic"}
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def require_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("需要本机常规文件，不能使用符号链接")
+
+
+def check_schema(db):
+    if db.execute("PRAGMA user_version").fetchone() != (1,):
+        raise ValueError("仅支持版本 1 的历史库，未转换数据")
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    # Builds through 38 have no inbound markers. Keep their original manifest
+    # counts intact so existing backups still verify without modification.
+    schema = TABLES.copy()
+    # Match the complete pre-planning layout, never a partial modern schema.
+    if tables == BUILD_15_TABLES:
+        schema = {name: columns for name, columns in TABLES.items() if name in tables}
+    if INBOUND in tables:
+        schema[INBOUND] = ("s", "i")
+    for name, expected in schema.items():
+        if name not in tables or tuple(row[1] for row in db.execute(f"PRAGMA table_info({name})")) != expected:
+            raise ValueError("历史库表结构不匹配")
+    return schema
+
+
+def check_plans(db):
+    # These links have no foreign keys in version 1. A valid SQLite file can
+    # still have a missing assignment or join two unrelated pieces of work.
+    if db.execute("""SELECT 1 FROM dev_plan
+                     WHERE json_extract(j,'$.id') IS NOT id LIMIT 1""").fetchone():
+        raise ValueError("父任务与原记录不匹配")
+    if db.execute("""SELECT 1 FROM dev_child c
+                     LEFT JOIN dev_plan p ON p.id=c.parent
+                     LEFT JOIN development d ON d.s=c.s AND d.i=c.i
+                     WHERE p.id IS NULL OR d.i IS NULL OR c.member NOT BETWEEN 1 AND 4
+                        OR json_extract(d.j,'$.taskId') IS NOT c.i
+                        OR json_type(d.j,'$.incoming') IS NOT 'false' LIMIT 1""").fetchone():
+        raise ValueError("分工缺少父任务或与原开发单不匹配")
+    if db.execute("""SELECT 1 FROM dev_child GROUP BY parent,member HAVING count(DISTINCT s)>1
+                     UNION ALL
+                     SELECT 1 FROM dev_child GROUP BY parent,s HAVING count(DISTINCT member)>1
+                     LIMIT 1""").fetchone():
+        raise ValueError("分工与原成员不匹配")
+    # The coordinator inserts every successor after its predecessor. This
+    # strict order also rules out cycles without a recursive traversal.
+    if db.execute("""SELECT 1 FROM dev_handoff h
+                     LEFT JOIN dev_child a ON a.i=h.previous
+                     LEFT JOIN dev_child b ON b.i=h.successor
+                     LEFT JOIN development d ON d.s=a.s AND d.i=a.i
+                     WHERE a.i IS NULL OR b.i IS NULL OR a.parent<>b.parent
+                        OR a.rowid>=b.rowid OR a.member=b.member OR a.s=b.s
+                        OR json_type(d.j,'$.closed') IS NOT 'true'
+                        OR json_type(d.j,'$.accepted')='true'
+                        OR coalesce(json_extract(d.j,'$.state'),'') NOT IN ('blocked','cancelled','rejected')
+                     LIMIT 1""").fetchone():
+        raise ValueError("交接记录与原单或接续单不匹配")
+
+
+def foundation_set(identifier, *, union_with=None):
+    # Use the same OS Unicode tables as Swift, including supplementary scalars.
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    predefined = cf.CFCharacterSetGetPredefined
+    predefined.argtypes = [ctypes.c_int]
+    predefined.restype = ctypes.c_void_p
+    contains = cf.CFCharacterSetIsLongCharacterMember
+    contains.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    contains.restype = ctypes.c_bool
+    charset = predefined(identifier)
+    if not charset:
+        raise ValueError("无法读取系统字符集")
+    if union_with is not None:
+        # Match CharacterSet.controlCharacters.union(.newlines). Querying
+        # the two predefined sets separately can misclassify U+E0101.
+        copy = cf.CFCharacterSetCreateMutableCopy
+        copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        copy.restype = ctypes.c_void_p
+        union = cf.CFCharacterSetUnion
+        union.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        union.restype = None
+        release = cf.CFRelease
+        release.argtypes = [ctypes.c_void_p]
+        release.restype = None
+        other = predefined(union_with)
+        if not other:
+            raise ValueError("无法读取系统字符集")
+        charset = copy(None, charset)
+        if not charset:
+            raise ValueError("无法复制系统字符集")
+        atexit.register(release, charset)
+        union(charset, other)
+    return lambda c: contains(charset, ord(c))
+
+
+is_forbidden = foundation_set(1, union_with=15)  # kCFCharacterSetControl ∪ kCFCharacterSetNewline
+is_whitespace = foundation_set(3)  # kCFCharacterSetWhitespaceAndNewline
+
+
+def check_review(job):
+    # Follow DevJob.requestingReview / respondingToReview in order. An
+    # explanation leaves the commit unchanged. A repair advances it.
+    def require(condition):
+        if not condition:
+            raise ValueError("评审、回应与修复交付记录不一致")
+
+    def sha(value):
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value))
+        return value.lower()
+
+    def single_line(text):
+        require(isinstance(text, str) and len(text.encode("utf-8")) <= 600)
+        require(any(not is_whitespace(c) for c in text))
+        require(not any(is_forbidden(c) for c in text))
+
+    def delivery(item, *, repair=False):
+        require(isinstance(item, dict))
+        tests = item.get("tests")
+        if repair:
+            single_line(tests)
+        else:
+            require(isinstance(tests, str) and len(tests.encode("utf-8")) <= 6000
+                    and any(not is_whitespace(c) for c in tests))
+        return sha(item.get("headSHA")), tests
+
+    def review_id(item):
+        require(isinstance(item, dict))
+        single_line(item.get("text"))
+        value = item.get("reviewId")
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value))
+        return value.lower()
+
+    reviews = job.get("prReviews")
+    replies = job.get("prReplies", [])
+    original = job.get("originalDelivery")
+    repo, url = job.get("repository"), job.get("prURL")
+    require(isinstance(repo, str) and isinstance(url, str))
+    is_codeup = repo.startswith("codeup:")
+    if is_codeup:
+        path = repo[len("codeup:"):]
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)+", path)
+                and len(repo) <= 512 and not path.lower().endswith(".git"))
+        prefix = f"https://codeup.aliyun.com/{path}/change/"
+    else:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo)
+                and not repo.endswith(("/.", "/..")))
+        prefix = f"https://github.com/{repo}/pull/"
+    require(url.startswith(prefix) and re.fullmatch(r"[1-9][0-9]{0,18}", url[len(prefix):]))
+    if is_codeup:
+        require(int(url[len(prefix):]) <= 2**63 - 1)
+    require(job.get("state") == "submitted" and isinstance(reviews, list) and 1 <= len(reviews) <= 3)
+    require(isinstance(replies, list) and len(reviews) - len(replies) in (0, 1))
+    for field in ("accepted", "closed"):
+        require(job.get(field) is None or job[field] is True)
+    if len(reviews) != len(replies):
+        require(not job.get("accepted") and not job.get("closed"))
+    require(not job.get("closed") or job.get("accepted") is True)
+    current = delivery(job)
+    expected = current if original is None else delivery(original)
+    seen_ids, reviewed = set(), set()
+    repaired = False
+    for index, request in enumerate(reviews):
+        key = review_id(request)
+        require(key not in seen_ids and sha(request.get("reviewedSHA")) == expected[0])
+        seen_ids.add(key)
+        reviewed.add(expected[0])
+        if index < len(replies):
+            reply = replies[index]
+            require(review_id(reply) == key)
+            if reply.get("delivery") is not None:
+                expected = delivery(reply["delivery"], repair=True)
+                require(expected[0] not in reviewed)
+                repaired = True
+    require(repaired == (original is not None) and current == expected)
+
+
+def check_jobs(db):
+    def unique_fields(pairs):
+        item = dict(pairs)
+        if len(item) != len(pairs):
+            raise ValueError("重复字段")
+        return item
+
+    for task, raw in db.execute("SELECT i,j FROM development"):
+        try:
+            job = json.loads(raw, object_pairs_hook=unique_fields)
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError("开发单记录格式无效或字段重复") from None
+        if not isinstance(job, dict) or job.get("taskId") != task:
+            raise ValueError("开发单编号与原记录不匹配")
+        if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
+            check_review(job)
+
+
+def describe(path):
+    # Only sealed, single-file copies are opened immutable. A source may have
+    # committed transactions in WAL and must always use SQLite's normal reader.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        schema = check_schema(db)
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise ValueError("历史库完整性检查失败")
+        if db.execute("""SELECT 1 FROM development_pending p
+                         LEFT JOIN development d ON p.s=d.s AND p.i=d.i
+                         WHERE d.i IS NULL LIMIT 1""").fetchone():
+            raise ValueError("待同步记录缺少原单")
+        check_jobs(db)
+        if "dev_plan" in schema:
+            check_plans(db)
+        if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
+                                              LEFT JOIN development d ON d.s=c.s AND d.i=c.i
+                                              WHERE d.i IS NULL LIMIT 1""").fetchone():
+            raise ValueError("接收冲突记录缺少原单")
+        counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in schema}
+        counts["unconfirmed"] = db.execute("SELECT count(*) FROM e WHERE p=1").fetchone()[0]
+    return dict(format=1, schema=1, sha256=digest(path), counts=counts)
+
+
+def inbox_history(path):
+    return path.name.casefold() == DATABASE and path.parent.name.casefold() == "history"
+
+
+def check_directory(path, fd):
+    if not os.path.samestat(os.fstat(fd), path.stat()):
+        raise ValueError("收件箱或目标目录路径已改变，请重新核对后再试")
+
+
+@contextmanager
+def open_directory(path, *, lock):
+    fd = os.open(path.resolve(strict=True), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if lock:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("收件箱正在使用，请按 ⌘Q 退出应用或等备份、还原完成后重试") from None
+        check_directory(path, fd)
+        yield fd
+        check_directory(path, fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def exclusive_source(source):
+    """Match InboxOwner for <inbox>/History/events.sqlite, including inbox aliases."""
+    require_file(source)
+    resolved = source.resolve(strict=True)
+    if inbox_history(source) and source.parent.is_symlink():
+        raise ValueError("History 目录不能重定向，请核对收件箱位置")
+    if not inbox_history(resolved):
+        yield resolved
+        return
+
+    inbox = resolved.parent.parent
+    original = resolved.stat()
+    with open_directory(inbox, lock=True):
+        def check_path():
+            if source.resolve(strict=True) != resolved or not os.path.samestat(original, resolved.lstat()):
+                raise ValueError("收件箱路径已改变，请重新核对后再试")
+
+        check_path()
+        yield resolved
+        check_path()
+
+
+def backup(source, directory):
+    with exclusive_source(source) as locked, new_directory(directory) as staged:
+        return _copy_history(locked, staged)
+
+
+def closed_wal_stamp(source):
+    # A sidecar, even an empty one, rules out copying just the main file.
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            Path(str(source) + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("无法读取历史库日志，请保留原库和所有日志后检查文件权限")
+    require_file(source)
+    info = source.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def read_history(source, parent):
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
+        try:
+            check_schema(db)
+        except sqlite3.OperationalError as exc:
+            if not inbox_history(source) or str(exc) != "unable to open database file":
+                raise
+            with source.open("rb") as stream:
+                header = stream.read(20)
+            if not header.startswith(b"SQLite format 3\0") or header[18:20] != b"\x02\x02":
+                raise
+        else:
+            yield db
+            return
+
+    # macOS system SQLite can refuse a cleanly closed WAL database without
+    # sidecars in read-only mode. Only use immutable on an isolated copy.
+    with tempfile.TemporaryDirectory(dir=parent) as work:
+        data = Path(work) / DATABASE
+        data.touch(mode=0o600, exist_ok=False)
+        stamp = closed_wal_stamp(source)
+        shutil.copyfile(source, data)
+        if closed_wal_stamp(source) != stamp:
+            raise ValueError("历史库在备份期间发生变化，请退出应用后重试")
+        with closing(sqlite3.connect(data.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            check_schema(db)
+            yield db
+
+
+def _copy_history(source, directory):
+    with read_history(source, directory.parent) as db:
+        started = time.monotonic()
+
+        def progress(status, remaining, total):
+            if time.monotonic() - started > 60:
+                raise ValueError("历史库复制超时，请退出应用后再试")
+
+        # Some system SQLite builds keep an unused -shm after switching the
+        # copy out of WAL mode. Publish only the checked standalone database.
+        with tempfile.TemporaryDirectory(dir=directory) as work:
+            data = Path(work) / DATABASE
+            data.touch(mode=0o600, exist_ok=False)
+            with closing(sqlite3.connect(data)) as target:
+                db.backup(target, pages=256, progress=progress)
+                if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise ValueError("无法生成独立副本")
+            if any((Path(work) / (DATABASE + suffix)).exists() for suffix in ("-wal", "-journal")):
+                raise ValueError("临时副本仍依赖数据库日志")
+            metadata = describe(data)
+            with open_directory(directory, lock=False) as fd:
+                publish_exclusive(fd, data.relative_to(directory), DATABASE)
+    manifest = directory / MANIFEST
+    manifest.touch(mode=0o600, exist_ok=False)
+    manifest.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
+    if set(directory.iterdir()) != {manifest, directory / DATABASE}:
+        raise ValueError("备份临时目录出现额外文件，请重新备份")
+    return verify(directory)
+
+
+def verify(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("请指定独立的备份目录")
+    data = directory / DATABASE
+    manifest = directory / MANIFEST
+    require_file(data)
+    require_file(manifest)
+    if any((directory / (DATABASE + suffix)).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("备份含有数据库日志或共享内存文件，请重新备份")
+    if manifest.stat().st_size > 4096:
+        raise ValueError("备份清单异常")
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or metadata.get("sha256") != digest(data):
+        raise ValueError("历史库与备份清单的 SHA-256 不一致")
+    if metadata != describe(data):
+        raise ValueError("备份清单与历史库不一致")
+    return metadata
+
+
+def publish_exclusive(fd, staged, name):
+    # Darwin sys/stdio.h. Ordinary rename() may replace files and empty directories.
+    # Both names are relative to the same pinned parent. Never fall back to rename().
+    rename_excl = 0x00000004
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    except AttributeError:
+        raise ValueError("此系统不支持排他重命名，请使用本机 macOS 文件系统") from None
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(fd, os.fsencode(staged), fd, os.fsencode(name), rename_excl) != 0:
+        error = ctypes.get_errno()
+        if error in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError("目标已存在")
+        if error in (errno.ENOTSUP, errno.EINVAL):
+            raise ValueError("目标文件系统不支持排他重命名，请换用支持的本机目录")
+        raise OSError(error, os.strerror(error))
+
+
+@contextmanager
+def new_directory(destination):
+    """Publish the complete backup or restored database only if the name is still free."""
+    parent = destination.parent
+    with open_directory(parent, lock=inbox_history(destination / DATABASE)) as fd:
+        if not destination.name or destination.exists() or destination.is_symlink():
+            raise FileExistsError("目标已存在")
+        with tempfile.TemporaryDirectory(dir=parent.resolve(strict=True), prefix=".history-") as work:
+            staged = Path(work) / "new"
+            staged.mkdir(mode=0o700)
+            yield staged
+            check_directory(parent, fd)
+            publish_exclusive(fd, staged.relative_to(Path(work).parent), destination.name)
+
+
+def restore(directory, destination):
+    metadata = verify(directory)
+    with new_directory(destination) as staged:
+        data = staged / DATABASE
+        data.touch(mode=0o600, exist_ok=False)
+        shutil.copyfile(directory / DATABASE, data)
+        if describe(data) != metadata or set(staged.iterdir()) != {data}:
+            raise ValueError("恢复检查失败，未生成可用的历史库")
+    return metadata
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(description="本机历史库备份与恢复演练。请先退出应用，副本含明文。")
+    commands = parser.add_subparsers(dest="action", required=True)
+    create = commands.add_parser("create", help="从指定数据库备份到新目录")
+    create.add_argument("source", type=Path)
+    create.add_argument("directory", type=Path)
+    check = commands.add_parser("verify", help="核对备份清单和数据库")
+    check.add_argument("directory", type=Path)
+    stage = commands.add_parser("restore", help="将备份还原到新目录，不替换原库")
+    stage.add_argument("directory", type=Path)
+    stage.add_argument("destination", type=Path)
+    options = parser.parse_args(args)
+    try:
+        if options.action == "create":
+            result = backup(options.source, options.directory)
+        elif options.action == "verify":
+            result = verify(options.directory)
+        else:
+            result = restore(options.directory, options.destination)
+    except FileExistsError:
+        sys.exit("未通过 · 目标已存在，请使用新的目录名")
+    except ValueError as exc:
+        sys.exit(f"未通过 · {exc}")
+    except (OSError, sqlite3.Error):
+        sys.exit("未通过 · 请检查文件权限、空间和数据库状态，勿使用未完成的副本")
+    counts = result["counts"]
+    print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
+          f" · 接收冲突 {counts.get(INBOUND, '旧库未记录')}"
+          f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts.get('dev_plan', '旧库未记录')}"
+          f" · 分工单 {counts.get('dev_child', '旧库未记录')} · 交接 {counts.get('dev_handoff', '旧库未记录')}"
+          f" · SHA-256 {result['sha256']}")
+
+
+if __name__ == "__main__":
+    main()
