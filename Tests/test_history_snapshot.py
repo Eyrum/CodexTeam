@@ -389,6 +389,28 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
 
+    def test_foundation_character_sets_before_backup_and_restore(self):
+        for index, (path, value) in enumerate([("$.originalDelivery.tests", "\u200b"),
+                                               ("$.prReviews[0].text", "a\U00013439b")]):
+            self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
+            self.db.commit()
+            copy = self.root / str(index)
+            manifest = snapshot.backup(self.source, copy)
+            sealed = copy / snapshot.DATABASE
+            with closing(sqlite3.connect(sealed)) as db:
+                for connection in (self.db, db):
+                    connection.execute("UPDATE development SET j=json_set(j,?,?)", (path, value))
+                    connection.commit()
+            manifest["sha256"] = snapshot.digest(sealed)
+            (copy / snapshot.MANIFEST).write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "评审"):
+                snapshot.backup(self.source, self.root / f"bad-{index}")
+            with self.assertRaisesRegex(ValueError, "评审"):
+                snapshot.verify(copy)
+            with self.assertRaisesRegex(ValueError, "评审"):
+                snapshot.restore(copy, self.destination)
+            self.assertFalse(self.destination.exists())
+
     def test_inconsistent_review_stops_restore(self):
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
         self.db.commit()

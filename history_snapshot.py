@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import unicodedata
 import sqlite3
 import sys
 import tempfile
@@ -100,6 +99,26 @@ def check_plans(db):
         raise ValueError("交接记录与原单或接续单不匹配")
 
 
+def foundation_set(identifier):
+    # Use the same OS Unicode tables as Swift, including supplementary scalars.
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    predefined = cf.CFCharacterSetGetPredefined
+    predefined.argtypes = [ctypes.c_int]
+    predefined.restype = ctypes.c_void_p
+    contains = cf.CFCharacterSetIsLongCharacterMember
+    contains.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    contains.restype = ctypes.c_bool
+    charset = predefined(identifier)
+    if not charset:
+        raise ValueError("无法读取系统字符集")
+    return lambda c: contains(charset, ord(c))
+
+
+is_control = foundation_set(1)  # kCFCharacterSetControl
+is_whitespace = foundation_set(3)  # kCFCharacterSetWhitespaceAndNewline
+is_newline = foundation_set(15)  # kCFCharacterSetNewline
+
+
 def check_review(job):
     # Follow DevJob.requestingReview / respondingToReview in order. An
     # explanation leaves the commit unchanged. A repair advances it.
@@ -112,8 +131,9 @@ def check_review(job):
         return value.lower()
 
     def single_line(text):
-        require(isinstance(text, str) and text.strip() and len(text.encode("utf-8")) <= 600)
-        require(all(unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") for c in text))
+        require(isinstance(text, str) and len(text.encode("utf-8")) <= 600)
+        require(any(not is_whitespace(c) for c in text))
+        require(not any(is_control(c) or is_newline(c) for c in text))
 
     def delivery(item, *, repair=False):
         require(isinstance(item, dict))
@@ -121,7 +141,8 @@ def check_review(job):
         if repair:
             single_line(tests)
         else:
-            require(isinstance(tests, str) and tests.strip() and len(tests.encode("utf-8")) <= 6000)
+            require(isinstance(tests, str) and len(tests.encode("utf-8")) <= 6000
+                    and any(not is_whitespace(c) for c in tests))
         return sha(item.get("headSHA")), tests
 
     def review_id(item):

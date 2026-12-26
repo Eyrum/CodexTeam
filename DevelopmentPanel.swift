@@ -22,7 +22,7 @@ struct DevelopmentPanel: View {
     @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
     @State private var wakePlan: ProjectWake?
     @State private var decision: Decision?
-    @State private var resend: SavedDecision?
+    @State private var resend: Peer.SavedResend?
     @State private var checkedResend = false
     @State private var clarification: ClarificationDraft?
     @State private var prDraft: PRReviewDraft?
@@ -39,12 +39,6 @@ struct DevelopmentPanel: View {
             if job.helpToReview != nil { return "处理求助" }
             return job.incoming ? "澄清需求" : "回复问题"
         }
-    }
-
-    private struct SavedDecision: Identifiable {
-        let id = UUID()
-        let job: DevJob
-        let target: DevPlan.Target
     }
 
     private struct Decision: Identifiable {
@@ -255,11 +249,11 @@ struct DevelopmentPanel: View {
                         Button(item.title + "…") { note = ""; decision = item }
                     }
                 }
-                if job.canResendDecision, let target = peer.planTarget, target.topic == topic {
-                    Button("重发原决定…") {
+                if let saved = peer.savedResend(for:job,topic:topic) {
+                    Button(saved.title + "…") {
                         checkedResend = false
-                        resend = SavedDecision(job:job,target:target)
-                    }.disabled(peer.pendingSync[job.id] != nil || waiting)
+                        resend = saved
+                    }.disabled(waiting)
                 }
             }.disabled(peer.syncBlocksEdits(job.id) || inspecting == job.id || peer.invites.pending)
         }
@@ -434,29 +428,37 @@ struct DevelopmentPanel: View {
         }
     }
 
-    private func confirmResend(_ item: SavedDecision) -> some View {
+    private func confirmResend(_ item: Peer.SavedResend) -> some View {
         let job = item.job
-        let stale = peer.planTarget != item.target || !peer.jobs.contains(job)
-            || peer.pendingSync[job.id] != nil || peer.syncBlocksEdits(job.id) || !peer.supports(job)
-        let result = job.accepted == true ? (job.closed == true ? "已验收并关闭" : "已验收") : "已关闭，未验收"
+        let stale = peer.savedResend(for:job,topic:topic) != item
+        let review = job.pendingPRReview
+        let result = review != nil ? "等待评审回应" :
+            (job.accepted == true ? (job.closed == true ? "已验收并关闭" : "已验收") : "已关闭，未验收")
         return VStack(alignment:.leading,spacing:12) {
-            Text("重发原决定").font(.title2.bold())
+            Text(item.title).font(.title2.bold())
             Text(verbatim:item.target.label + " · " + job.stateLabel + " · " + result).bold()
             decisionDetails(job)
-            Text("将原单、交付记录和已保存的决定再次发给该成员。等待回执期间暂停更新本单。结果不一致时双方保留原记录。")
+            if let review {
+                Text("评审 ID · " + review.reviewId.uuidString).font(.caption.monospaced())
+                Text("原提交 · " + review.reviewedSHA).font(.caption.monospaced())
+                ScrollView { Text(verbatim:review.text).frame(maxWidth:.infinity,alignment:.leading) }
+                    .frame(maxHeight:90)
+            }
+            Text(review == nil ? "将原单、交付记录和已保存的决定再次发给该成员。等待回执期间暂停更新本单。结果不一致时双方保留原记录。" :
+                 "向该成员补发同一轮评审，保留编号、提交和正文。等待回执期间暂停更新本单。")
                 .fixedSize(horizontal:false,vertical:true)
             if stale {
                 Text("成员、原单或同步状态已变化，请返回后重新核对。").foregroundStyle(.orange)
             } else {
-                Toggle("已与原成员核对单号、结果和决定",isOn:$checkedResend)
+                Toggle(review == nil ? "已与原成员核对单号、结果和决定" : "已核对成员、原单、提交和评审正文",isOn:$checkedResend)
             }
             HStack {
                 Spacer()
                 Button("返回") { resend = nil }.keyboardShortcut(.cancelAction)
                 Button("确认重发") {
                     do {
-                        try peer.resendDecision(job,to:item.target)
-                        message = "已排队重发原决定，请核对本单回执。"
+                        try peer.confirmResend(item)
+                        message = "已排队" + item.title + "，请核对本单回执。"
                     } catch { message = error.localizedDescription }
                     resend = nil
                 }.buttonStyle(.borderedProminent).disabled(stale || !checkedResend)

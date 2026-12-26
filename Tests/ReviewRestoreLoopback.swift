@@ -1,29 +1,32 @@
 import CryptoKit
 import Foundation
+import SQLite3
 
 extension InviteLoopback {
     static func checkReviewRestore() async throws {
         try Bridge.prepare()
-        try await restoreDelivery(codeup:false)
-        try await restoreDelivery(codeup:true)
+        for member in 1...4 {
+            try await restoreDelivery(codeup:false,member:member)
+            try await restoreDelivery(codeup:true,member:member)
+        }
     }
 
     // All job and review writes use the normal peer APIs. The snapshots
     // represent opposite sides of one missing acknowledgement.
-    private static func restoreDelivery(codeup: Bool) async throws {
+    private static func restoreDelivery(codeup: Bool, member: Int) async throws {
         let provider = codeup ? "Codeup" : "GitHub"
         let repo = codeup ? "codeup:demo/product/mobile" : "fixture/mobile"
         let url = codeup ? "https://codeup.aliyun.com/demo/product/mobile/change/12" : "https://github.com/fixture/mobile/pull/12"
         let topic = try Topic("recovery",provider)
         let plan = try DevPlan(title:"review recovery",topic:topic)
-        let dir = Bridge.folder.appendingPathComponent("review-restore-" + provider)
+        let dir = Bridge.folder.appendingPathComponent("review-restore-" + provider + String(member))
         let ownerURL = dir.appendingPathComponent("owner.sqlite")
         let workerURL = dir.appendingPathComponent("worker.sqlite")
         let issued = dir.appendingPathComponent("issued")
         let unconfirmed = dir.appendingPathComponent("unconfirmed")
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let scope = topic.scope(key:key)
-        var owner = Peer(member:2,store:TestKeyStore(key:key),historyURL:ownerURL)
+        var owner = Peer(member:member,store:TestKeyStore(key:key),historyURL:ownerURL)
         var worker = Peer(store:TestKeyStore(key:key),historyURL:workerURL)
         defer { owner.stop(); worker.stop() }
 
@@ -60,7 +63,7 @@ extension InviteLoopback {
             owner.stop()
             worker.stop()
             let secret = replacement ? SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) } : key
-            owner = Peer(member:2,store:TestKeyStore(key:secret),historyURL:left)
+            owner = Peer(member:member,store:TestKeyStore(key:secret),historyURL:left)
             worker = Peer(store:TestKeyStore(key:secret),historyURL:right)
             try await connect(bind:replacement)
         }
@@ -103,16 +106,59 @@ extension InviteLoopback {
         else { throw Problem("未回应的评审被计为验收") }
         try runSnapshot("create",ownerURL,issued)
 
+        guard let beforeRestart = owner.savedResend(for:request,topic:topic) else { throw Problem("原评审缺少补发入口") }
+        if member == 1 {
+            for (index,field) in ["'$.tests','\u{200B}'","'$.prReviews[0].text','a\u{13439}b'"].enumerated() {
+                let bad = try restore(issued,"invalid-\(index)")
+                var handle: OpaquePointer?
+                guard sqlite3_open(bad.path,&handle) == SQLITE_OK else { throw Problem("打开临时库失败") }
+                let rc = sqlite3_exec(handle,"UPDATE development SET j=json_set(j,\(field))",nil,nil,nil)
+                sqlite3_close(handle)
+                guard rc == SQLITE_OK else { throw Problem("写入异常字符失败") }
+                let db = try HistoryStore(url:bad)
+                guard (try? db.jobs(in:scope)) == nil else { throw Problem("Swift 放行异常评审") }
+                let tool = Process(), pipe = Pipe()
+                tool.executableURL = URL(fileURLWithPath:"/usr/bin/env")
+                tool.arguments = ["python3","-B","history_snapshot.py","create",bad.path,dir.appendingPathComponent("bad-copy-\(index)").path]
+                tool.standardError = pipe
+                try tool.run()
+                tool.waitUntilExit()
+                let error = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+                guard tool.terminationStatus != 0, error.contains("评审") else { throw Problem("Python 与 Swift 的评审校验不同") }
+            }
+        }
         let rollbackWorker = try restore(preReview,"worker-rollback")
         try await restart(ownerURL,rollbackWorker)
         try await call(owner,"dev_status",["taskId":id.uuidString])
         guard worker.jobs.first?.pendingPRReview == nil, owner.pendingSync.isEmpty,
-              try review(owner,.request(first)) == request, let replay = owner.pendingSync[id],
-              owner.inbox.first?.sync == .pending, try owner.historyStore().pendingJobs(in:scope) == [id:replay]
+              (try? owner.confirmResend(beforeRestart)) == nil,
+              let saved = owner.savedResend(for:request,topic:topic), saved.title == "补发原评审",
+              saved.target.member == member, saved.job.pendingPRReview == first
+        else { throw Problem("成员补发入口或重绑检查失败") }
+        let db = try owner.historyStore()
+        try db.recordInboundConflict(id,in:scope)
+        guard (try? owner.confirmResend(saved)) == nil, try db.pendingJobs(in:scope).isEmpty
+        else { throw Problem("冲突时允许补发") }
+        try db.reconcileInbound(request,replacing:request,in:scope)
+        try owner.confirmResend(saved)
+        guard let replay = owner.pendingSync[id], owner.inbox.first?.sync == .pending,
+              owner.savedResend(for:request,topic:topic) == nil, (try? owner.confirmResend(saved)) == nil,
+              try db.pendingJobs(in:scope) == [id:replay]
         else { throw Problem("单端回退后未持久补发原评审") }
         try await settle()
-        try await call(owner,"dev_request_changes",["taskId":id.uuidString,"reviewId":first.reviewId.uuidString,
-                                                    "reviewedSHA":first.reviewedSHA,"text":first.text])
+        if member == 1 {
+            let fields = ["taskId":id.uuidString,"reviewId":first.reviewId.uuidString,"reviewedSHA":first.reviewedSHA,
+                          "text":first.text,"projectId":topic.projectId,"conversationId":topic.conversationId]
+            let retry = Task.detached { try Bridge.call("dev_request_changes",fields) }
+            try await wait("main MCP replay") {
+                Bridge.drain(owner)
+                return owner.pendingSync[id] != nil
+            }
+            let receipt = try await retry.value
+            guard receipt.kind == "ok", receipt.text.contains("\"syncPending\":true") else { throw Problem("主连接补发回执异常") }
+        } else {
+            try owner.confirmResend(saved)
+        }
         try await settle()
         guard worker.jobs.first?.prReviews == [first], owner.jobs == [request]
         else { throw Problem("重复补发丢失或新增评审轮次") }
@@ -127,7 +173,7 @@ extension InviteLoopback {
         try runSnapshot("create",rollbackWorker,unconfirmed)
         try await settle()
         let mirrored = try request.mirroring(result.executionOnly,supportsLifecycle:true,supportsPRReview:true,supportsCodeup:codeup)
-        guard owner.jobs == [mirrored] else { throw Problem("首次修复未送达") }
+        guard owner.jobs == [mirrored], (try? owner.confirmResend(saved)) == nil else { throw Problem("首次修复未送达") }
 
         func restore(_ from: URL, _ name: String) throws -> URL {
             let folder = dir.appendingPathComponent(name)
@@ -220,6 +266,6 @@ extension InviteLoopback {
         guard try reopened.jobs(in:scope) == [closed], try reopened.pendingJobs(in:scope).isEmpty,
               try DevPlan.Progress(children:reopened.children(of:plan),conflicts:[]).accepted == 1
         else { throw Problem("重开已关闭副本后原单、评审或验收计数发生变化") }
-        print("PASS review restore · \(provider) · \(id.uuidString.prefix(8)) · wrong device isolated, replay twice, stale conflict, two fixes, accepted 0 → 1")
+        print("PASS review restore · member \(member) · \(provider) · \(id.uuidString.prefix(8)) · wrong device isolated, replay twice, stale conflict, two fixes, accepted 0 → 1")
     }
 }

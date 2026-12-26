@@ -1490,6 +1490,33 @@ extension Peer {
         flushSync()
     }
 
+    // The member window and the loopback tests use the same selection and confirmation.
+    struct SavedResend: Identifiable, Equatable {
+        let job: DevJob
+        let target: DevPlan.Target
+        var id: UUID { job.id }
+        var title: String { job.pendingPRReview == nil ? "重发原决定" : "补发原评审" }
+    }
+
+    func savedResend(for item: DevJob, topic: Topic) -> SavedResend? {
+        guard let target = planTarget, target.topic == topic, supports(item),
+              !item.incoming, pendingSync[item.id] == nil, !syncBlocksEdits(item.id),
+              item.canResendDecision || (supportsPRReview && item.pendingPRReview != nil && waking != item.id),
+              jobs.contains(item) else { return nil }
+        return SavedResend(job:item,target:target)
+    }
+
+    func confirmResend(_ saved: SavedResend) throws {
+        guard savedResend(for:saved.job,topic:saved.target.topic) == saved else {
+            throw Problem("成员、原单或同步状态已变化，请重新核对")
+        }
+        if let review = saved.job.pendingPRReview {
+            try reviewPR(.request(review),job:saved.job,binding:saved.target.binding)
+        } else {
+            try resendDecision(saved.job,to:saved.target)
+        }
+    }
+
     // Local confirmation only. Reuse the review channel and its exact ACK
     // checks without applying a lifecycle action or starting project work.
     func resendDecision(_ item: DevJob, to target: DevPlan.Target) throws {

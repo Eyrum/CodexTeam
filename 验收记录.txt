@@ -1,3 +1,14 @@
+构建 72 · 0.9.0-alpha.40 · PR #79 复审修复 / 2026-12-26
+
+基线 d659afa。沙箱回环监听超时，获准后在沙箱外使用临时库和内存密钥完成回归。
+1. `./build.sh --test-review-restore` 和 `./build.sh --test` 均通过。成员窗口共用的选择和确认方法覆盖成员 1–4 的 GitHub PR 和 Codeup MR 共 8 组本机回环。单端回退后按原 ID、SHA 和正文补发，回执前待同步，重复补发不增加轮次，回应后可验收关闭。重绑、原单变化、持久化冲突和待发时拒绝旧操作。主连接另经 Bridge.call / Bridge.drain 重试，附加连接未开放 MCP。
+2. 备份工具使用 macOS CoreFoundation 字符集。Swift 写入的临时评审库分别注入仅含 U+200B 的初测摘要和 a、U+13439、b 组成的评审，Swift 读取和 Python 创建备份均拒绝。两套 Python 的 `python3 -B -m unittest discover -s Tests` 各 88 项通过，含异常封存副本校验及还原拦截。合法 600 字节评审和 6000 字节多行初测的副本可由 Swift 重开。
+3. `./build.sh`、`./build.sh --test-app-kit` 和 `./build.sh --test-pair-kit` 通过。多人回环 77E7C545，4/4 验收，交接 2 次。用 `python3 -B verify_upgrade.py "旧版/Codex Team.app"` 从构建 14、15、71 升至 72，分别回退并重开通过，原单 B2F82B72、2400CD53、19D10EF5。
+
+未验项包括窗口人工点击、物理多机断线和成员退出、现场升级回退、实际 Codeup MR 与 CI、3–5 人真实项目交付。
+应用包 SHA-256 cf597f6572b1d25510824124f950c756a492382b109fabbf79a531690dc2ca60
+验收包 SHA-256 a2f86193f388e1ae8398d005025fbffbc76762e530d723a098cd26230b15f58f
+
 构建 71 · 0.9.0-alpha.39 · PR #78 评审修复 / 2026-12-26
 
 基线 7fa9703。仅本机临时库和回环，未替换日用安装。
