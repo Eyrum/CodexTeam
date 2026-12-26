@@ -55,8 +55,19 @@ extension InviteLoopback {
         try b.bind(topic)
         try await wait("sync topic binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
         b.setIntake(.development,enabled:true,version:b.intakeVersion)
+        func rejectStale(_ snapshot: Peer.RemovalConfirmation) async throws {
+            do { try await b.revokeTrust(confirming:snapshot) }
+            catch {
+                guard try await right.load() == key, b.trustedMode else { throw Problem("旧确认撤销了设备") }
+                return
+            }
+            throw Problem("旧确认被接受")
+        }
         for id in [task, second] {
+            let before = b.removalConfirmation
             _ = try await call(a,"dev_submit",id,["repository":repo,"text":"fixture"])
+            try await rejectStale(before)
+            precondition(b.online && a.online)
             let received = b.jobs.first { $0.id == id }!
             try b.decide(received,approve:true)
             _ = try await call(b,"dev_claim",id,["repository":repo])
@@ -82,8 +93,10 @@ extension InviteLoopback {
         let reply = try await request.value
         let saved = try JSONSerialization.jsonObject(with:Data(reply.text.utf8)) as? [String:Any]
         precondition(reply.kind == "ok" && saved?["syncPending"] as? Bool == true)
+        let beforeProgress = b.removalConfirmation
         let test = ["phase":"testing","message":"offline test"]
         _ = try await call(b,"dev_progress",task,test)
+        try await rejectStale(beforeProgress)
         let duplicate = try await call(b,"dev_progress",task,test)
         precondition(duplicate?.progress?.seq == 2)
         try await recover()
@@ -121,10 +134,13 @@ extension InviteLoopback {
         a.tick(); b.tick()
         try await Task.sleep(for:.milliseconds(150))
         precondition(b.pendingSync[second] != nil && a.jobs.isEmpty)
+        let previousBinding = b.removalConfirmation
         try a.bind(nil)
         precondition(a.removalImpact == nil)
         try a.bind(topic)
         try await recover()
+        try await rejectStale(previousBinding)
+        precondition(b.online && a.online)
         precondition(a.jobs.first { $0.id == second }?.state == .blocked && a.jobs.count == 2)
         precondition(a.jobs.first { $0.id == task } == result)
         // Simulate a crash after the receiver commits but before the sender deletes its outbox entry.

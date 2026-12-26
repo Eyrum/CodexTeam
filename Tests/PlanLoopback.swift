@@ -478,7 +478,7 @@ extension InviteLoopback {
         let fourth = owners[3], former = workers[3].planTarget!
         let previousBatch = owners.compactMap { InboxSelection($0) }
         try check(previousBatch.count == 4)
-        try await fourth.revokeTrust()
+        try await fourth.revokeTrust(confirming:fourth.removalConfirmation)
         try rejects { _ = try InboxSelection.export(previousBatch,in:exports) }
         try rejects { _ = try fourth.exportMemberInbox(targets[3],to:exports) }
         precondition(fourth.removalImpact == nil)

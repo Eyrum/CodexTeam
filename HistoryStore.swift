@@ -351,6 +351,16 @@ final class HistoryStore {
     func queueSavedDecision(_ job: DevJob, in scope: String) throws -> UUID {
         try validate(job)
         guard job.canResendDecision else { throw Problem("只能重发本人已保存的验收或关闭决定") }
+        return try queueSavedRecord(job,in:scope)
+    }
+
+    func queuePendingReview(_ job: DevJob, in scope: String) throws -> UUID {
+        try validate(job)
+        guard !job.incoming, job.pendingPRReview != nil else { throw Problem("没有待回应的评审") }
+        return try queueSavedRecord(job,in:scope)
+    }
+
+    private func queueSavedRecord(_ job: DevJob, in scope: String) throws -> UUID {
         return try transaction {
             let key = [scope,job.id.uuidString]
             guard try rows("SELECT \(Self.jobJSON) FROM development d WHERE s=? AND i=?",key,DevJob.self,

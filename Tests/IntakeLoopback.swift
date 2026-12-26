@@ -154,9 +154,9 @@ extension InviteLoopback {
         precondition(b.intakeHistory?.first?.change == .closed([.review],topic:"alpha",reason:.rebound))
         set(.development)
         let oldDevice = b.intakeVersion
-        try await b.revokeTrust()
+        try await b.revokeTrust(confirming:b.removalConfirmation)
         precondition(b.intakeHistory == nil && b.intake.isEmpty && !b.online)
-        try await a.revokeTrust()
+        try await a.revokeTrust(confirming:a.removalConfirmation)
         // Only the in-memory fixture can reload the old identity to inspect
         // the final row. No real device key is restored or exported.
         try await left.save(key)
@@ -166,8 +166,8 @@ extension InviteLoopback {
         precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"alpha",reason:.revoking))
         precondition(b.intake.isEmpty)
         try await send("dev_submit",#"{"repository":"demo/project","text":"revoked"}"#,ok:false,contains:"未开启新开发单")
-        try await b.revokeTrust()
-        try await a.revokeTrust()
+        try await b.revokeTrust(confirming:b.removalConfirmation)
+        try await a.revokeTrust(confirming:a.removalConfirmation)
         let replacement = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         try await left.save(replacement)
         try await right.save(replacement)

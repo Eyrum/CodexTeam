@@ -744,6 +744,7 @@ private struct DeviceTrustPanel: View {
     @State private var endpoint = ""
     @State private var problem = ""
     @State private var confirmRemoval = false
+    @State private var removalSnapshot: Peer.RemovalConfirmation?
 
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {
         problem = ""
@@ -817,12 +818,15 @@ private struct DeviceTrustPanel: View {
             Divider()
             Text("每个成员位置仅保存一台可信 Mac。撤销只影响当前位置。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
                 .foregroundStyle(.secondary)
-            Button("撤销本机信任…", role: .destructive) { confirmRemoval = true }
+            Button("撤销本机信任…", role: .destructive) {
+                removalSnapshot = peer.removalConfirmation
+                confirmRemoval = true
+            }
                 .confirmationDialog("断开成员 \(peer.member) 并删除本机保存的设备密钥？",
-                                    isPresented: $confirmRemoval, titleVisibility: .visible) {
-                    Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust() } }
+                                    isPresented: $confirmRemoval, titleVisibility: .visible, presenting: removalSnapshot) { snapshot in
+                    Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust(confirming:snapshot) } }
                     Button("取消", role: .cancel) {}
-                } message: {
+                } message: { _ in
                     Text(removalWarning)
                 }
             if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }

@@ -270,7 +270,7 @@ import Foundation
         }
         try await wait("协调者结束") { !peer.online && !peer.trustedMode }
         if slot == count {
-            try await peer.revokeTrust()
+            try await peer.revokeTrust(confirming:peer.removalConfirmation)
             guard (try? await stores[0].load()) == nil, peer.removalImpact == nil, peer.jobs.isEmpty else {
                 throw Problem("退出后临时信任或历史核对失败")
             }
@@ -294,7 +294,7 @@ import Foundation
         let bindings = remaining.compactMap(\.planTarget)
         guard bindings.count == count-1, let old = leaving.planTarget,
               leaving.removalImpact == .init(open:0,unsynced:0) else { throw Problem("退出前仍有待处理的开发单") }
-        try await leaving.revokeTrust()
+        try await leaving.revokeTrust(confirming:leaving.removalConfirmation)
         guard (try? await store.load()) == nil, !leaving.online, !leaving.trustedMode, leaving.planTarget == nil,
               leaving.jobs.isEmpty, leaving.memberAlias.isEmpty else { throw Problem("退出后原连接或信任残留") }
 
@@ -327,7 +327,7 @@ import Foundation
         } catch let error as Problem where error.localizedDescription == "原成员的可信设备已变化，请核对分工" {}
         let archived = try db.setArchived(true,plan:restored)
         guard try db.children(of:archived) == history else { throw Problem("退出后交接历史变化") }
-        try await leaving.revokeTrust()
+        try await leaving.revokeTrust(confirming:leaving.removalConfirmation)
         for peer in remaining { peer.checkpoint("remaining",value:"check") }
         try await wait("退出后其余成员回执") { remaining.allSatisfy { $0.checkpoints["retained"] != nil } }
         guard remaining.compactMap(\.planTarget) == bindings,

@@ -1,3 +1,16 @@
+构建 71 · 0.9.0-alpha.39 · PR #78 评审修复 / 2026-12-26
+
+基线 7fa9703。仅本机临时库和回环，未替换日用安装。
+1. `./build.sh --test-review-restore` 和 `./build.sh --test` 通过。接单端单独恢复交付后、首轮评审前的副本，发单端 dev_status 后按原 ID、SHA 与正文补发，待同步版本落库，重复发送仍一轮。GitHub B959764C、Codeup 5E485C09 均完成两次修复和验收关闭。
+2. `python3 -B -m unittest discover -s Tests` 和系统 /usr/bin/python3 各 87 项通过。评审、回应、修复摘要按单行 600 UTF-8 字节检查，拒绝换行、控制字符和超限。Swift 重开验证含 600 字节评审与 6000 字节多行初测。
+3. 同一回环测试通过 Swift 写入 org/demo.git 评审单和普通单，整库 create、verify、restore 后重开核对原记录。Codeup 路径规则不变。
+4. `python3 -B verify_upgrade.py "旧版/Codex Team.app"` 复用 B 端列表检查同步。从 main c81078d 构建 14 和 dedfcd6 构建 15 分别升级到 70（原单 78DCA219、CD2AAD61）和 71（20D108C5、42CF9A5E），回退旧版 1 单、重开新版 2 单，未确认评审恢复、原单和待发版本检查通过。
+5. `./build.sh --test` 用内存密钥验证收到新单、离线待发进度改变及对端重绑后旧确认失效，连接和密钥保留。四成员测试中稳定确认后仅撤销第四位，其余三条连接保留。
+
+`./build.sh`、`python3 -B verify.py`、`./build.sh --test-app-kit`、`./build.sh --test-pair-kit` 通过。本机多人回环 46D6A081，验收 4/4，交接 2 次。尚未验证物理多机断线、真实成员退出和升级回退、Codeup MR/CI 及 3–5 人真实项目交付。
+应用包 SHA-256 61b43f964ed2b24d6515cccbf245451e8b4ab6f68fded8f2f8b93474a9ce1134
+验收包 SHA-256 c29a321dcb2b2328019f1002ef4966cf2c72618775a17fccedfc9e1bcf2b3f4c
+
 构建 70 配套工具修复 · 构建 15 的历史库备份 / 2026-12-25
 
 基线 5501476（PR #77）。本轮仅修改配套脚本、单测和文档，应用仍为 0.9.0-alpha.38 (70)。

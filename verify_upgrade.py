@@ -112,7 +112,8 @@ def check_orders(call, original, extra=None):
         rows = call(side, "dev_list")
         require(len(rows) == len(expected) and {row["taskId"] for row in rows} == expected
                 and all(row["state"] == "pending" for row in rows), "开发单丢失、重复或状态改变")
-    pending = call("b", "dev_list", filter="sync")
+    # Build 14 exposes sync on each row but has no sync filter.
+    pending = [row for row in rows if row.get("sync") is not None]
     require(len(pending) == 1 and pending[0]["taskId"] == original
             and pending[0]["sync"] == "pending", "待同步原单不一致")
 

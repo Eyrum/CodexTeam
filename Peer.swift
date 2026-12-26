@@ -574,8 +574,28 @@ struct RuntimeInfo: Encodable, Equatable {
                              unsynced:Set(pendingSync.keys).union(syncConflicts).count)
     }
 
-    func revokeTrust() async throws {
+    struct RemovalConfirmation: Equatable {
+        let binding: UUID
+        let inbox: UUID
+        let online: Bool
+        let trusted: Bool
+        let saved: Bool
+        let jobs: [DevJob]
+        let revisions: [UUID:UUID]
+        let conflicts: Set<UUID>
+        let offlineRevision: UUID
+    }
+
+    private var offlineRevision = UUID()
+    var removalConfirmation: RemovalConfirmation {
+        RemovalConfirmation(binding:bindingID,inbox:inboxRevision,online:online,trusted:trustedMode,
+                            saved:savedLocally,jobs:jobs,revisions:pendingSync,conflicts:syncConflicts,
+                            offlineRevision:offlineRevision)
+    }
+
+    func revokeTrust(confirming snapshot: RemovalConfirmation) async throws {
         guard !accessingKeychain else { throw Problem("钥匙串正在使用") }
+        guard snapshot == removalConfirmation else { throw Problem("设备绑定、开发单或待同步记录已变化，请重新核对并确认撤销") }
         accessingKeychain = true
         defer { accessingKeychain = false }
         stop("已断开",reason:.revoking)
@@ -1270,6 +1290,7 @@ extension Peer {
         let changed = try item.changing(msg.kind,fields)
         if changed != item {
             try offline.db.saveJob(changed,replacing:item,in:offline.scope,pending:UUID())
+            offlineRevision = UUID()
         }
         return try changed.queuedJSON()
     }
@@ -1377,7 +1398,15 @@ extension Peer {
         guard supportsPRReview, waking != item.id else { throw Problem("请核对双方 PR 评审能力和本机会话") }
         let updated: DevJob
         switch action {
-        case .request(let review): updated = try item.requestingReview(review)
+        case .request(let review):
+            updated = try item.requestingReview(review)
+            // A worker may have restored a snapshot taken before the acknowledged review.
+            if updated == item, pendingSync[item.id] == nil {
+                guard let db, let scope else { throw Problem("请核对原主题") }
+                let revision = try db.queuePendingReview(item,in:scope)
+                enqueueReplay(item.id,revision:revision)
+                return item
+            }
         case .respond(let reply,let sha): updated = try item.respondingToReview(reply,reviewedSHA:sha)
         }
         try save(updated,enqueue:true)
@@ -1468,9 +1497,13 @@ extension Peer {
         try validateDecision(item,binding:target.binding)
         guard pendingSync[item.id] == nil else { throw Problem("请等待原决定的回执") }
         let revision = try db.queueSavedDecision(item,in:target.scope)
-        replaying.insert(item.id)
-        pendingSync[item.id] = revision
-        syncQueue.enqueue(taskID:item.id,revision:revision)
+        enqueueReplay(item.id,revision:revision)
+    }
+
+    private func enqueueReplay(_ id: UUID, revision: UUID) {
+        replaying.insert(id)
+        pendingSync[id] = revision
+        syncQueue.enqueue(taskID:id,revision:revision)
         flushSync()
     }
 

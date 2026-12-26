@@ -393,7 +393,7 @@ import Network
         try await wait("rejoin after manual approval") { c.online && d.online }
         c.connectionLost("drop before revoke")
         try await wait("revoke in backoff") { !d.online && d.trustedMode }
-        try await d.revokeTrust()
+        try await d.revokeTrust(confirming:d.removalConfirmation)
         try await wait("revoked") { !c.online && !d.online }
         do { try await d.joinTrusted(c.trustedAddress); fatalError("revoked credential reused") } catch {}
         precondition(!d.trustedMode)

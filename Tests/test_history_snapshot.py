@@ -373,6 +373,22 @@ class HistorySnapshotTests(unittest.TestCase):
                                dict(reviewId=reviews[1], text="explanation"),
                                dict(reviewId=reviews[2], text="fix", delivery=dict(headSHA="c"*40, tests="third"))])
 
+    def test_review_text_limits(self):
+        job = self.reviewed_job()
+        original = job["originalDelivery"]
+        original["tests"] = "a\n" + "b" * 5998
+        for entry, field in [(job["prReviews"][0], "text"), (job["prReplies"][0], "text"),
+                             (job["prReplies"][0]["delivery"], "tests")]:
+            for invalid in ("a\nb", "a\rb", "a\tb", "a\x00b", "a\u2028b", "a\u200eb", "汉"*201, "a"*601):
+                entry[field] = invalid
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    snapshot.check_review(job)
+            entry[field] = "汉"*200
+            snapshot.check_review(job)
+        original["tests"] += "x"
+        with self.assertRaises(ValueError):
+            snapshot.check_review(job)
+
     def test_inconsistent_review_stops_restore(self):
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.reviewed_job()),))
         self.db.commit()

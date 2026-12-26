@@ -142,8 +142,8 @@ extension InviteLoopback {
         precondition(a.intakeHistory?.map(\.id) == changes)
         precondition(a.remaining == 0 && a.projectBudget?.usage.used == 3)
         let oldDevice = a.projectBudget!
-        try await b.revokeTrust()
-        try await a.revokeTrust()
+        try await b.revokeTrust(confirming:b.removalConfirmation)
+        try await a.revokeTrust(confirming:a.removalConfirmation)
         let replacement = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         try await left.save(replacement)
         try await right.save(replacement)

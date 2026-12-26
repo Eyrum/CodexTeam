@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import unicodedata
 import sqlite3
 import sys
 import tempfile
@@ -110,14 +111,22 @@ def check_review(job):
         require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value))
         return value.lower()
 
-    def delivery(item):
+    def single_line(text):
+        require(isinstance(text, str) and text.strip() and len(text.encode("utf-8")) <= 600)
+        require(all(unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") for c in text))
+
+    def delivery(item, *, repair=False):
         require(isinstance(item, dict))
         tests = item.get("tests")
-        require(isinstance(tests, str) and tests.strip())
+        if repair:
+            single_line(tests)
+        else:
+            require(isinstance(tests, str) and tests.strip() and len(tests.encode("utf-8")) <= 6000)
         return sha(item.get("headSHA")), tests
 
     def review_id(item):
-        require(isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip())
+        require(isinstance(item, dict))
+        single_line(item.get("text"))
         value = item.get("reviewId")
         require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value))
         return value.lower()
@@ -135,7 +144,7 @@ def check_review(job):
         prefix = f"https://codeup.aliyun.com/{path}/change/"
     else:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repo)
-                and not repo.endswith(("/.", "/..", ".git")))
+                and not repo.endswith(("/.", "/..")))
         prefix = f"https://github.com/{repo}/pull/"
     require(url.startswith(prefix) and re.fullmatch(r"[1-9][0-9]{0,18}", url[len(prefix):]))
     if is_codeup:
@@ -160,7 +169,7 @@ def check_review(job):
             reply = replies[index]
             require(review_id(reply) == key)
             if reply.get("delivery") is not None:
-                expected = delivery(reply["delivery"])
+                expected = delivery(reply["delivery"], repair=True)
                 require(expected[0] not in reviewed)
                 repaired = True
     require(repaired == (original is not None) and current == expected)

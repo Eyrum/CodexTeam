@@ -86,20 +86,36 @@ extension InviteLoopback {
         try owner.assign(to:target,plan:plan,repository:repo,text:"review fixture") { ok,_ in sent = ok }
         try await waitFor("assignment") { sent && worker.jobs.count == 1 }
         let id = worker.jobs[0].id
-        let original = DevPRDelivery(headSHA:String(repeating:"a",count:40),tests:"original tests")
+        let original = DevPRDelivery(headSHA:String(repeating:"a",count:40),tests:"original\n" + String(repeating:"a",count:5991))
         let fix = DevPRDelivery(headSHA:String(repeating:"b",count:40),tests:"first retest")
         let latest = DevPRDelivery(headSHA:String(repeating:"c",count:40),tests:"second retest")
         try worker.decide(worker.jobs[0],approve:true)
         try await call(worker,"dev_claim",["taskId":id.uuidString,"repository":repo])
         try await call(worker,"dev_report",["taskId":id.uuidString,"prURL":url,"headSHA":original.headSHA,"tests":original.tests])
         try await settle()
-        let first = DevPRReview(reviewId:UUID(),reviewedSHA:original.headSHA,text:"check reconnect")
+        let first = DevPRReview(reviewId:UUID(),reviewedSHA:original.headSHA,text:String(repeating:"测",count:200))
         let response = DevPRReply(reviewId:first.reviewId,text:"checked reconnect",delivery:fix)
+        let preReview = dir.appendingPathComponent("pre-review")
+        try runSnapshot("create",workerURL,preReview)
         let request = try review(owner,.request(first))
         try await settle()
         guard request.pendingPRReview == first, !request.permits(.accept), try progress().accepted == 0
         else { throw Problem("未回应的评审被计为验收") }
         try runSnapshot("create",ownerURL,issued)
+
+        let rollbackWorker = try restore(preReview,"worker-rollback")
+        try await restart(ownerURL,rollbackWorker)
+        try await call(owner,"dev_status",["taskId":id.uuidString])
+        guard worker.jobs.first?.pendingPRReview == nil, owner.pendingSync.isEmpty,
+              try review(owner,.request(first)) == request, let replay = owner.pendingSync[id],
+              owner.inbox.first?.sync == .pending, try owner.historyStore().pendingJobs(in:scope) == [id:replay]
+        else { throw Problem("单端回退后未持久补发原评审") }
+        try await settle()
+        try await call(owner,"dev_request_changes",["taskId":id.uuidString,"reviewId":first.reviewId.uuidString,
+                                                    "reviewedSHA":first.reviewedSHA,"text":first.text])
+        try await settle()
+        guard worker.jobs.first?.prReviews == [first], owner.jobs == [request]
+        else { throw Problem("重复补发丢失或新增评审轮次") }
 
         // Capture the queued revision without yielding the main actor to its ACK.
         let action = Peer.PRAction.respond(response,reviewedSHA:first.reviewedSHA)
@@ -108,7 +124,7 @@ extension InviteLoopback {
               worker.pendingSync == [id:revision], result.originalDelivery == original,
               result.prReviews == [first], result.prReplies == [response], result.prURL == url,
               result.headSHA == fix.headSHA, result.tests == fix.tests else { throw Problem("修复回执前记录错误") }
-        try runSnapshot("create",workerURL,unconfirmed)
+        try runSnapshot("create",rollbackWorker,unconfirmed)
         try await settle()
         let mirrored = try request.mirroring(result.executionOnly,supportsLifecycle:true,supportsPRReview:true,supportsCodeup:codeup)
         guard owner.jobs == [mirrored] else { throw Problem("首次修复未送达") }
@@ -187,8 +203,20 @@ extension InviteLoopback {
             throw Problem("关闭后交付、评审、旧副本或进度不符")
         }
         let completed = dir.appendingPathComponent("completed")
+        let ordinary = try DevJob(request:["repository":"org/ordinary","text":"ordinary"])
+        let dotted = try DevJob(request:["repository":"org/demo.git","text":"review"])
+        let delivered = try dotted.received().changing("approve").changing("dev_claim",["repository":"org/demo.git"])
+            .changing("dev_report",["prURL":"https://github.com/org/demo.git/pull/1","headSHA":original.headSHA,"tests":original.tests])
+        let reviewed = try dotted.mirroring(delivered,supportsLifecycle:true).requestingReview(first)
+        let mixed = topic.scope(key:Data(repeating:1,count:32))
+        try owner.historyStore().saveJob(ordinary,in:mixed)
+        try owner.historyStore().saveJob(reviewed,in:mixed)
         try runSnapshot("create",restoredOwner,completed)
+        try runSnapshot("verify",completed)
         let reopened = try HistoryStore(url:restore(completed,"reopened"))
+        let records = try reopened.jobs(in:mixed)
+        guard records.count == 2, records.contains(ordinary), records.contains(reviewed)
+        else { throw Problem("混合仓库备份重开丢单") }
         guard try reopened.jobs(in:scope) == [closed], try reopened.pendingJobs(in:scope).isEmpty,
               try DevPlan.Progress(children:reopened.children(of:plan),conflicts:[]).accepted == 1
         else { throw Problem("重开已关闭副本后原单、评审或验收计数发生变化") }
