@@ -5,10 +5,51 @@ import SQLite3
 extension InviteLoopback {
     static func checkReviewRestore() async throws {
         try Bridge.prepare()
+        try checkVariationSelector()
         for member in 1...4 {
             try await restoreDelivery(codeup:false,member:member)
             try await restoreDelivery(codeup:true,member:member)
         }
+    }
+
+    private static func checkVariationSelector() throws {
+        let dir = Bridge.folder.appendingPathComponent("variation-selector")
+        try Bridge.prepare(directory:dir)
+        let source = dir.appendingPathComponent("source.sqlite")
+        let scope = "variation-test"
+        let order = try DevJob(request:["repository":"fixture/mobile","text":"display"])
+        let sha = String(repeating:"a",count:40)
+        let delivered = try order.received().changing("approve").changing("dev_claim",["repository":order.repository])
+            .changing("dev_report",["prURL":"https://github.com/fixture/mobile/pull/1","headSHA":sha,"tests":"ok"])
+        let text = "核对葛\u{E0101}的显示"
+        let review = DevPRReview(reviewId:UUID(),reviewedSHA:sha,text:text)
+        let job = try order.mirroring(delivered,supportsLifecycle:true).requestingReview(review)
+        try HistoryStore(url:source).saveJob(job,in:scope)
+        func check(_ url: URL) throws {
+            let rows = try HistoryStore(url:url).jobs(in:scope)
+            guard rows == [job], let saved = rows.first?.pendingPRReview,
+                  saved.text.utf8.elementsEqual(text.utf8) else { throw Problem("评审异体字选择符或原单变化") }
+        }
+        try check(source)
+        func roundTrip(_ name: String, script: String) throws {
+            let copy = dir.appendingPathComponent(name)
+            let output = dir.appendingPathComponent(name + "-restored")
+            try runSnapshot("create",source,copy,script:script)
+            try runSnapshot("verify",copy)
+            try runSnapshot("restore",copy,output)
+            try check(output.appendingPathComponent("events.sqlite"))
+            print("PASS U+E0101 · \(name) · UTF-8 preserved")
+        }
+        if let legacy = ProcessInfo.processInfo.environment["TEAM_SNAPSHOT_71"] {
+            let data = try Data(contentsOf:URL(fileURLWithPath:legacy))
+            let digest = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+            guard digest == "381540f8903263e5f25eb64d0361465eed414c92c3aed4c92034b153ca4de187"
+            else { throw Problem("请使用构建 71 的原始备份脚本") }
+            let script = dir.appendingPathComponent("snapshot71.py")
+            try data.write(to:script,options:.withoutOverwriting)
+            try roundTrip("build-71",script:script.path)
+        }
+        try roundTrip("current",script:"history_snapshot.py")
     }
 
     // All job and review writes use the normal peer APIs. The snapshots

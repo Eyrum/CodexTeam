@@ -1,3 +1,12 @@
+构建 72 配套工具修复 · PR #80 异体字评审备份 / 2026-12-26
+
+1. 在 4a2036f 上复现 U+E0101 被误拒。备份脚本改为复制系统控制字符集并合并换行符集，再查询 Unicode 码点，和 Swift 的集合操作一致。应用仍为 0.9.0-alpha.40（72）。
+2. 用 git show 从 d659afa 提取原始 history_snapshot.py，测试先核对其 SHA-256。按验收方案设置 TEAM_SNAPSHOT_71 后，默认 Python 下 ./build.sh --test 和系统 Python 下 ./build.sh --test-review-restore 均通过。Swift 写入含 U+E0101 的评审并重开，构建 71 与当前脚本各自创建副本，当前脚本 verify、restore 后 Swift 重开，两行 PASS U+E0101 均确认正文 UTF-8 逐字节相同。两轮分别通过 8 组本机回环。
+3. python3 -B -m unittest discover -s Tests 在 3.9.6 和 3.15.0a5 各通过 89 项。覆盖 U+E0100 至 U+E0102，保留 U+200B 空白初测与 U+13439 控制符拒绝用例、600 字节评审和 6000 字节多行初测正例。
+4. ./build.sh 和签名检查通过。python3 -B verify_upgrade.py 指定构建 71，升级 72、回退 71、重开 72 通过，原单 B0C39CF7、新单 89BF8B34，待发版本保留。
+
+仅临时库与本机回环。窗口人工操作、物理多机断线、成员退出、现场升级回退、Codeup MR/CI 和 3–5 人真实项目交付仍待验。
+
 构建 72 · 0.9.0-alpha.40 · PR #79 复审修复 / 2026-12-26
 
 基线 d659afa。沙箱回环监听超时，获准后在沙箱外使用临时库和内存密钥完成回归。

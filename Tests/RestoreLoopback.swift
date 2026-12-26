@@ -2,10 +2,11 @@ import CryptoKit
 import Foundation
 
 extension InviteLoopback {
-    static func runSnapshot(_ action: String, _ input: URL, _ output: URL? = nil) throws {
+    static func runSnapshot(_ action: String, _ input: URL, _ output: URL? = nil,
+                            script: String = "history_snapshot.py") throws {
         let tool = Process()
         tool.executableURL = URL(fileURLWithPath:"/usr/bin/env")
-        tool.arguments = ["python3","-B","history_snapshot.py",action,input.path] + (output.map { [$0.path] } ?? [])
+        tool.arguments = ["python3","-B",script,action,input.path] + (output.map { [$0.path] } ?? [])
         try tool.run()
         tool.waitUntilExit()
         guard tool.terminationStatus == 0 else { throw Problem("snapshot \(action)") }

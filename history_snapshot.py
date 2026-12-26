@@ -1,5 +1,6 @@
 """Create, check or stage a local Codex Team history copy. Never replace a live store."""
 import argparse
+import atexit
 from contextlib import closing, contextmanager
 import ctypes
 import errno
@@ -99,7 +100,7 @@ def check_plans(db):
         raise ValueError("交接记录与原单或接续单不匹配")
 
 
-def foundation_set(identifier):
+def foundation_set(identifier, *, union_with=None):
     # Use the same OS Unicode tables as Swift, including supplementary scalars.
     cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     predefined = cf.CFCharacterSetGetPredefined
@@ -111,12 +112,31 @@ def foundation_set(identifier):
     charset = predefined(identifier)
     if not charset:
         raise ValueError("无法读取系统字符集")
+    if union_with is not None:
+        # Match CharacterSet.controlCharacters.union(.newlines). Querying
+        # the two predefined sets separately can misclassify U+E0101.
+        copy = cf.CFCharacterSetCreateMutableCopy
+        copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        copy.restype = ctypes.c_void_p
+        union = cf.CFCharacterSetUnion
+        union.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        union.restype = None
+        release = cf.CFRelease
+        release.argtypes = [ctypes.c_void_p]
+        release.restype = None
+        other = predefined(union_with)
+        if not other:
+            raise ValueError("无法读取系统字符集")
+        charset = copy(None, charset)
+        if not charset:
+            raise ValueError("无法复制系统字符集")
+        atexit.register(release, charset)
+        union(charset, other)
     return lambda c: contains(charset, ord(c))
 
 
-is_control = foundation_set(1)  # kCFCharacterSetControl
+is_forbidden = foundation_set(1, union_with=15)  # kCFCharacterSetControl ∪ kCFCharacterSetNewline
 is_whitespace = foundation_set(3)  # kCFCharacterSetWhitespaceAndNewline
-is_newline = foundation_set(15)  # kCFCharacterSetNewline
 
 
 def check_review(job):
@@ -133,7 +153,7 @@ def check_review(job):
     def single_line(text):
         require(isinstance(text, str) and len(text.encode("utf-8")) <= 600)
         require(any(not is_whitespace(c) for c in text))
-        require(not any(is_control(c) or is_newline(c) for c in text))
+        require(not any(is_forbidden(c) for c in text))
 
     def delivery(item, *, repair=False):
         require(isinstance(item, dict))

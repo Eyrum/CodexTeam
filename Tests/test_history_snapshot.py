@@ -389,6 +389,15 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
 
+    def test_variation_selectors_in_review_fields(self):
+        job = self.reviewed_job()
+        for scalar in (0xE0100, 0xE0101, 0xE0102):
+            text = "核对葛" + chr(scalar) + "的显示"
+            job["prReviews"][0]["text"] = text
+            job["prReplies"][0]["text"] = text
+            job["prReplies"][0]["delivery"]["tests"] = text
+            snapshot.check_review(job)
+
     def test_foundation_character_sets_before_backup_and_restore(self):
         for index, (path, value) in enumerate([("$.originalDelivery.tests", "\u200b"),
                                                ("$.prReviews[0].text", "a\U00013439b")]):
