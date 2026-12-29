@@ -124,6 +124,22 @@ def check_revision(root, task, revision):
         require(rows == [(task, revision)], "待同步版本丢失或改变")
 
 
+def check_legacy_snapshot(root, source):
+    """Check the CLI display against the actual build 15 database, before migration."""
+    saved, restored = root / "snapshot-15", root / "restored-15"
+    digests = []
+    for action, paths in (("create", [source, saved]), ("verify", [saved]), ("restore", [saved, restored])):
+        line = subprocess.check_output([sys.executable, "-B", snapshot.__file__, action, *paths],
+                                       text=True, timeout=20).strip()
+        require(line.startswith(f"PASS {action} · 开发单 1 · 待同步 1 · ") and
+                "父任务 旧库未记录 · 分工单 旧库未记录 · 交接 旧库未记录" in line,
+                f"构建 15 的 {action} 旧库统计异常")
+        digests.append(line.rpartition(" · SHA-256 ")[2])
+    require(digests == [snapshot.describe(restored / snapshot.DATABASE)["sha256"]] * 3,
+            "构建 15 的备份、验证和还原摘要不一致")
+    print("PASS build 15 snapshot · 旧库统计与还原一致", flush=True)
+
+
 def rehearse(root, previous):
     live, before, after = root / "live", root / "before", root / "after"
     before.mkdir()
@@ -152,6 +168,8 @@ def rehearse(root, previous):
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
+    if old == 15:
+        check_legacy_snapshot(root, database(live, "b"))
 
     # Exercise the same directory lock across Python and Swift in both directions.
     source = database(live, "a")

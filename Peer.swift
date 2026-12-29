@@ -1810,18 +1810,24 @@ extension Peer {
 }
 
 extension Peer {
+#if OFFLINE_WAKE
+    private var wakePreferences: OfflineWakePreferences { .shared }
+#else
+    private var wakePreferences: UserDefaults { .standard }
+#endif
+
     private func wakeKey(_ field: String) -> String {
         "CodexTeam.wake.\(scope ?? "").\(field)"
     }
 
     func savedDirectory(_ job: DevJob) -> URL? {
-        guard scope != nil, let path = UserDefaults.standard.string(forKey:wakeKey(job.repository)) else { return nil }
+        guard scope != nil, let path = wakePreferences.string(forKey:wakeKey(job.repository)) else { return nil }
         return URL(fileURLWithPath:path, isDirectory:true)
     }
 
     func sessionURL(_ job: DevJob) -> URL? {
         guard scope != nil, job.incoming,
-              let value = UserDefaults.standard.string(forKey:wakeKey(job.id.uuidString)),
+              let value = wakePreferences.string(forKey:wakeKey(job.id.uuidString)),
               let id = UUID(uuidString:value) else { return nil }
         return URL(string:"codex://threads/" + id.uuidString.lowercased())
     }
@@ -1862,7 +1868,7 @@ extension Peer {
                   try job(item.id).state == .approved else {
                 throw Problem("连接或开发单已变化，请检查本机任务分支")
             }
-            UserDefaults.standard.set(plan.directory.path, forKey:wakeKey(item.repository))
+            wakePreferences.set(plan.directory.path, forKey:wakeKey(item.repository))
             try process.run()
             wakeProcess = process
             wakeNotes[item.id] = "已启动，等待项目会话领取"
@@ -1883,7 +1889,7 @@ extension Peer {
                 if type == "thread.started", thread == nil, let raw = event["thread_id"] as? String,
                    let id = UUID(uuidString:raw) {
                     thread = id
-                    UserDefaults.standard.set(id.uuidString, forKey:threadKey)
+                    wakePreferences.set(id.uuidString, forKey:threadKey)
                     if self.scope == scope { wakeNotes[item.id] = "项目会话已启动" }
                 }
                 if type == "turn.completed" { completed = true }

@@ -1,10 +1,28 @@
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import argparse
 import plistlib
 import sqlite3
 import subprocess as sp, tempfile, os, base64, json, time, sys, select, shutil
 if not __debug__:
     sys.exit("本机验收需要启用 Python 断言")
+
+offline_only = "--offline" in sys.argv[1:]
+legacy_names = {"TEAM_LEGACY": "012", "TEAM_V020": "020", "TEAM_V041": "041", "TEAM_V070": "29"}
+if offline_only or any(arg.split("=", 1)[0] == "--compat-dir" for arg in sys.argv[1:]):
+    parser = argparse.ArgumentParser(description="在临时收件箱核对 MCP，不执行登录探针或模型", allow_abbrev=False)
+    parser.add_argument("--offline", action="store_true", required=True)
+    parser.add_argument("--compat-dir", type=Path, help="存放已核实测试可执行文件 012、020、041、29 的目录")
+    args = parser.parse_args()
+    legacy = {}
+    if args.compat_dir is not None:
+        for label, name in legacy_names.items():
+            executable = args.compat_dir / name
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                parser.error(f"缺少可执行的兼容测试版本 {name}")
+            legacy[label] = str(executable.resolve(strict=True))
+else:
+    legacy = {label: os.environ.get(label) for label in legacy_names}
 
 app = str((Path(__file__).resolve().parent / "Codex Team.app/Contents/MacOS/CodexTeam").resolve())
 key = base64.b64encode(os.urandom(32)).decode()
@@ -134,6 +152,8 @@ def check_inbox_owner(status, offline):
     box.mkdir()
     expect(last, "收件箱目录已变化")
     assert not launched(node("moved"))
+    stopped = call("moved", "connection_status")
+    assert stopped["isError"] and "本机应用未响应" in stopped["content"][0]["text"]
     replacement = node("contest")
     assert launched(replacement) and status("contest") == offline
     assert status("a") == offline and (root / "moved/untouched").read_bytes() == b"fixture"
@@ -146,7 +166,8 @@ def check_inbox_owner(status, offline):
 with tempfile.TemporaryDirectory() as temp:
     root=Path(temp)
     try:
-        print(sp.check_output([app,"--probe"],text=True),flush=True)
+        if not offline_only:
+            print(sp.check_output([app,"--probe"],text=True),flush=True)
         a=node("a")
         port=expect(a,"LISTEN ").split()[-1]
         def status(side):
@@ -322,6 +343,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert job("b","dev_status",taskId=tid)["state"]=="claimed"
         assert job("b","dev_list",filter="attention")==[]
         assert scoped("b","dev_claim",taskId=tid,repository=repo)["isError"]
+        print("PASS concurrent claim · two MCP clients, one successful claim",flush=True)
         for side, tool in [("b","dev_clarify"),("a","dev_answer"),("b","dev_request_help")]:
             assert scoped(side,tool,"fixture",taskId=tid)["isError"]
             refused = scoped(side,tool,"fixture",taskId=tid,questionId=tid)
@@ -349,9 +371,9 @@ with tempfile.TemporaryDirectory() as temp:
             a,b=connect("login")
             project_check(task)
             assert job("a","dev_status",taskId=task)["state"]=="blocked"
-        if os.environ.get("TEAM_V070"):
+        if legacy.get("TEAM_V070"):
             close_pair()
-            a,b=connect("compat",legacy=str(Path(os.environ["TEAM_V070"]).resolve()))
+            a,b=connect("compat",legacy=str(Path(legacy["TEAM_V070"]).resolve()))
             assert "codeupMRV1" not in status("a")["remote"]["capabilities"]
             assert status("a")["mcp"] == offline["mcp"]  # Only the remote Mac differs.
             assert status("b")["mcp"]["state"] == "different"
@@ -366,19 +388,21 @@ with tempfile.TemporaryDirectory() as temp:
             assert "双方已绑定" not in audit and legacy_job["taskId"][:8] in audit
             print("PASS legacy inbox · local filters only",flush=True)
             print("PASS legacy 0.7: no Codeup downgrade, GitHub order delivered", flush=True)
-        if os.environ.get("TEAM_V020"):
+        if legacy.get("TEAM_V020"):
             close_pair()
-            a,b=connect("login",legacy=str(Path(os.environ["TEAM_V020"]).resolve()))
+            a,b=connect("login",legacy=str(Path(legacy["TEAM_V020"]).resolve()))
             assert scoped("a","dev_submit",**spec)["isError"]
             assert result(scoped("a","context_publish","共享历史兼容")).startswith("reviewId=")
-        if os.environ.get("TEAM_LEGACY"):
+            print("PASS legacy 0.2 · scoped review, development refused",flush=True)
+        if legacy.get("TEAM_LEGACY"):
             close_pair()
-            a,b=connect(None,legacy=str(Path(os.environ["TEAM_LEGACY"]).resolve()))
+            a,b=connect(None,legacy=str(Path(legacy["TEAM_LEGACY"]).resolve()))
             assert scoped("a","context_publish","不能降级")["isError"]
             if "--real" in sys.argv:
                 assert result(call("a","team_ask","仅返回 LEGACY-OK。"))=="LEGACY-OK"
-        if os.environ.get("TEAM_V041"):
-            previous = str(Path(os.environ["TEAM_V041"]).resolve())
+            print("PASS legacy 0.1 · scoped review downgrade refused",flush=True)
+        if legacy.get("TEAM_V041"):
+            previous = str(Path(legacy["TEAM_V041"]).resolve())
             for current in ("a","b"):
                 close_pair()
                 a=node("a", executable=app if current=="a" else previous)
@@ -388,6 +412,9 @@ with tempfile.TemporaryDirectory() as temp:
                 info = status(current)
                 assert info["online"] and not info["trusted"] and info["local"] == offline["local"]
                 assert info["remote"] == {"capabilities":["sharedHistoryV1","topicInviteV1","developmentV1","progress_v1"]}
+            print("PASS legacy 0.4 · versionless remote in both roles",flush=True)
+        if offline_only:
+            print("PASS offline MCP",flush=True)
         print("PASS",flush=True)
     finally:
         for p in procs:

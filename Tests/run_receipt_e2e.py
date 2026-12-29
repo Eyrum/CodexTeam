@@ -1,0 +1,346 @@
+"""Exercise the standalone acceptance menus with real localhost receipts."""
+
+import argparse
+from functools import partial
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+from uuid import uuid4
+
+
+LAUNCHERS = {"pair": "双机验收.command", "team": "多人验收.command"}
+CHECKLIST = "# Codex Team 现场核对清单"
+ROLE_ERRORS = ("请补交", "记录重复", "记录内容不同")
+
+
+def require(condition, label):
+    if not condition:
+        raise RuntimeError(label)
+
+
+def snapshot(folder):
+    files = {}
+    for path in folder.iterdir():
+        info = path.lstat()
+        content = path.read_bytes() if stat.S_ISREG(info.st_mode) else None
+        files[path.name] = (info.st_mode, info.st_mtime_ns, content)
+    return files
+
+
+def receipt_bytes(folder):
+    return {file.name: file.read_bytes() for file in folder.iterdir()}
+
+
+def run_menu(exercise, kit, kind, *replies, timeout=10):
+    return subprocess.run(
+        ["/bin/bash", kit / LAUNCHERS[kind]],
+        input="\n".join(map(str, replies)) + "\n",
+        capture_output=True, text=True, encoding="utf-8",
+        cwd=exercise, env=dict(os.environ, TMPDIR=str(exercise)), timeout=timeout,
+    )
+
+
+def success(result, label):
+    require(result.returncode == 0, f"{label}应成功（退出码 {result.returncode}）")
+    return result.stdout
+
+
+def failure(result, label, private, *messages):
+    require(result.returncode == 1, f"{label}应返回退出码 1")
+    require(all(message in result.stderr for message in messages), f"{label}的错误提示不符")
+    output = result.stdout + result.stderr
+    require(all(value not in output for value in private), f"{label}暴露了记录细节")
+    require(CHECKLIST not in output, f"{label}错误生成了现场清单")
+    return result.stderr
+
+
+def role_of(record):
+    if "role" in record:
+        return f"{record['role']} 端"
+    slot = record["slot"]
+    return "协调者" if slot == 0 else f"成员 {slot}"
+
+
+def check_single(menu, kind, file, record):
+    report = success(menu(kind, 5, file), "检查单份记录")
+    suffix = f" · {record['count']} 名成员" if kind == "team" else ""
+    line = (
+        f"单份记录 · 整轮待验 · 构建 {record['build']} · 轮次 {record['run']}"
+        f" · {role_of(record)}{suffix} · 本机回环"
+    )
+    require(report.splitlines()[-1:] == [line], "单份记录的角色、构建、轮次或模式不符")
+
+
+def check_checklist(output, version, build, private, *details):
+    require(CHECKLIST in output, "缺少现场核对清单")
+    require(f"验收程序 {version}（构建 {build}）" in output, "现场清单的构建或版本不符")
+    rows = [line for line in output.splitlines() if line.startswith("| ")][2:]
+    require(len(rows) == 11 and all(line.endswith(" | 待验 | |") for line in rows), "现场项目应全部待验")
+    require(all(detail in output for detail in details), "现场清单的演练结果不符")
+    require(all(value not in output for value in private), "现场清单暴露了记录细节")
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def replace_field(data, key, old, new):
+    prefix = encoded(key) + b":"
+    before = prefix + encoded(old)
+    require(before in data, f"测试副本缺少预期字段 {key}")
+    return data.replace(before, prefix + encoded(new))
+
+
+def changed_prefix(data, record, original_prefixes):
+    collection = "points" if "role" in record else "jobs"
+    original = record[collection][0]["prefix"]
+    replacement = uuid4().hex[:8].upper()
+    while replacement in original_prefixes:
+        replacement = uuid4().hex[:8].upper()
+    return replace_field(data, "prefix", original, replacement), replacement
+
+
+def check_invalid_inspection(exercise, menu, kind, path, data, record, private):
+    folder = exercise / "单份异常"
+    folder.mkdir()
+    renamed = folder / "改成其他角色.JSON"
+    renamed.write_bytes(data)
+    (folder / "旁边的损坏记录.json").write_bytes(b"{")
+    check_single(menu, kind, renamed, record)
+
+    other = "team" if kind == "pair" else "pair"
+    failure(menu(other, 5, renamed), "选错单份检查入口", private, "待验")
+    invalid = {
+        "旧构建": replace_field(data, "build", record["build"], f"old-{record['build']}"),
+        "未知字段": b'{"extra":true,' + data[1:],
+        "重复字段": b'{"mode":"local",' + data[1:],
+        "超长文件": b" " * 8193,
+    }
+    if kind == "team":
+        jobs = record["jobs"]
+        invalid.update({
+            "缺少接续单": replace_field(data, "jobs", jobs, jobs[:-1]),
+            "单据次序颠倒": replace_field(data, "jobs", jobs, jobs[::-1]),
+            "混入其他成员单据": replace_field(data, "jobs", jobs, [dict(jobs[0], member=2), *jobs[1:]]),
+        })
+    for label, content in invalid.items():
+        (folder / f"{label}.json").write_bytes(content)
+    (folder / "符号链接.json").symlink_to(path)
+    (folder / "目录.json").mkdir()
+    os.mkfifo(folder / "管道.json", 0o600)
+
+    before = snapshot(folder)
+    for file in folder.iterdir():
+        if file != renamed and file.name != "旁边的损坏记录.json":
+            failure(
+                menu(kind, 5, file), file.stem, (*private, file.name), "待验",
+            )
+    require(snapshot(folder) == before, "单份检查改动了副本")
+    solo = exercise / "只留一份"
+    solo.mkdir()
+    shutil.copyfile(renamed, solo / renamed.name)
+    failure(menu(kind, 4, solo), "整轮只留一份", private, "待验", "请补交")
+
+
+def write_case(exercise, label, contents):
+    folder = exercise / label
+    folder.mkdir()
+    for index, content in enumerate(contents):
+        (folder / f"副本 {index}.JSON").write_bytes(content)
+    return folder
+
+
+def check_round_failures(
+    exercise, menu, save_failure, kind, original, entries, private, prefixes, previous_member,
+):
+    roles = [role_of(record) for _, record in entries]
+    data = [file.read_bytes() for file, _ in entries]
+    renamed = write_case(exercise, "改名并反序", data[::-1])
+    require(
+        success(menu(kind, 4, renamed), "改名并反序") == original,
+        "整轮核对因改名或顺序改变",
+    )
+    if kind == "team":
+        missing = roles[0:1] + roles[-1:]
+        kept = data[1:-1]
+        conflict_index = 1
+    else:
+        missing = roles[1:]
+        kept = data[:1]
+        conflict_index = 0
+    all_roles = "、".join(roles)
+    missing_roles = "、".join(missing)
+    first_path, first_record = entries[0]
+    first = data[0]
+    round_error = "混用了不同轮次" if kind == "team" else "两端轮次或模式不一致"
+    conflict, conflict_prefix = changed_prefix(data[conflict_index], entries[conflict_index][1], prefixes)
+    other_run = str(uuid4()).upper()
+    cases = [
+        ("缺交", kept, (f"请补交「{missing_roles}」",)),
+        ("重复兼缺交", data[:-1] + [first], (f"请补交「{roles[-1]}」", f"「{roles[0]}」的记录重复")),
+        ("全部角色重复", data + data, (f"「{all_roles}」的记录重复",)),
+        ("同角色内容冲突", data + [conflict], (f"「{roles[conflict_index]}」的记录内容不同", "保留全部原件")),
+        ("不同轮次", data + [replace_field(first, "run", first_record["run"], other_run)], (round_error,)),
+        ("旧构建混入", data + [replace_field(first, "build", first_record["build"], "old")], ("构建",)),
+        ("损坏记录混入", data + [b'{"damaged":'], ("记录格式无效",)),
+        ("空目录", [], ("请放入同一轮的原始 JSON 记录",)),
+        ("记录超量", [first] * (5 if kind == "pair" else 11), ("记录过多",)),
+    ]
+    if previous_member is not None:
+        previous_run = json.loads(previous_member)["run"]
+        mixed = replace_field(previous_member, "run", previous_run, first_record["run"])
+        cases.append(("人数不同", data + [mixed], (round_error,)))
+
+    conflict_file = exercise / "单独可读的冲突副本.json"
+    conflict_file.write_bytes(conflict)
+    check_single(menu, kind, conflict_file, entries[conflict_index][1])
+    for label, contents, diagnostics in cases:
+        directory = write_case(exercise, label, contents)
+        before = snapshot(directory)
+        hidden = (*private, *before, conflict_prefix, other_run)
+        error = failure(menu(kind, 4, directory), label, hidden, "待验", *diagnostics)
+        if label in {"不同轮次", "旧构建混入", "损坏记录混入", "空目录", "记录超量", "人数不同"}:
+            require(all(marker not in error for marker in ROLE_ERRORS), f"{label}错误推断了角色")
+        if kind == "team":
+            field_error = failure(menu(kind, 6, directory), f"现场清单 · {label}", hidden, "待验")
+            require(field_error == error, f"{label}的清单与整轮错误不一致")
+        require(snapshot(directory) == before, f"{label}的副本被核对改动")
+        if label in {"缺交", "同角色内容冲突", "不同轮次"}:
+            save_failure(directory, exercise / "失败后不应创建", hidden, "待验")
+    require(success(menu(kind, 4, first_path.parent), "重新核对原件") == original, "补齐原件后结果变化")
+
+
+def assert_save_failure(exercise, binary, kind, source, target, private, reason):
+    before = snapshot(exercise)
+    source_before = snapshot(source)
+    result = subprocess.run(
+        [binary, f"verify-{kind}", source, "--save"],
+        capture_output=True, text=True, encoding="utf-8", cwd=exercise,
+        env=dict(os.environ, CODEXTEAM_RECEIPT_DESTINATION=str(target)), timeout=10,
+    )
+    failure(result, "另存失败", private, reason)
+    require("已另存" not in result.stdout, "另存失败仍报告成功")
+    require(snapshot(exercise) == before and snapshot(source) == source_before, "另存失败改动了目标或原件")
+
+
+def check_save_destinations(exercise, save_failure, source, private):
+    directory = exercise / "已有目录"
+    directory.mkdir()
+    sentinel = directory / "保留目标"
+    sentinel.write_bytes(b"keep")
+    file = exercise / "已有文件"
+    file.write_bytes(b"keep")
+    link = exercise / "已有链接"
+    link.symlink_to(directory, target_is_directory=True)
+    for target in (directory, file, link, "相对路径", exercise / "缺少上级目录" / "子目录"):
+        save_failure(source, target, private, "未另存")
+        require(sentinel.read_bytes() == b"keep", "另存失败改动了已有目录内容")
+
+
+def check_local_round(exercise, binary, kind, count, previous_member):
+    menu = partial(run_menu, exercise, binary.parent)
+    save_failure = partial(assert_save_failure, exercise, binary, kind)
+    saved = exercise / "另存记录 副本"
+    requested_save = kind == "pair" or count == 4
+    destination = saved if requested_save else ""
+    replies = (3, count, destination) if kind == "team" else (3, destination)
+    exercise_result = menu(kind, *replies, timeout=None)
+    if exercise_result.returncode:
+        for line in exercise_result.stderr.splitlines():
+            if line.startswith("FAIL "):
+                print(line, flush=True)
+    report = success(exercise_result, "本机演练")
+    sources = list(exercise.glob("CodexTeam-Records.*" if kind == "team" else "CodexTeam-PairRecords.*"))
+    require(len(sources) == 1, "本机演练未留下唯一原件目录")
+    source = sources[0]
+    before = snapshot(source)
+    names = sorted(source.iterdir())
+    expected = count + 1 if kind == "team" else 2
+    require(len(names) == expected, "本机演练生成的记录数量不符")
+    entries = [(file, json.loads(file.read_bytes())) for file in names]
+    roles = ["协调者"] + [f"成员 {slot}" for slot in range(1, count + 1)] if kind == "team" else ["A 端", "B 端"]
+    require([role_of(record) for _, record in entries] == roles, "本机演练生成的角色不符")
+    record = entries[0][1]
+    require(
+        all(item["mode"] == "local" and item["run"] == record["run"] for _, item in entries),
+        "本机演练的记录模式或轮次不符",
+    )
+    collection = "jobs" if kind == "team" else "points"
+    prefixes = {item["prefix"] for _, receipt in entries for item in receipt[collection]}
+    private = (str(exercise), record["run"], *prefixes, *before, '{"')
+    verified = success(menu(kind, 4, source), "整轮核对")
+    pending = "多机待验" if kind == "team" else "双机待验"
+    require(
+        f"本机回环记录一致 · {pending} · 构建 {record['build']} · 轮次 {record['run']}" in verified,
+        "整轮核对的构建、模式或轮次不符",
+    )
+    expected_summary = (
+        f"回执前后 {count-1}/{count} → {count}/{count} · 已归档 · 成员 {count} 退出 · 保留 {count-1} 条连接"
+        if kind == "team" else "14 步 · 26 个检查点"
+    )
+    require(expected_summary in verified and expected_summary in report, "演练汇总缺少预期检查点")
+    process_pass = "同机多进程（非多机）" if kind == "team" else "本机双进程（非双机）"
+    require(report.count(f"] PASS {process_pass}") == expected, "部分验收进程缺少通过标记")
+    paths = [source]
+    if requested_save:
+        require(f"已另存 {expected} 份脱敏 JSON" in report, "缺少另存数量提示")
+        require(receipt_bytes(saved) == receipt_bytes(source), "另存副本与本轮原件不同")
+        require(stat.S_IMODE(saved.stat().st_mode) == 0o700, "另存目录权限不符")
+        require(all(stat.S_IMODE(file.stat().st_mode) == 0o600 for file in saved.iterdir()), "另存文件权限不符")
+        require(success(menu(kind, 4, saved), "整轮重读另存副本") == verified, "另存副本核对结果不同")
+        paths.append(saved)
+        saved_before = snapshot(saved)
+    else:
+        require("已另存" not in report and not saved.exists(), "跳过另存后仍生成副本")
+    for directory in paths:
+        for file, receipt in entries:
+            check_single(menu, kind, directory / file.name, receipt)
+    if kind == "team":
+        field = success(menu(kind, 6, paths[-1]), "现场清单")
+        responders = "、".join(str(i) for i in range(1, count + 1) if i != (1 if count == 2 else 3))
+        check_checklist(
+            field, record["version"], record["build"], private,
+            f"本机回环 · {expected} 份角色记录一致 · 启动会话 1 · 仍需跨机演练",
+            f"回执前后 {count-1}/{count} → {count}/{count} · 成员 {count} 退出后保留 {count-1} 条连接",
+            f"成员 {responders} 的响应记录与协调者一致",
+        )
+        blank = success(menu(kind, 6, ""), "空白现场清单")
+        check_checklist(blank, record["version"], record["build"], private, "未载入多人记录")
+    check_round_failures(
+        exercise, menu, save_failure, kind, verified, entries, private, prefixes, previous_member,
+    )
+    if requested_save:
+        first = entries[0][0]
+        check_invalid_inspection(exercise, menu, kind, first, first.read_bytes(), record, private)
+        check_save_destinations(exercise, save_failure, source, private)
+    require(snapshot(source) == before, "核对前后的原件内容或修改时间不同")
+    if requested_save:
+        require(snapshot(saved) == saved_before, "核对前后的另存副本内容或修改时间不同")
+    print(f"PASS E2E {kind} receipt round · {expected} 份角色记录 · 物理设备待验", flush=True)
+    return names[1].read_bytes()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("kind", choices=("pair", "team"))
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="receipt-e2e-") as workspace:
+            previous_member = None
+            for count in ((2, 3, 4) if args.kind == "team" else (1,)):
+                exercise = Path(workspace).resolve() / f"{args.kind}-{count}"
+                exercise.mkdir(mode=0o700)
+                previous_member = check_local_round(exercise, binary, args.kind, count, previous_member)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f"FAIL E2E {args.kind} receipts · {error}\n")
+    print(f"PASS E2E {args.kind} receipts", flush=True)
+
+
+if __name__ == "__main__":
+    main()

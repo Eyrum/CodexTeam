@@ -89,7 +89,10 @@ import Network
         if audit || CommandLine.arguments.dropFirst().first == "--test-decision-replay" {
             do {
                 try await checkDecisionReplay(audit:audit)
-                if audit { try await checkStoredReviews(audit:true) }
+                if audit {
+                    try await checkStoredReviews(audit:true)
+                    try await checkTopicRoundTrip()
+                }
             }
             catch {
                 print("FAIL decision replay · " + error.localizedDescription)

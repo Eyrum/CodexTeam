@@ -8,11 +8,17 @@ struct Problem: LocalizedError {
 
 enum Codex {
     static var path: String? {
+#if OFFLINE_WAKE
+        let fixture = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Tests/wake_fixture.py").path
+        return FileManager.default.isExecutableFile(atPath:fixture) ? fixture : nil
+#else
         let files = ["/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
                      "/Applications/Codex.app/Contents/Resources/codex",
                      "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
         return (files + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { "\($0)/codex" })
             .first { FileManager.default.isExecutableFile(atPath: $0) }
+#endif
     }
 
     struct Network {

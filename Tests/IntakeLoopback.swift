@@ -2,6 +2,236 @@ import CryptoKit
 import Foundation
 
 extension InviteLoopback {
+    static func checkTopicRoundTrip() async throws {
+        let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+        let a = Peer(store:TestKeyStore(key:key),historyURL:Bridge.folder.appendingPathComponent("roundtrip-a.sqlite"),
+                     quota:ModelQuota(limit:1))
+        let b = Peer(store:TestKeyStore(key:key),historyURL:Bridge.folder.appendingPathComponent("roundtrip-b.sqlite"),
+                     quota:ModelQuota(limit:1))
+        let original = try Topic("release","original"), empty = try Topic("release","empty")
+        let peers = [a,b]
+        for peer in peers { peer.testing = true }
+        a.testTextResult = (true,"BX-703","fixture")
+        b.testTextResult = (true,"AX-391","fixture")
+        defer { b.stop(); a.stop() }
+        func ready(_ topic: Topic) -> Bool {
+            for peer in peers { peer.tick() }
+            return peers.allSatisfy {
+                $0.online && $0.trustedMode && $0.topic == topic && $0.lifecycleBinding != nil &&
+                $0.pendingSync.isEmpty && $0.syncConflicts.isEmpty
+            }
+        }
+        let request = #"""
+        import json
+        import subprocess
+        import sys
+        sys.path.insert(0, "Tests")
+        from check_inbox import APP
+        name, fields, rejection, expected = sys.argv[1:]
+        request = dict(jsonrpc="2.0", id=1, method="tools/call",
+                       params=dict(name=name, arguments=json.loads(fields)))
+        raw = subprocess.check_output([APP, "--mcp"], input=json.dumps(request) + "\n", text=True, timeout=10)
+        reply = json.loads(raw)
+        result = reply.get("result", {})
+        if reply.get("id") != 1 or result.get("isError") is not bool(rejection):
+            sys.exit("MCP 回执状态不符")
+        message = result["content"][0]["text"]
+        if rejection:
+            if name == "context_publish" and message.startswith("reviewId="):
+                message = message.partition("\n")[2]
+            if message != rejection:
+                sys.exit("MCP 拒绝原因不符")
+        if expected and message != expected:
+            sys.exit("MCP 回执正文不符")
+        print("ok")
+        """#
+        func callMCP(_ peer: Peer, _ name: String, _ fields: [String:String],
+                     rejection: String = "", expected: String = "") async throws {
+            let json = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+            let output = try await runInboxTool(peer,topic:original,arguments:["-c",request,name,json,rejection,expected])
+            guard output == "ok\n" else { throw Problem("主题往返 · \(name) 回执不符") }
+        }
+        func mcp(_ peer: Peer, _ name: String, _ fields: [String:String], topic: Topic? = nil,
+                 rejection: String = "") async throws {
+            let target = topic ?? original
+            var arguments = fields
+            arguments["projectId"] = target.projectId
+            arguments["conversationId"] = target.conversationId
+            try await callMCP(peer,name,arguments,rejection:rejection)
+        }
+        func checkLists(_ topic: Topic, count: Int) async throws {
+            let summary = "全部 \(count) · 待我处理 0 · 待同步 0 · 已关闭 \(count)"
+            for peer in peers {
+                let output = try await runInboxTool(peer,topic:topic,arguments:[
+                    "Tests/check_inbox.py",topic.projectId,topic.conversationId
+                ])
+                guard output.contains("可信连接"), output.contains("与本机应用一致"),
+                      output.contains("双方已绑定同一主题"), output.contains(summary),
+                      output.contains("PASS 本机筛选与全量摘要一致"), ready(topic)
+                else { throw Problem("主题往返 · \(topic.conversationId) 清单不符") }
+            }
+        }
+
+        try await a.hostTrusted("127.0.0.1")
+        try await wait("topic roundtrip listener") { !a.trustedAddress.isEmpty }
+        try await b.joinTrusted(a.trustedAddress)
+        try await wait("topic roundtrip connect") { a.online && b.online }
+        func checkText(from sender: Peer, to receiver: Peer, tool: String, kind: String,
+                       text: String, expected: String) async throws {
+            guard receiver.intake.isEmpty, receiver.remaining == 1 else { throw Problem("文本接单初始状态不符") }
+            receiver.setIntake(.text,enabled:true,version:receiver.intakeVersion)
+            try await callMCP(sender,tool,["text":text],expected:expected)
+            guard sender.history.suffix(3) == ["发出 · \(kind) · \(text)","对端已接单","回执 · \(expected)"],
+                  receiver.history.suffix(2) == ["接单 · \(kind) · \(text)","本机结果 · \(expected)"],
+                  receiver.remaining == 0, !receiver.busy
+            else { throw Problem("双向文本 · \(tool) 的接单、结果或回执不符") }
+            receiver.setIntake(.text,enabled:false,version:receiver.intakeVersion)
+            let received = receiver.history
+            try await callMCP(sender,tool,["text":"权限关闭后的合成请求"],rejection:"对端未开启文本任务")
+            guard receiver.intake.isEmpty, receiver.history == received
+            else { throw Problem("双向文本 · 关闭接单后仍收到请求") }
+        }
+        guard peers.allSatisfy({ $0.trustedMode && $0.topic == nil }) else { throw Problem("双向文本需要未绑定的可信连接") }
+        try await checkText(from:a,to:b,tool:"team_ask",kind:"ask",text:"只返回 AX- 后接 23 × 17 的结果",expected:"AX-391")
+        try await checkText(from:b,to:a,tool:"task_delegate",kind:"delegate",text:"只返回 BX- 后接 37 × 19 的结果",expected:"BX-703")
+        print("PASS E2E bidirectional text · trusted unbound MCP, fixture results and intake refusal")
+
+        for peer in peers { try peer.bind(original) }
+        try await wait("topic roundtrip original") { ready(original) }
+
+        let taskID = UUID(), repository = "demo/project"
+        let task = ["taskId":taskID.uuidString]
+        func current(_ peer: Peer) throws -> (job: DevJob, binding: UUID) {
+            guard peer.jobs.count == 1, let job = peer.jobs.first, job.id == taskID,
+                  let binding = peer.lifecycleBinding else { throw Problem("主题往返 · 原单或绑定不符") }
+            return (job,binding)
+        }
+        func progress(_ sequence: Int, _ phase: String, _ message: String) async throws {
+            try await mcp(b,"dev_progress",task.merging(["phase":phase,"message":message]) { old,_ in old })
+            try await wait("topic roundtrip progress \(sequence)") {
+                ready(original) && peers.allSatisfy {
+                    $0.jobs.first?.progress?.seq == sequence &&
+                    $0.jobs.first?.progress?.phase == phase &&
+                    $0.jobs.first?.progress?.message == message
+                }
+            }
+        }
+        func confirm(_ peer: Peer, _ action: DevLifecycle.Action, note: String = "") throws {
+            let (job,binding) = try current(peer)
+            try peer.confirmLifecycle(action,job:job,binding:binding,note:note)
+        }
+
+        b.setIntake(.development,enabled:true,version:b.intakeVersion)
+        try await mcp(a,"dev_submit",task.merging(["repository":repository,"text":"topic roundtrip fixture"]) { old,_ in old })
+        let incoming = try current(b).job
+        guard incoming.incoming && incoming.state == .pending else { throw Problem("主题往返 · 原单方向或状态不符") }
+        try b.decide(incoming,approve:true)
+        try await wait("topic roundtrip approval") { ready(original) && a.jobs.first?.state == .approved }
+        try await mcp(b,"dev_claim",task.merging(["repository":repository]) { old,_ in old })
+        try await progress(1,"testing","核对原单")
+
+        let question = DevClarification(questionId:UUID(),text:"测试验收范围？")
+        let answer = DevClarification(questionId:question.questionId,text:"只读检查")
+        let help = DevClarification(questionId:UUID(),text:"如何核对恢复？",kind:.help)
+        let advice = DevClarification(questionId:help.questionId,text:"比对进度和问答",kind:.advice)
+        func discuss(_ peer: Peer, _ name: String, _ item: DevClarification) async throws {
+            try await mcp(peer,name,task.merging(["questionId":item.questionId.uuidString,"text":item.text]) { old,_ in old })
+        }
+        try await discuss(b,"dev_clarify",question)
+        try await wait("topic roundtrip question") { ready(original) && a.jobs.first?.unanswered == question }
+        try await discuss(a,"dev_answer",answer)
+        try await wait("topic roundtrip answer") { ready(original) && b.jobs.first?.answers == [answer] }
+        try await discuss(b,"dev_request_help",help)
+        try await wait("topic roundtrip help") { ready(original) && a.jobs.first?.helpToReview == help }
+        let (helpJob,helpBinding) = try current(a)
+        try a.resolveHelp(job:helpJob,binding:helpBinding,advice:advice.text)
+        try await wait("topic roundtrip advice") { ready(original) && b.jobs.first?.answers == [answer,advice] }
+        try await progress(2,"waiting_approval","只读核对完成")
+
+        let completion = "保留原单、进度与两组问答"
+        try confirm(b,.complete,note:completion)
+        try await wait("topic roundtrip completion") { ready(original) && a.jobs.first?.state == .completed }
+        try confirm(a,.accept)
+        try await wait("topic roundtrip acceptance") { ready(original) && b.jobs.first?.accepted == true }
+        try confirm(a,.close)
+        try await wait("topic roundtrip close") { ready(original) && b.jobs.first?.closed == true }
+        for peer in peers {
+            let job = try current(peer).job
+            guard job.state == .completed, job.completion == completion, job.accepted == true, job.closed == true,
+                  job.progress?.seq == 2, job.questions == [question,help], job.answers == [answer,advice] else {
+                throw Problem("主题往返 · 完成单、进度或问答不符")
+            }
+        }
+        let saved = peers.map(\.jobs)
+        try await checkLists(original,count:1)
+        b.setIntake(.development,enabled:false,version:b.intakeVersion)
+        b.setIntake(.review,enabled:true,version:b.intakeVersion)
+        try await mcp(a,"context_publish",["text":"original review"])
+        let oldVersion = b.intakeVersion
+
+        try a.bind(nil)
+        try a.bind(empty)
+        try await wait("topic roundtrip waiting") {
+            a.waitingForTopic && b.waitingForTopic && b.intake.isEmpty
+        }
+        let waitingVersion = b.intakeVersion
+        b.setIntake(.review,enabled:true,version:waitingVersion)
+        guard b.intake.isEmpty else { throw Problem("主题往返 · 等待对端时允许接单") }
+        try b.bind(nil)
+        try b.bind(empty)
+        try await wait("topic roundtrip empty") { ready(empty) }
+        for version in [oldVersion,waitingVersion] {
+            b.setIntake(.review,enabled:true,version:version)
+        }
+        let closedHistory: [IntakeHistory.Change] = [
+            .closed([.review],topic:original.conversationId,reason:.remote),
+            .enabled(.review,topic:original.conversationId),
+            .closed([.development],topic:original.conversationId,reason:.manual),
+            .enabled(.development,topic:original.conversationId)
+        ]
+        func checkIntakeHistory(_ changes: [IntakeHistory.Change]) throws {
+            guard peers.allSatisfy({ $0.intake.isEmpty }), a.intakeHistory?.isEmpty == true,
+                  b.intakeHistory?.map(\.change) == changes
+            else { throw Problem("主题往返 · 接单权限或授权记录不符") }
+        }
+        try checkIntakeHistory(closedHistory)
+        try await checkLists(empty,count:0)
+
+        for peer in peers {
+            try await mcp(peer,"dev_list",[:],rejection:"项目或主题未绑定或不匹配，已拒绝请求")
+        }
+        try await checkLists(empty,count:0)
+        try await mcp(a,"context_publish",["text":"blocked review"],topic:empty,rejection:"对端未开启共享评审")
+        try checkIntakeHistory(closedHistory)
+
+        b.setIntake(.review,enabled:true,version:b.intakeVersion)
+        try await mcp(a,"context_publish",["text":"allowed review"],topic:empty)
+        b.setIntake(.review,enabled:false,version:b.intakeVersion)
+        try await mcp(a,"context_publish",["text":"closed review"],topic:empty,rejection:"对端未开启共享评审")
+        let reviews = try b.historyStore().recent(in:empty.scope(key:key),limit:30,pending:false)
+        guard reviews.filter({ $0.kind == "review" }).map(\.text) == ["allowed review"] else {
+            throw Problem("主题往返 · 共享评审保存记录不符")
+        }
+        let finalHistory: [IntakeHistory.Change] = [
+            .closed([.review],topic:empty.conversationId,reason:.manual),
+            .enabled(.review,topic:empty.conversationId)
+        ] + closedHistory
+        try checkIntakeHistory(finalHistory)
+
+        a.connectionLost("topic roundtrip test")
+        try await wait("topic roundtrip detached") { !a.online && !b.online }
+        try await wait("topic roundtrip reconnected",seconds:10) { ready(empty) }
+        try await checkLists(empty,count:0)
+        try checkIntakeHistory(finalHistory)
+        for peer in peers { try peer.bind(nil) }
+        for peer in peers { try peer.bind(original) }
+        try await wait("topic roundtrip recovered") { ready(original) }
+        try await checkLists(original,count:1)
+        try checkIntakeHistory(finalHistory)
+        guard peers.map(\.jobs) == saved else { throw Problem("主题往返 · 原单恢复不符") }
+        print("PASS E2E topic roundtrip · stale intake, empty inbox, scoped refusal, reconnect and restored order")
+    }
+
     static func checkIntake() async throws {
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
         let left = TestKeyStore(key:key), right = TestKeyStore(key:key)

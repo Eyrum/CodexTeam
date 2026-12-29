@@ -2,6 +2,10 @@
 set -eu
 cd "$(dirname "$0")"
 app="Codex Team.app"
+if [[ "${1:-}" == "--test-e2e" && $# != 1 ]]; then
+    echo "端到端测试不接受额外参数" >&2
+    exit 2
+fi
 temp=$(mktemp -d)
 trap 'rm -f "$temp/AppVersion.swift" "$temp/overlay.json" "$temp/blank" "$temp/check"; rm -rf "$temp/History" "$temp/inbox" "$temp/demo" "$temp/sender"; rmdir "$temp"' EXIT
 version=0.9.0
@@ -21,12 +25,101 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     printf '{"version":0,"roots":[{"name":"%s/bridging.modulemap","type":"file","external-contents":"%s/blank"}]}' "$maps" "$temp" > "$temp/overlay.json"
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
-flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
+if [[ "${1:-}" == "--test-e2e" ]]; then
+    flags+=(-module-cache-path "$temp/inbox/modules" -j 4)
+    legacy_flags=("${flags[@]}" -target "$(uname -m)-apple-macos14.0")
+else
+    flags+=(-module-cache-path "${SWIFT_MODULE_CACHE:-$HOME/Library/Caches/CodexTeam/Modules}")
+fi
 flags+=("$temp/AppVersion.swift" DeviceTrust.swift Reconnect.swift TrustedDiscovery.swift DevSync.swift DevLifecycle.swift DevInbox.swift PrivateExport.swift InboxExport.swift InboxComparison.swift DevPlan.swift GitHubCI.swift GitHubPR.swift ModelQuota.swift IntakeHistory.swift)
+compile_app() {
+    swiftc "${flags[@]}" -target "$1-apple-macos14.0" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift PRAcceptancePanel.swift DevelopmentPanel.swift PlanPanel.swift Team.swift -o "$2"
+}
+compile_pair_test() {
+    swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamSession.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"
+}
+compile_loopback_test() {
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift -D LOOPBACK_TEST Tests/InviteLoopback.swift Tests/IntakeLoopback.swift Tests/QuotaLoopback.swift Tests/CodeupLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/RestoreLoopback.swift Tests/DecisionLoopback.swift Tests/ReviewRestoreLoopback.swift Tests/StoredReviewLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$1"
+}
+compile_wake_test() {
+    swiftc "${flags[@]}" "${@:2}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeLoopback.swift -o "$1"
+}
+compile_rule_tests() {
+    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/InboxComparisonTests.swift Tests/PRReviewTests.swift Tests/AcceptanceReceipt.swift Tests/TeamSession.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift Tests/TeamReceiptTests.swift Tests/PairReceiptTests.swift Tests/main.swift -o "$1"
+}
+build_pair_kit() {
+    local base=$1 name=$2 kit arch archive unpacked
+    kit="$base/$name"
+    mkdir -m 755 "$kit"
+    for arch in arm64 x86_64; do compile_pair_test "$arch" "$base/$arch"; done
+    lipo -create "$base/arm64" "$base/x86_64" -output "$kit/CodexTeamPair"
+    chmod 755 "$kit/CodexTeamPair"
+    codesign --force --sign - "$kit/CodexTeamPair"
+    codesign --verify --strict --all-architectures "$kit/CodexTeamPair"
+    install -m 755 Tests/run_pair.sh "$kit/双机验收.command"
+    install -m 755 Tests/run_team.sh "$kit/多人验收.command"
+    archive="$base/$name.zip"
+    unpacked="$base/unpacked"
+    python3 -I -B Tests/check_pair_kit.py "$kit" "$archive" "$version$suffix" "$build" "$unpacked"
+}
+build_app_bundle() {
+    local app=$1 mode=$2 base=$3 binary arch
+    mkdir -p "$app/Contents/MacOS"
+    binary="$app/Contents/MacOS/CodexTeam"
+    if [[ "$mode" == native ]]; then
+        compile_app "$(uname -m)" "$binary"
+    else
+        for arch in arm64 x86_64; do compile_app "$arch" "$base/$arch"; done
+        lipo -create "$base/arm64" "$base/x86_64" -output "$binary"
+    fi
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>CodexTeam</string>
+<key>CFBundleIdentifier</key><string>local.codexteam.mac</string>
+<key>CFBundleName</key><string>Codex Team</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>$build</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CodexTeamVersion</key><string>$version$suffix</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSBonjourServices</key><array><string>_codexteam._tcp</string></array>
+<key>NSLocalNetworkUsageDescription</key><string>在局域网发现和连接已配对的 Mac，交换协作任务和回执。</string>
+</dict></plist>
+PLIST
+    codesign --force --sign - "$app"
+    codesign --verify --strict --all-architectures "$app"
+}
+check_app_archive() {
+    ditto -c -k --norsrc --keepParent "$1" "$2"
+    python3 -I -B Tests/check_app_kit.py "$2" "$version$suffix" "$build" "$3"
+}
+if [[ "${1:-}" == "--test-e2e" ]]; then
+    base="$temp/inbox"
+    runner="$base/unpacked"
+    mkdir -p "$base/tmp" "$base/pair"
+    export TMPDIR="$base/tmp"
+    echo "E2E · 构建、签名并检查通用应用包"
+    build_app_bundle "$base/$app" universal "$base"
+    check_app_archive "$base/$app" "$base/app.zip" "$runner"
+    echo "E2E · 构建并检查通用双端及多人验收包"
+    name="CodexTeam-Pair-$build"
+    build_pair_kit "$base/pair" "$name"
+    # Scripts look up the MCP executable relative to their own location.
+    mkdir "$runner/Tests" "$runner/tmp"
+    cp Tests/*.py Tests/run_pair.sh Tests/run_team.sh "$runner/Tests/"
+    cp history_snapshot.py verify.py verify_upgrade.py verify_pr.py verify_mr.py "$runner/"
+    echo "E2E · 构建规则与本机回环测试"
+    flags+=(-target "$(uname -m)-apple-macos14.0")
+    compile_rule_tests "$runner/rules"
+    chmod 700 "$runner/Tests/wake_fixture.py"
+    compile_wake_test "$runner/wake" -D OFFLINE_WAKE
+    compile_loopback_test "$runner/loopback"
+    python3 -I -B Tests/build_legacy.py "$runner/legacy" "${legacy_flags[@]}"
+    python3 -I -B Tests/run_e2e.py "$runner" "$base/pair/unpacked/$name/CodexTeamPair"
+    exit 0
+fi
 if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--pair-kit" || "${1:-}" == "--test-pair-kit" ]]; then
-    compile_pair_test() {
-        swiftc "${flags[@]}" -target "$1-apple-macos14.0" -D PAIR_ACCEPTANCE Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift Tests/PairAcceptance.swift Tests/TeamAcceptance.swift Tests/AcceptanceReceipt.swift Tests/TeamSession.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift -o "$2"
-    }
     if [[ "$1" == "--test-pair" || "$1" == "--test-team" ]]; then
         if [[ "$1" == "--test-team" && "${2:-}" == field && $# -gt 3 ]]; then
             echo "现场清单只接受一份多人记录目录" >&2
@@ -42,19 +135,10 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
     fi
     if [[ $# -gt 1 ]]; then echo "验收包打包不接受额外参数" >&2; exit 2; fi
     name="CodexTeam-Pair-$build"
-    kit="$temp/inbox/$name"
     mkdir -m 700 "$temp/inbox"
-    mkdir -m 755 "$kit"
-    for arch in arm64 x86_64; do compile_pair_test "$arch" "$temp/inbox/$arch"; done
-    lipo -create "$temp/inbox/arm64" "$temp/inbox/x86_64" -output "$kit/CodexTeamPair"
-    chmod 755 "$kit/CodexTeamPair"
-    codesign --force --sign - "$kit/CodexTeamPair"
-    codesign --verify --strict --all-architectures "$kit/CodexTeamPair"
-    install -m 755 Tests/run_pair.sh "$kit/双机验收.command"
-    install -m 755 Tests/run_team.sh "$kit/多人验收.command"
+    build_pair_kit "$temp/inbox" "$name"
     archive="$temp/inbox/$name.zip"
     unpacked="$temp/inbox/unpacked"
-    python3 -I -B Tests/check_pair_kit.py "$kit" "$archive" "$version$suffix" "$build" "$unpacked"
     if [[ "$1" == "--test-pair-kit" ]]; then
         # Run the actual Finder entry points and keep all local receipts in this build's temp tree.
         (
@@ -108,45 +192,19 @@ if [[ "${1:-}" == "--test-pair" || "${1:-}" == "--test-team" || "${1:-}" == "--p
 fi
 if [[ $# == 0 || "${1:-}" == "--app-kit" || "${1:-}" == "--test-app-kit" ]]; then
     if [[ $# -gt 1 ]]; then echo "应用打包不接受额外参数" >&2; exit 2; fi
-    compile_app() {
-        swiftc "${flags[@]}" -target "$1-apple-macos14.0" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift PRReviewPanel.swift PRAcceptancePanel.swift DevelopmentPanel.swift PlanPanel.swift Team.swift -o "$2"
-    }
     if [[ $# -gt 0 ]]; then
         # Build from scratch. Never package files from an existing installation.
         mkdir -m 700 "$temp/inbox"
         app="$temp/inbox/$app"
     fi
-    mkdir -p "$app/Contents/MacOS"
-    binary="$app/Contents/MacOS/CodexTeam"
     if [[ $# == 0 ]]; then
-        compile_app "$(uname -m)" "$binary"
+        build_app_bundle "$app" native "$temp"
     else
-        for arch in arm64 x86_64; do compile_app "$arch" "$temp/inbox/$arch"; done
-        lipo -create "$temp/inbox/arm64" "$temp/inbox/x86_64" -output "$binary"
-    fi
-    cat > "$app/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>CodexTeam</string>
-<key>CFBundleIdentifier</key><string>local.codexteam.mac</string>
-<key>CFBundleName</key><string>Codex Team</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>$build</string>
-<key>CFBundleShortVersionString</key><string>$version</string>
-<key>CodexTeamVersion</key><string>$version$suffix</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSBonjourServices</key><array><string>_codexteam._tcp</string></array>
-<key>NSLocalNetworkUsageDescription</key><string>在局域网发现和连接已配对的 Mac，交换协作任务和回执。</string>
-</dict></plist>
-PLIST
-    codesign --force --sign - "$app"
-    codesign --verify --strict --all-architectures "$app"
-    if [[ $# -gt 0 ]]; then
+        build_app_bundle "$app" universal "$temp/inbox"
         name="CodexTeam-App-$build.zip"
         archive="$temp/inbox/$name"
-        ditto -c -k --norsrc --keepParent "$app" "$archive"
         unpacked="$temp/inbox/unpacked"
-        python3 -I -B Tests/check_app_kit.py "$archive" "$version$suffix" "$build" "$unpacked"
+        check_app_archive "$app" "$archive" "$unpacked"
         if [[ "$1" == "--test-app-kit" ]]; then
             # Both scripts resolve their executable relative to their own paths.
             mkdir "$unpacked/Tests"
@@ -162,16 +220,16 @@ PLIST
 fi
 flags+=(-target "$(uname -m)-apple-macos14.0")
 if [[ "${1:-}" == "--test-wake" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeLoopback.swift -o "$temp/check"
+    compile_wake_test "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check"
     exit 0
 fi
 if [[ "${1:-}" == "--test" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/WakeTests.swift Tests/DevelopmentTests.swift Tests/TopicInviteTests.swift Tests/ContextTests.swift Tests/HistoryTests.swift Tests/ReconnectTests.swift Tests/TrustedDiscoveryTests.swift Tests/DevSyncTests.swift Tests/DevLifecycleTests.swift Tests/DevInboxTests.swift Tests/InboxComparisonTests.swift Tests/PRReviewTests.swift Tests/AcceptanceReceipt.swift Tests/TeamSession.swift Tests/TeamReceipt.swift Tests/PairReceipt.swift Tests/TeamReceiptTests.swift Tests/PairReceiptTests.swift Tests/main.swift -o "$temp/check"
+    compile_rule_tests "$temp/check"
     "$temp/check"
 fi
 if [[ "${1:-}" == "--test" || "${1:-}" == "--test-restore" || "${1:-}" == "--test-decision-replay" || "${1:-}" == "--test-inbox-sync" || "${1:-}" == "--test-member-inbox" || "${1:-}" == "--test-review-restore" || "${1:-}" == "--test-stored-reviews" || "${1:-}" == "--test-plan-blocks" || "${1:-}" == "--test-plan-restore" || "${1:-}" == "--test-discovery" || "${1:-}" == "--test-pr" || "${1:-}" == "--test-ci-recovery" || "${1:-}" == "--observe-pr-ci" ]]; then
-    swiftc "${flags[@]}" Codex.swift ProjectWake.swift Development.swift SharedEvent.swift HistoryStore.swift Peer.swift Bridge.swift TopicInvite.swift Tests/TestKeyStore.swift -D LOOPBACK_TEST Tests/InviteLoopback.swift Tests/IntakeLoopback.swift Tests/QuotaLoopback.swift Tests/CodeupLoopback.swift Tests/PlanLoopback.swift Tests/SyncLoopback.swift Tests/RestoreLoopback.swift Tests/DecisionLoopback.swift Tests/ReviewRestoreLoopback.swift Tests/StoredReviewLoopback.swift Tests/LifecycleLoopback.swift Tests/GitHubPRLoopback.swift Tests/GitHubCITests.swift Tests/GitHubCIReplay.swift Tests/GitHubCIObservation.swift -o "$temp/check"
+    compile_loopback_test "$temp/check"
     TEAM_BOX="$temp/inbox" "$temp/check" "$@"
     exit 0
 fi

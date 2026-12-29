@@ -1,6 +1,16 @@
 import Foundation
 import CryptoKit
 
+#if OFFLINE_WAKE
+@MainActor final class OfflineWakePreferences {
+    static let shared = OfflineWakePreferences()
+    private var values: [String:String] = [:]
+
+    func string(forKey key: String) -> String? { values[key] }
+    func set(_ value: String, forKey key: String) { values[key] = value }
+}
+#endif
+
 @main @MainActor enum WakeLoopback {
     static func main() async throws {
         guard let folder = ProcessInfo.processInfo.environment["TEAM_BOX"] else { throw Problem("Missing TEAM_BOX") }
@@ -84,6 +94,10 @@ import CryptoKit
                     seq = event.seq
                     phases.append(event.phase)
                     print("Pushed",seq,event.phase)
+#if OFFLINE_WAKE
+                    let acknowledgement = base.appendingPathComponent("wake-progress")
+                    try Data(String(seq).utf8).write(to:acknowledgement,options:.atomic)
+#endif
                     if event.phase == "waiting_approval" { break }
                 }
                 try await Task.sleep(for:.milliseconds(100))
@@ -105,6 +119,11 @@ import CryptoKit
         guard let progress = b.jobs.first?.progress, progress.phase == "waiting_approval",
               try mirror.jobs(in:scope).first?.progress == progress else { throw Problem("Missing live progress") }
         let phases = try await observe.value
+#if OFFLINE_WAKE
+        guard phases == ["developing","testing","waiting_approval"], progress.seq == 3 else {
+            throw Problem("Unexpected offline wake phases")
+        }
+#endif
         guard phases.contains("developing"), phases.contains("testing") else { throw Problem("Missing phase") }
         guard b.sessionURL(job) != nil, b.jobs.first?.state == .claimed,
               try ProjectWake.git(repo,["branch","--show-current"]) == plan.branch,
@@ -118,6 +137,17 @@ import CryptoKit
         precondition(check.terminationStatus == 0)
         do { try await b.approveAndWake(plan,executable:app.path); fatalError("Duplicate wake") }
         catch { print("Duplicate wake refused") }
+#if OFFLINE_WAKE
+        guard b.savedDirectory(job)?.resolvingSymlinksInPath().path == repo.resolvingSymlinksInPath().path,
+              try mirror.jobs(in:scope).first?.state == .claimed,
+              try ProjectWake.git(repo,["rev-parse","HEAD"]) == plan.head,
+              try ProjectWake.git(repo,["status","--porcelain","--untracked-files=all"]) == "M labels.py",
+              try ProjectWake.git(repo,["diff","--cached","--name-only"]).isEmpty else {
+            throw Problem("Offline wake changed unexpected project state or lost the approved job")
+        }
+        print("PASS E2E offline project wake")
+#else
         print("Project wake loopback passed")
+#endif
     }
 }
