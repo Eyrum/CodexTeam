@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import SQLite3
 
 extension InviteLoopback {
     static func checkSync(_ left: any DeviceKeyStore, _ right: any DeviceKeyStore) async throws {
@@ -143,6 +144,40 @@ extension InviteLoopback {
         precondition(b.online && a.online)
         precondition(a.jobs.first { $0.id == second }?.state == .blocked && a.jobs.count == 2)
         precondition(a.jobs.first { $0.id == task } == result)
+        // Corrupt only the disposable receiver. A job in another scope cannot
+        // satisfy a marker, and malformed rows must invalidate the old binding.
+        do {
+            var handle: OpaquePointer?
+            guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("open sync fixture") }
+            defer { sqlite3_close(handle) }
+            func execute(_ sql: String) throws {
+                guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else { throw Problem("sync fixture") }
+            }
+            let scope = topic.scope(key:key)
+            let isolated = try DevJob(request:["repository":repo,"text":"isolated"]).received()
+            try db.saveJob(isolated,in:"other")
+            let missing = isolated.id.uuidString
+            for (table,values) in [
+                ("development_pending","'\(missing)','\(UUID().uuidString)'"),
+                ("development_inbound_conflict","'\(missing)'"),
+                ("development_pending","'\(task.uuidString)','private-invalid'"),
+                ("development_pending","'\(task.uuidString)','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'")
+            ] {
+                b.setIntake(.development,enabled:true,version:b.intakeVersion)
+                try execute("INSERT INTO \(table) VALUES('\(scope)',\(values))")
+                for _ in 0..<2 {
+                    do { try b.bind(topic); throw Problem("invalid sync marker accepted") }
+                    catch HistoryStore.InvalidJob.syncMarker {}
+                    precondition(b.online && b.trustedMode && b.topic == nil && b.jobs.isEmpty && b.intake.isEmpty)
+                    precondition(b.resumeNote.contains("同步记录") && !b.resumeNote.contains("private-invalid"))
+                }
+                try execute("DELETE FROM \(table) WHERE s='\(scope)'")
+                try b.bind(topic)
+                try await wait("clean sync markers") { b.lifecycleBinding != nil && a.lifecycleBinding != nil }
+                precondition(b.jobs.count == 2 && b.intake.isEmpty)
+            }
+            print("PASS sync markers · orphan, scope, malformed revision, stale binding and recovery")
+        }
         // Simulate a crash after the receiver commits but before the sender deletes its outbox entry.
         let scope = topic.scope(key:key)
         let stored = b.jobs.first { $0.id == task }!
