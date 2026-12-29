@@ -399,6 +399,11 @@ import Network
         precondition(!d.trustedMode)
         try await right.save(l)
         try await d.findTrusted()
+        d.discoveryDidStop()
+        d.tick()
+        precondition(d.discoveryStopped && d.trustedMode && d.status.contains("发现已停止"))
+        d.restartDiscovery()
+        precondition(!d.discoveryStopped && d.status.contains("正在寻找"))
         func target(_ address: String, _ host: NWEndpoint.Host) -> NWEndpoint {
             let port = UInt16(address.split(separator: ":").last!)!
             return .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!)
@@ -418,12 +423,17 @@ import Network
         precondition(changed != firstTarget)
         d.updateCandidate(changed)
         precondition(c.online && d.online && !replacementHost.online)
+        let originalBinding = d.bindingID
+        d.discoveryDidStop()
+        precondition(d.discoveryStopped && d.online && d.bindingID == originalBinding && d.topic == topic)
         c.connectionLost("network switch")
         try await wait("new endpoint backoff") { !d.online && d.trustedMode }
         d.updateCandidate(nil)
         try await Task.sleep(for: .seconds(1.3))
         d.tick()
         precondition(!c.online && !d.online && !replacementHost.online)
+        precondition(d.status.contains("发现已停止"))
+        d.restartDiscovery()
         precondition(d.status.contains("正在寻找"))
         d.updateCandidate(changed)
         try await wait("new address and topic recovered") {
@@ -437,6 +447,9 @@ import Network
         d.updateCandidate(changed)
         d.tick()
         precondition(!d.online && !d.trustedMode)
+        d.restartDiscovery()
+        precondition(!d.discoveryStopped && !d.trustedMode)
+        print("PASS discovery restart · initial failure, connected binding, backoff and explicit stop")
         print("Encrypted recovery, migration and endpoint switch passed")
     }
 }

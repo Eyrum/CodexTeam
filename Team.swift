@@ -763,7 +763,7 @@ private struct DeviceTrustPanel: View {
             }
             if peer.online, peer.trustedMode {
                 Label("已使用保存的设备密钥验证对方", systemImage: "checkmark.shield")
-                if peer.remoteInfo?.capabilities.contains("discoveryV1") == true {
+                if !peer.discoveryStopped, peer.remoteInfo?.capabilities.contains("discoveryV1") == true {
                     Text("已启用局域网发现，重连时优先验证新发现的地址。")
                 }
                 if peer.canRetry {
@@ -814,6 +814,11 @@ private struct DeviceTrustPanel: View {
                     Button("加入可信连接") { perform { try await peer.joinTrusted(endpoint) } }
                 }
                 Text(peer.status).foregroundStyle(.secondary)
+            }
+            if peer.discoveryStopped {
+                Label("局域网发现已停止。请检查本地网络权限后重新查找。",systemImage:"exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                Button("重新查找可信设备") { peer.restartDiscovery() }
             }
             Divider()
             Text("每个成员位置仅保存一台可信 Mac。撤销只影响当前位置。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")

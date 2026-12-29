@@ -204,6 +204,8 @@ struct RuntimeInfo: Encodable, Equatable {
     private var link: NWConnection?
     private var retryTarget: NWEndpoint?
     private var discovery: TrustedDiscovery?
+    @Published private(set) var discoveryStopped = false
+    private let discoveryFailure = "局域网发现已停止，请在设备信任中重新查找"
     private var candidateEndpoint: NWEndpoint?
     private var reconnect = Reconnect()
     private var uptime: Double { ProcessInfo.processInfo.systemUptime }
@@ -631,10 +633,27 @@ struct RuntimeInfo: Encodable, Equatable {
         guard discovery == nil, !testing else { return }
         let browser = TrustedDiscovery()
         discovery = browser
-        browser.startBrowsing(key: secret) { [weak self, weak browser] endpoint in
+        browser.startBrowsing(key:secret, stopped:{ [weak self, weak browser] in
+            guard let self, let browser, self.discovery === browser else { return }
+            self.discoveryDidStop()
+        }) { [weak self, weak browser] endpoint in
             guard let self, let browser, self.discovery === browser else { return }
             self.updateCandidate(endpoint)
         }
+    }
+
+    func discoveryDidStop() {
+        guard trustedMode, listener == nil else { return }
+        stopDiscovery()
+        discoveryStopped = true
+        if link == nil && retryTarget == nil { status = discoveryFailure }
+    }
+
+    func restartDiscovery() {
+        guard discoveryStopped, trustedMode, listener == nil, discovery == nil else { return }
+        discoveryStopped = false
+        if link == nil && retryTarget == nil { status = "正在寻找可信设备…" }
+        browseTrusted()
     }
 
     func updateCandidate(_ endpoint: NWEndpoint?) {
@@ -646,6 +665,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     private func stopDiscovery() {
+        discoveryStopped = false
         let previous = discovery
         discovery = nil
         candidateEndpoint = nil
@@ -971,6 +991,10 @@ struct RuntimeInfo: Encodable, Equatable {
 
     func tick() {
         if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
+        if discoveryStopped, link == nil, retryTarget == nil {
+            if status != discoveryFailure { status = discoveryFailure }
+            return
+        }
         if trustedMode, link == nil, listener == nil, reconnect.state == .backoff {
             guard let target = candidateEndpoint ?? retryTarget else {
                 if status != "正在寻找可信设备…" { status = "正在寻找可信设备…" }
