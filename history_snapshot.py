@@ -216,13 +216,14 @@ def check_review(job):
     require(repaired == (original is not None) and current == expected)
 
 
-def check_jobs(db):
-    def unique_fields(pairs):
-        item = dict(pairs)
-        if len(item) != len(pairs):
-            raise ValueError("重复字段")
-        return item
+def unique_fields(pairs):
+    item = dict(pairs)
+    if len(item) != len(pairs):
+        raise ValueError("重复字段")
+    return item
 
+
+def check_jobs(db):
     for task, raw in db.execute("SELECT i,j FROM development"):
         try:
             job = json.loads(raw, object_pairs_hook=unique_fields)
@@ -394,8 +395,18 @@ def verify(directory):
         raise ValueError("备份含有数据库日志或共享内存文件，请重新备份")
     if manifest.stat().st_size > 4096:
         raise ValueError("备份清单异常")
-    metadata = json.loads(manifest.read_text(encoding="utf-8"))
-    if not isinstance(metadata, dict) or metadata.get("sha256") != digest(data):
+    try:
+        metadata = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("备份清单格式无效或字段重复") from None
+    # Python equality alone would accept true and 1.0 as the integer 1.
+    if (not isinstance(metadata, dict)
+            or type(metadata.get("format")) is not int
+            or type(metadata.get("schema")) is not int
+            or not isinstance(metadata.get("counts"), dict)
+            or any(type(count) is not int for count in metadata["counts"].values())):
+        raise ValueError("备份清单版本和计数必须为整数")
+    if metadata.get("sha256") != digest(data):
         raise ValueError("历史库与备份清单的 SHA-256 不一致")
     if metadata != describe(data):
         raise ValueError("备份清单与历史库不一致")
