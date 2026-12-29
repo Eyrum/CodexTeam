@@ -162,6 +162,31 @@ struct RuntimeInfo: Encodable, Equatable {
         inboundConflicts.contains(id) || rejectedSync.contains(id) || replaying.contains(id)
     }
 
+    // Local diagnostics only. Incoming conflicts and outgoing receipts are
+    // independent even when the inbox shows a single conflict row.
+    func syncDiagnosis(for job: DevJob) -> String? {
+        let id = job.id
+        var notes = [String]()
+        if inboundConflicts.contains(id) {
+            notes.append("接收冲突：本机无法合并对端记录，请核对双方原单和历史版本。")
+        }
+        if rejectedSync.contains(id) {
+            notes.append("发送冲突：对端未接受本机版本。请先确认对端有对应原单，再核对状态。")
+        } else if pendingSync[id] != nil {
+            if !supportsSync || !supports(job) || (!job.incoming && !supportsLifecycle) {
+                notes.append("本机有待发记录，当前连接不支持此单的补发。请核对可信连接和双方版本。")
+            } else if remoteBinding == nil {
+                notes.append("本机有待发记录，正在等待对端绑定同一主题。")
+            } else {
+                notes.append("本机版本待对端确认。")
+            }
+        }
+        if replaying.contains(id) && !inboundConflicts.contains(id) && !rejectedSync.contains(id) {
+            notes.append("收到回执前暂停更新此单。")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator:"\n")
+    }
+
     private func checkEdits(_ id: UUID) throws {
         if syncConflicts.contains(id) { throw Problem("开发单同步冲突，请保留双方记录并核对原单") }
         if replaying.contains(id) { throw Problem("正在补发已保存的记录，请等待对端确认后再更新") }

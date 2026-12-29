@@ -556,10 +556,9 @@ struct DevelopmentPanel: View {
                                     .font(.callout).foregroundStyle(attention == .conflict ? Color.orange : Color.accentColor)
                             }
                             Text(verbatim:job.text).fixedSize(horizontal:false,vertical:true)
-                            if item.sync == .pending {
-                                Text(item.replaying
-                                     ? "正在补发已保存的记录。对端确认前暂停更新此单。"
-                                     : "已保存到本机，等待对端确认。").foregroundStyle(.secondary)
+                            if item.sync != nil, let diagnosis = peer.syncDiagnosis(for:job) {
+                                Text(verbatim:diagnosis).font(.callout).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal:false,vertical:true)
                             }
                             if item.execution == .needsReview && !job.incoming {
                                 Text("已恢复记录。最近进度不能证明对端仍在执行。").font(.callout)
