@@ -1,0 +1,167 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+import history_snapshot as snapshot
+import rollback_diff
+
+
+class RollbackDiffTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.source = self.root / "private.sqlite"
+        self.db = sqlite3.connect(self.source)
+        self.addCleanup(self.db.close)
+        self.db.execute("PRAGMA user_version=1")
+        for name, columns in snapshot.TABLES.items():
+            self.db.execute(f"CREATE TABLE {name} ({','.join(columns)})")
+        self.db.execute("CREATE TABLE development_inbound_conflict(s,i)")
+        self.job = dict(taskId="private-id", state="claimed", text="private-text",
+                        progress=dict(seq=1, phase="testing", message="private-summary", updatedAt=1))
+        self.db.execute("INSERT INTO development VALUES('private-scope','private-id',?)", (json.dumps(self.job),))
+        self.before = self.save("before")
+
+    def save(self, name):
+        self.db.commit()
+        path = self.root / name
+        snapshot.backup(self.source, path)
+        return path
+
+    def report(self, after, code):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(rollback_diff.main([str(self.before), str(after)]), code)
+        result = out.getvalue() + err.getvalue()
+        self.assertNotIn("private", result)
+        self.assertNotIn(str(self.root), result)
+        return result
+
+    def test_key_order_and_read_only(self):
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.job, sort_keys=True),))
+        after = self.save("after")
+        files = list(self.before.iterdir()) + list(after.iterdir())
+        stamps = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
+        self.assertIn("记录一致", self.report(after, 0))
+        self.assertEqual(stamps, [(path.read_bytes(), path.stat().st_mtime_ns) for path in files])
+
+    def test_changes_count_once_without_disclosing_content(self):
+        self.job["progress"]["seq"] = 2
+        self.job["questions"] = [dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="private-question")]
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
+        self.db.execute("INSERT INTO development_pending VALUES('private-scope','private-id','private-version')")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope','private-id')")
+        result = self.report(self.save("after"), 1)
+        for label in ("原单", "进度", "问答", "待发版本", "接收冲突"):
+            self.assertIn(label + "变化 1 单", result)
+
+    def test_unchanged_outstanding_receipts_still_require_review(self):
+        self.db.execute("INSERT INTO development_pending VALUES('private-scope','private-id','private-version')")
+        self.before = self.save("pending")
+        result = self.report(self.save("pending-again"), 1)
+        self.assertIn("原单变化 0 单", result)
+        self.assertIn("升级前待发 1 单", result)
+        self.assertIn("升级后待发 1 单", result)
+        self.assertNotIn("记录一致", result)
+
+    def test_conflict_and_pending_overlap_counted_once(self):
+        self.db.execute("INSERT INTO development_pending VALUES('private-scope','private-id','private-version')")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope','private-id')")
+        self.before = self.save("both")
+        result = self.report(self.save("both-again"), 1)
+        self.assertEqual(result.count("接收冲突 1 单 · 重叠 1 单 · 合计 1 单"), 2)
+        self.db.execute("DELETE FROM development_pending")
+        self.before = self.save("conflict")
+        self.assertIn("升级后待发 0 单 · 接收冲突 1 单", self.report(self.save("conflict-again"), 1))
+
+    def test_confirmed_event_content_and_scope_changes(self):
+        self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',0)")
+        self.before = self.save("original-events")
+        self.db.execute("UPDATE e SET j='private-replacement'")
+        self.assertIn("存储内容或确认标记变化 1 条", self.report(self.save("edited"), 1))
+        self.db.execute("UPDATE e SET s='private-other'")
+        self.assertIn("共享事件新增 1 条 · 缺少 1 条", self.report(self.save("moved"), 1))
+
+    def test_duplicate_event_or_invalid_flag_blocks_comparison(self):
+        self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',2)")
+        self.report(self.save("bad-flag"), 2)
+        self.db.execute("UPDATE e SET p=0")
+        self.db.execute("INSERT INTO e SELECT * FROM e")
+        self.report(self.save("duplicate"), 2)
+
+    def test_unconfirmed_events_require_review_even_without_job_changes(self):
+        self.db.execute("INSERT INTO e VALUES('private-scope','private-event','private-content',1)")
+        pending = self.save("pending")
+        self.assertIn("未确认共享事件 · 升级前 0 条 · 升级后 1 条", self.report(pending, 1))
+        self.before = pending
+        self.assertIn("升级前 1 条 · 升级后 1 条", self.report(self.save("same"), 1))
+        self.db.execute("UPDATE e SET p=0")
+        confirmed = self.save("confirmed")
+        self.assertIn("升级前 1 条 · 升级后 0 条", self.report(confirmed, 1))
+        self.before = confirmed
+        self.assertNotIn("未确认共享事件", self.report(self.save("same-confirmed"), 0))
+
+    def test_plan_and_member_reassignment_without_job_change(self):
+        self.job.update(incoming=False)
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
+        self.db.execute("INSERT INTO dev_plan VALUES('private-plan',?)", (json.dumps(dict(id="private-plan")),))
+        self.db.execute("INSERT INTO dev_child VALUES('private-plan',1,'private-scope','private-id')")
+        self.before = self.save("assigned")
+        self.assertIn("记录一致", self.report(self.save("unchanged"), 0))
+        self.db.execute("UPDATE dev_plan SET j=?", (json.dumps(dict(id="private-plan", title="private-title")),))
+        self.db.execute("UPDATE dev_child SET member=2")
+        result = self.report(self.save("reassigned"), 1)
+        self.assertIn("原单变化 0 单", result)
+        for label in ("分工", "父任务"):
+            self.assertIn(label + "新增 0 条 · 缺少 0 条 · 变化 1 条", result)
+
+    def test_missing_handoff_without_job_change(self):
+        self.job.update(incoming=False, state="blocked", closed=True)
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
+        self.db.execute("INSERT INTO development VALUES('other','next',?)",
+                        (json.dumps(dict(taskId="next", incoming=False)),))
+        self.db.execute("INSERT INTO dev_plan VALUES('work',?)", (json.dumps(dict(id="work")),))
+        self.db.execute("INSERT INTO dev_child VALUES('work',1,'private-scope','private-id')")
+        self.db.execute("INSERT INTO dev_child VALUES('work',2,'other','next')")
+        self.db.execute("INSERT INTO dev_handoff VALUES('private-id','next')")
+        self.before = self.save("handed-off")
+        self.db.execute("DELETE FROM dev_handoff")
+        self.assertIn("交接新增 0 条 · 缺少 1 条", self.report(self.save("lost"), 1))
+
+    def test_legacy_plan_tables_unknown(self):
+        for name in set(snapshot.TABLES) - snapshot.BUILD_15_TABLES:
+            self.db.execute(f"DROP TABLE {name}")
+        self.db.execute("DROP TABLE development_inbound_conflict")
+        self.assertIn("旧库未记录分工与交接", self.report(self.save("legacy"), 1))
+
+    def test_same_id_different_scope(self):
+        self.db.execute("UPDATE development SET s='another'")
+        self.assertIn("新增 1 单 · 缺少 1 单", self.report(self.save("after"), 1))
+
+    def test_empty_backups_do_not_confirm_recovery(self):
+        self.db.execute("DELETE FROM development")
+        self.before = self.save("empty-before")
+        self.assertIn("没有开发单", self.report(self.save("empty-after"), 1))
+
+    def test_unknown_conflict_is_not_a_confirmed_change(self):
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope','private-id')")
+        after = self.save("with-conflict")
+        self.db.execute("DROP TABLE development_inbound_conflict")
+        self.before = self.save("legacy")
+        result = self.report(after, 1)
+        self.assertIn("原单变化 0 单", result)
+        self.assertIn("无法完整比较", result)
+
+    def test_legacy_conflicts_unknown(self):
+        self.db.execute("DROP TABLE development_inbound_conflict")
+        self.assertIn("无法完整比较", self.report(self.save("old"), 1))
+
+    def test_same_or_corrupt_backup(self):
+        self.report(self.before, 2)
+        after = self.save("private-after")
+        (after / snapshot.MANIFEST).write_text("private-invalid")
+        self.report(after, 2)
