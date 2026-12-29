@@ -38,17 +38,54 @@ def check_version(info, version, build):
         "CFBundleVersion": build,
         "CodexTeamVersion": version,
         "LSMinimumSystemVersion": "14.0",
+        "NSBonjourServices": ["_codexteam._tcp"],
     }
+    if not isinstance(info, dict):
+        raise ValueError("应用信息格式异常")
+    description = info.get("NSLocalNetworkUsageDescription")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("应用缺少局域网权限说明 · NSLocalNetworkUsageDescription")
     for key, value in expected.items():
         if info.get(key) != value:
             raise ValueError("应用信息不匹配 · " + key)
 
 
+def check_extraction(package, destination):
+    # Verify the actual ditto output before reading metadata or invoking tools.
+    # Walk only known directories, without following links.
+    remaining = FILES | DIRECTORIES
+    folders = [destination]
+    while folders:
+        folder = folders.pop()
+        for path in folder.iterdir():
+            mode = path.lstat().st_mode
+            name = path.relative_to(destination).as_posix()
+            if stat.S_ISDIR(mode):
+                name += "/"
+                folders.append(path)
+            elif not stat.S_ISREG(mode):
+                raise ValueError("解压后出现非普通文件")
+            if name not in remaining:
+                raise ValueError("解压后存在多余文件或类型不符")
+            remaining.remove(name)
+    if remaining:
+        raise ValueError("解压后缺少应用文件")
+    for name in sorted(FILES):
+        with package.open(name) as archived, (destination / name).open("rb") as extracted:
+            while True:
+                chunk = archived.read(128 * 1024)
+                if extracted.read(128 * 1024) != chunk:
+                    raise ValueError("解压后文件内容与 ZIP 不符")
+                if not chunk:
+                    break
+
+
 def check_archive(archive, version, build, destination):
     with zipfile.ZipFile(archive) as package:
         check_entries(package.infolist())
-    destination.mkdir(mode=0o700)
-    subprocess.run(["ditto", "-x", "-k", archive, destination], check=True)
+        destination.mkdir(mode=0o700)
+        subprocess.run(["ditto", "-x", "-k", archive, destination], check=True)
+        check_extraction(package, destination)
     binary = destination / BINARY
     if not os.access(binary, os.X_OK):
         raise ValueError("应用缺少执行权限")
@@ -61,7 +98,7 @@ def check_archive(archive, version, build, destination):
         capture_output=True, text=True)
     if signature.returncode:
         raise ValueError("应用签名校验失败 · " + signature.stderr.strip())
-    print(f"PASS app kit · {version} ({build}) · arm64 x86_64 · 解压后文件、版本及签名通过", flush=True)
+    print(f"PASS app kit · {version} ({build}) · arm64 x86_64 · 解压文件与 ZIP 一致，版本、局域网声明及签名通过", flush=True)
 
 
 if __name__ == "__main__":

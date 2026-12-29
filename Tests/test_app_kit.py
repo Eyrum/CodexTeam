@@ -15,7 +15,8 @@ VERSION = "0.9.0-alpha.20"
 BUILD = "52"
 INFO = dict(CFBundleIdentifier="local.codexteam.mac", CFBundlePackageType="APPL",
             CFBundleExecutable="CodexTeam", CFBundleShortVersionString="0.9.0",
-            CFBundleVersion=BUILD, CodexTeamVersion=VERSION, LSMinimumSystemVersion="14.0")
+            CFBundleVersion=BUILD, CodexTeamVersion=VERSION, LSMinimumSystemVersion="14.0",
+            NSBonjourServices=["_codexteam._tcp"], NSLocalNetworkUsageDescription="查找可信设备")
 
 
 def entry(name, kind=None):
@@ -40,11 +41,54 @@ class AppKitTests(unittest.TestCase):
 
     def test_bundle_fields(self):
         kit.check_version(INFO, VERSION, BUILD)
-        for key in INFO:
+        for key in INFO.keys() - {"NSLocalNetworkUsageDescription"}:
             with self.subTest(field=key), self.assertRaisesRegex(ValueError, key):
                 kit.check_version(dict(INFO, **{key: "different"}), VERSION, BUILD)
         with self.assertRaisesRegex(ValueError, "CodexTeamVersion"):
             kit.check_version(INFO, "0.9.0-alpha.19", BUILD)
+
+    def test_discovery_declarations(self):
+        for key, values in [
+            ("NSBonjourServices", [None, [], "_codexteam._tcp", ["_codexteam._tcp", "_other._tcp"]]),
+            ("NSLocalNetworkUsageDescription", [None, False, "", "  \n", ["description"]]),
+        ]:
+            for value in values:
+                info = INFO.copy()
+                if value is None:
+                    del info[key]
+                else:
+                    info[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    kit.check_version(info, VERSION, BUILD)
+
+    def test_extracted_tree_matches_archive(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "output"
+            data = b"x" * (128 * 1024) + b"y"
+            with ZipFile(Path(root) / "mock.zip", "w") as package:
+                for name in kit.FILES:
+                    path = folder / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    package.writestr(name, data)
+                kit.check_extraction(package, folder)
+                binary = folder / kit.BINARY
+                for changed in [data[:-1], data + b"z", data[:-1] + b"z"]:
+                    binary.write_bytes(changed)
+                    with self.assertRaisesRegex(ValueError, "内容"):
+                        kit.check_extraction(package, folder)
+                binary.unlink()
+                with self.assertRaisesRegex(ValueError, "缺少"):
+                    kit.check_extraction(package, folder)
+                binary.symlink_to(folder / kit.PLIST)
+                with self.assertRaisesRegex(ValueError, "非普通"):
+                    kit.check_extraction(package, folder)
+                binary.unlink()
+                binary.write_bytes(data)
+                (folder / "private-name").touch()
+                with self.assertRaisesRegex(ValueError, "多余") as error:
+                    kit.check_extraction(package, folder)
+                self.assertNotIn("private-name", str(error.exception))
 
     def test_reject_unexpected_files_before_unpack(self):
         with tempfile.TemporaryDirectory() as root:
