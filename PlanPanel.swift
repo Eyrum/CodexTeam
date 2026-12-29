@@ -298,6 +298,21 @@ import UniformTypeIdentifiers
     }
 }
 
+private struct RevealReplies: View {
+    let title: String
+    let files: [URL]
+
+    var body: some View {
+        if !files.isEmpty {
+            Button(title) {
+                let scoped = files.filter { $0.startAccessingSecurityScopedResource() }
+                defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+                NSWorkspace.shared.activateFileViewerSelecting(files)
+            }.controlSize(.small)
+        }
+    }
+}
+
 private struct BatchExportPanel: View {
     let members: [Peer]
     @Environment(\.dismiss) private var dismiss
@@ -357,6 +372,7 @@ private struct BatchExportPanel: View {
                 } else if let report {
                     Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
                         .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
+                    RevealReplies(title:"在访达中显示非本批清单",files:report.foreignFiles)
                 } else {
                     Label("已保存 \(results.count) 份 A 端清单",systemImage:"checkmark.circle").font(.headline)
                 }
@@ -465,6 +481,7 @@ private struct BatchResultRow: View {
                     Label(entry.message,systemImage:entry.matched ? "checkmark.circle" : "exclamationmark.triangle")
                         .foregroundStyle(entry.matched ? Color.green : .orange)
                         .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                    RevealReplies(title:"在访达中显示待核对的 B 端清单",files:entry.filesToInspect)
                 }
                 HStack {
                     Text(verbatim:output.round.uuidString).font(.callout.monospaced()).textSelection(.enabled)
