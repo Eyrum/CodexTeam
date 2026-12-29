@@ -336,6 +336,38 @@ class TestCodeup(unittest.TestCase):
                     self.assertEqual(mr.main(argv), 1)
             prompt.assert_not_called()
 
+    def test_ambiguous_arguments_fail_privately_before_prompt(self):
+        cases = [self.argv + ["--unknown=private-value"], self.argv + ["--checks-in", "private-value"],
+                 self.argv + ["--target-id", "private-value"], self.argv[:-1]]
+        for original, replacement in [
+            ("--organization", "--organ"), ("--task", "--tas"),
+            ("42", "4_2"), ("73", "+73"), ("73", "073"), ("42", "４２"),
+            (self.task, self.task.replace("-", "")), (self.task, "{" + self.task + "}"),
+            (self.task, "urn:uuid:" + self.task), (self.task, self.task.replace("-", "--")),
+        ]:
+            argv = self.argv.copy()
+            argv[argv.index(original)] = replacement
+            cases.append(argv)
+        with patch("verify_mr.getpass.getpass") as prompt, patch("verify_mr.read_json") as read:
+            for argv in cases:
+                with self.subTest(argv=argv), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(mr.main(argv), 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("MR 未通过核对", err.getvalue())
+                    for value in ("private-value", self.task, self.url, "user01", "feature/ui"):
+                        self.assertNotIn(value, err.getvalue())
+            prompt.assert_not_called()
+            read.assert_not_called()
+
+    def test_help_and_complete_options(self):
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as result:
+            mr.main(["--help"])
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn("--source-id", out.getvalue())
+        args = mr.arguments([key + "=" + value for key, value in zip(self.argv[::2], self.argv[1::2])])
+        self.assertEqual((args.source_id, args.target_id, args.task), (42, 73, self.task.lower()))
+
     def test_repeated_options_rejected_before_prompt(self):
         argv = self.argv + ["--base-sha", "c"*40, "--checks-in", "target"]
         repeated = [[key, value] for key, value in zip(argv[::2], argv[1::2])]
