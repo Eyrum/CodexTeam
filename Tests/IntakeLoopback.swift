@@ -67,13 +67,21 @@ extension InviteLoopback {
             }
             return id
         }
+        let receiptBinding = a.bindingID
         let review = try pending("review"), task = try pending("delegate")
+        let listed = try a.pendingReceipts(for:receiptBinding)
+        precondition(listed.map(\.id) == [task,review] && listed.map(\.kind) == ["delegate","review"])
+        precondition((try? a.pendingReceipts(for:UUID())) == nil)
+        let incomingReceipts = try b.pendingReceipts(for:b.bindingID)
+        precondition(incomingReceipts.isEmpty && b.intake.isEmpty)
         let orderID = UUID()
         let order = #"{"taskId":"\#(orderID.uuidString)","repository":"demo/project","text":"manual"}"#
         set(.review)
         try await send("review","allowed review",ok:true)
         try await send("recover",reference:review,ok:true,contains:"评审已发布")
         try await send("recover",reference:task,ok:false)
+        let remainingReceipts = try a.pendingReceipts(for:receiptBinding)
+        precondition(remainingReceipts.map(\.id) == [task])
         try await send("ask",ok:false,contains:"未开启文本任务")
         try await send("dev_submit",order,ok:false,contains:"未开启新开发单")
         precondition(b.jobs.isEmpty)
@@ -91,6 +99,8 @@ extension InviteLoopback {
         try await send("review","blocked review",ok:false,contains:"未开启共享评审")
         try await send("delegate",ok:false,contains:"次数已用完")
         try await send("recover",reference:task,ok:true,contains:"receipt")
+        let confirmed = try a.pendingReceipts(for:receiptBinding)
+        precondition(!confirmed.contains { $0.id == task || $0.id == review })
         set(.text,false)
         set(.development)
         try await send("delegate",ok:false,contains:"未开启文本任务")
@@ -146,6 +156,10 @@ extension InviteLoopback {
         try a.bind(nil)
         try b.bind(nil)
         try await bind(topic)
+        precondition((try? a.pendingReceipts(for:receiptBinding)) == nil)
+        let restoredReceipts = try a.pendingReceipts(for:a.bindingID)
+        precondition(restoredReceipts.contains { $0.id == refused })
+        print("PASS receipt list · scoped pending IDs, denied recovery, confirmed results and stale binding")
         precondition(b.jobs.map(\.id) == [orderID] && b.history.contains { $0.contains("allowed review") })
         precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"beta",reason:.unbound))
         set(.review)

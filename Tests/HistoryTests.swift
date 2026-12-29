@@ -20,7 +20,14 @@ func testHistoryStore() throws {
     let c = event("3", "完成")
     do {
         let db = try HistoryStore(url: url)
+        let receiptIDs = (0..<31).map { _ in UUID().uuidString }
+        for id in receiptIDs {
+            try db.put(SharedEvent(id:id,kind:"ask",text:"private",parent:nil),in:"receipts",pending:true)
+        }
+        try check(db.pendingReceipts(in:"receipts").map(\.id) == Array(receiptIDs.reversed()), "未确认列表被截断")
+        try check(db.pendingReceipts(in:s).isEmpty, "其他主题混入未确认列表")
         try check(db.put(a, in: s, pending: true), "首次写入")
+        try check((try? db.pendingReceipts(in:s)) == nil, "无效编号不应允许取回")
         try check(db.get("1", in: s) == nil, "未确认的事件不可引用")
         try check(db.recent(in: s, limit: 10, pending: true) == [a], "pending")
         try check(db.recent(in: s, limit: 10, pending: false).isEmpty, "未确认泄漏")

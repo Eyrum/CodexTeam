@@ -509,6 +509,12 @@ struct RuntimeInfo: Encodable, Equatable {
         }
     }
 
+    func pendingReceipts(for binding: UUID) throws -> [HistoryStore.PendingReceipt] {
+        guard member == 1, online, bindingID == binding, topic != nil,
+              supportsHistory, let db, let scope else { throw Problem("绑定已变化，请重新查看未确认回执") }
+        return try db.pendingReceipts(in:scope)
+    }
+
     private func localHistory(_ msg: Packet) throws -> String {
         guard let db, let scope else { throw Problem("未绑定主题") }
         return try db.context(in: scope, parent: msg.parentTaskId, review: msg.reviewId)

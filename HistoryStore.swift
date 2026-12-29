@@ -472,6 +472,23 @@ final class HistoryStore {
         try run("SELECT j FROM e WHERE s=? AND i=? AND p=0", [scope,id]).first
     }
 
+    struct PendingReceipt: Decodable, Identifiable, Equatable {
+        let id: String
+        let kind: String
+    }
+
+    func pendingReceipts(in scope: String) throws -> [PendingReceipt] {
+        // Do not load the request bodies into the picker or truncate at the history preview.
+        let receipts = try rows("""
+            SELECT json_object('id',CASE WHEN json_extract(j,'$.id')=i THEN i END,
+                               'kind',json_extract(j,'$.kind')) FROM e
+            WHERE s=? AND p=1 ORDER BY rowid DESC
+            """, [scope], PendingReceipt.self)
+        guard receipts.allSatisfy({ UUID(uuidString:$0.id)?.uuidString == $0.id &&
+            ["ask","delegate","review"].contains($0.kind) }) else { throw err }
+        return receipts
+    }
+
     func recent(in scope: String, limit: Int, pending: Bool) throws -> [SharedEvent] {
         try run("SELECT j FROM e WHERE s=? AND p=? ORDER BY rowid DESC LIMIT ?",
                 [scope, pending ? "1":"0", String(max(0,limit))]).reversed()
