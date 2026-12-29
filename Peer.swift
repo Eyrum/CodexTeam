@@ -1177,6 +1177,12 @@ struct RuntimeInfo: Encodable, Equatable {
 }
 
 extension Peer {
+    func recoveryOverview(for binding: UUID) -> RecoveryOverview? {
+        guard binding == bindingID, online, supportsSync, topic != nil, !waitingForTopic,
+              !invites.pending else { return nil }
+        return RecoveryOverview(inbox)
+    }
+
     var inbox: [DevInboxItem] {
         let running = runningJob
         let conflicts = syncConflicts

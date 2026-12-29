@@ -50,6 +50,13 @@ func testDevInbox() throws {
         precondition(row.matchesSearch("ORG/pro") && row.matchesSearch("  "))
         precondition(!row.matchesSearch("private fixture"))
     }
+    let recovered = RecoveryOverview([item(closed,.conflict)])
+    precondition(recovered.rows.count == 1 && recovered.closed == 1 && recovered.sync == 1 && recovered.attention == 1)
+    precondition(recovered.rows.first?.sequence == review.progress?.seq && review.progress?.seq == 1)
+    let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"private question")
+    let openRound = RecoveryOverview([item(question)])
+    precondition(openRound.rows.first?.questions == 1 && openRound.rows.first?.answers == 0)
+    print("PASS recovery overview · overlapping counts, progress and open questions")
     let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
         (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
     ]
