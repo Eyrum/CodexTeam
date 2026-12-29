@@ -739,11 +739,7 @@ struct RuntimeInfo: Encodable, Equatable {
         db = nil
         scope = nil
         history.removeAll()
-        if let retryAt {
-            status = "约 \(Int(ceil(retryAt - now))) 秒后重连"
-        } else {
-            status = message
-        }
+        status = reconnect.waitingStatus(now:now,hasTarget:candidateEndpoint != nil || retryTarget != nil) ?? message
         let waiting = pending
         pending.removeAll()
         for cb in waiting.values { cb(false, "连接中断，执行结果未知") }
@@ -972,14 +968,12 @@ struct RuntimeInfo: Encodable, Equatable {
     func tick() {
         if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
         if trustedMode, link == nil, listener == nil, reconnect.state == .backoff {
-            guard let target = candidateEndpoint ?? retryTarget else {
-                if status != "正在寻找可信设备…" { status = "正在寻找可信设备…" }
-                return
-            }
-            if reconnect.handle(.timer(reconnect.attempt), now: uptime).connect != nil {
-                connect(NWConnection(to: target, using: .tcp), host: false)
-            } else if status == "正在寻找可信设备…" {
-                status = "已发现候选设备，等待重试"
+            let now = uptime
+            let target = candidateEndpoint ?? retryTarget
+            if let target, reconnect.handle(.timer(reconnect.attempt), now:now).connect != nil {
+                connect(NWConnection(to:target,using:.tcp),host:false)
+            } else if let waiting = reconnect.waitingStatus(now:now,hasTarget:target != nil), status != waiting {
+                status = waiting
             }
         }
         guard online else { return }

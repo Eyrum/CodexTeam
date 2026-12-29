@@ -54,6 +54,15 @@ public struct Reconnect {
         return (nil, deadline)
     }
 
+    // Read the same deadline as the timer without advancing the retry policy.
+    func waitingStatus(now: Double, hasTarget: Bool) -> String? {
+        guard state == .backoff, let deadline, now.isFinite, now >= lastTime else { return nil }
+        guard hasTarget else { return "正在寻找可信设备…" }
+        guard deadline > now else { return nil }
+        let seconds = Int(min(60, deadline - now).rounded(.up))
+        return "约 \(seconds) 秒后重连"
+    }
+
     private mutating func begin() -> (UInt64?, Double?) {
         attempt += 1
         state = .connecting
