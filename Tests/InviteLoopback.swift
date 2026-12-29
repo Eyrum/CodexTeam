@@ -338,14 +338,33 @@ import Network
             try db.put(note, in:topic.scope(key:oldKey), pending:false)
             try db.saveJob(job,in:topic.scope(key:l))
         }
-        try c.confirmImport(oldInvite)
+        try await wait("import ready") { c.importTarget != nil && d.importTarget != nil }
+        let originalC = c.importTarget!, originalD = d.importTarget!
+        try c.confirmImport(oldInvite,for:originalC)
+        try await wait("pending import before rebind") { d.hasRemoteImport }
+        try d.bind(topic)
+        precondition(!d.hasRemoteImport && d.importTarget == nil)
+        try await wait("rebound import ready") {
+            c.importTarget != nil && c.importTarget != originalC && d.importTarget != nil
+        }
+        for (peer,stale) in [(c,originalC),(d,originalD)] {
+            precondition((try? peer.confirmImport(oldInvite,for:stale)) == nil)
+            precondition(peer.importNote.contains("重新确认") && peer.intake.isEmpty)
+        }
+        try d.confirmImport(oldInvite,for:d.importTarget!)
+        try await wait("fresh consent only") { c.hasRemoteImport }
+        precondition(!c.history.contains { $0.contains(note.text) })
+        try c.bind(topic)
+        try await wait("reset migration") { c.importTarget != nil && d.importTarget != nil && !d.hasRemoteImport }
+        print("PASS import consent · same-topic rebind invalidates local and remote confirmation")
+        try c.confirmImport(oldInvite,for:c.importTarget!)
         try await wait("first consent") { d.hasRemoteImport }
         precondition(!d.history.contains { $0.contains(note.text) })
-        try d.confirmImport("127.0.0.1:12345#" + Data(repeating: 58, count:32).base64EncodedString())
+        try d.confirmImport("127.0.0.1:12345#" + Data(repeating: 58, count:32).base64EncodedString(),for:d.importTarget!)
         try await wait("mismatch") { c.importNote.contains("不匹配") && d.importNote.contains("不匹配") }
         precondition(!c.history.contains { $0.contains(note.text) })
-        try c.confirmImport(oldInvite)
-        try d.confirmImport(oldInvite)
+        try c.confirmImport(oldInvite,for:c.importTarget!)
+        try d.confirmImport(oldInvite,for:d.importTarget!)
         try await wait("verified import") {
             [c,d].allSatisfy { $0.history.contains { $0.contains(note.text) } }
         }
