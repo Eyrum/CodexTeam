@@ -389,6 +389,55 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
 
+    def test_clarification_pairing_and_progress(self):
+        question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="范围")
+        reply = dict(questionId=question["questionId"].upper(), text="汉" * 200)
+        help_request = dict(questionId="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", kind="help", text="协助")
+        advice = dict(help_request, kind="advice", text="核对原单")
+        declined = dict(help_request, kind="declined", text="本次暂不协助")
+        job = dict(state="claimed", questions=[question, help_request], answers=[reply],
+                   progress=dict(answeredThrough=question["questionId"]))
+        snapshot.check_clarifications(dict(state="claimed", questions=[question]))
+        snapshot.check_clarifications(job)
+        for answer in (advice, declined):
+            snapshot.check_clarifications(dict(job, state="cancelled", answers=[reply, answer]))
+        for change in (
+            dict(state="approved"), dict(questions=[]), dict(answers=[]), dict(answers=None),
+            dict(questions=[question, reply]), dict(answers=[advice, reply]),
+            dict(answers=[reply, dict(declined, text="private")]),
+            dict(answers=[reply, dict(advice, kind=None)]),
+            dict(answers=[dict(reply, kind="advice")]), dict(answers=[dict(reply, text="汉" * 201)]),
+            dict(questions=[question, dict(help_request, text="a\nb")]),
+            dict(progress=dict(answeredThrough=help_request["questionId"])),
+            dict(progress=dict(answeredThrough=123)), dict(answers=[None]),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "澄清"):
+                snapshot.check_clarifications(dict(job, **change))
+
+    def test_unpaired_help_blocks_backup_and_restore(self):
+        question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="private", kind="help")
+        job = dict(taskId="task", state="completed", questions=[question],
+                   answers=[dict(question, kind="advice")])
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        job["answers"][0].pop("kind")
+        with closing(sqlite3.connect(sealed)) as db:
+            for connection in (self.db, db):
+                connection.execute("UPDATE development SET j=?", (json.dumps(job),))
+                connection.commit()
+        saved["sha256"] = snapshot.digest(sealed)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+        target = self.root / "invalid"
+        with self.assertRaisesRegex(ValueError, "澄清"):
+            snapshot.backup(self.source, target)
+        with self.assertRaisesRegex(ValueError, "澄清") as error:
+            snapshot.restore(self.copy, self.destination)
+        self.assertNotIn("private", str(error.exception))
+        self.assertFalse(target.exists())
+        self.assertFalse(self.destination.exists())
+
     def test_variation_selectors_in_review_fields(self):
         job = self.reviewed_job()
         for scalar in (0xE0100, 0xE0101, 0xE0102):

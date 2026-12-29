@@ -139,6 +139,50 @@ is_forbidden = foundation_set(1, union_with=15)  # kCFCharacterSetControl ∪ kC
 is_whitespace = foundation_set(3)  # kCFCharacterSetWhitespaceAndNewline
 
 
+def valid_single_line(text):
+    return (isinstance(text, str) and len(text.encode("utf-8")) <= 600
+            and any(not is_whitespace(c) for c in text)
+            and not any(is_forbidden(c) for c in text))
+
+
+def valid_uuid(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
+
+
+def check_clarifications(job):
+    # Mirror DevJob.validateClarifications. Only the last question may be open.
+    def require(condition):
+        if not condition:
+            raise ValueError("开发单澄清、求助或进度引用不匹配")
+
+    questions, answers = job.get("questions"), job.get("answers")
+    progress = job.get("progress")
+    require(progress is None or isinstance(progress, dict))
+    through = (progress or {}).get("answeredThrough")
+    if questions is None and answers is None and through is None:
+        return
+    require(job.get("state") in ("claimed", "submitted", "completed", "blocked", "cancelled"))
+    require(isinstance(questions, list) and 1 <= len(questions) <= 3)
+    require(answers is None or (isinstance(answers, list) and answers))
+    replies = answers or []
+    require(0 <= len(questions) - len(replies) <= 1)
+    for entry in questions + replies:
+        require(isinstance(entry, dict) and valid_uuid(entry.get("questionId")))
+        require(valid_single_line(entry.get("text")))
+    ids = [question["questionId"].lower() for question in questions]
+    require(len(set(ids)) == len(ids))
+    require(all(question.get("kind") in (None, "help") for question in questions))
+    for index, reply in enumerate(replies):
+        require(reply["questionId"].lower() == ids[index])
+        kind = reply.get("kind")
+        if questions[index].get("kind") == "help":
+            require(kind == "advice" or (kind == "declined" and reply["text"] == "本次暂不协助"))
+        else:
+            require(kind is None)
+    if through is not None:
+        require(valid_uuid(through) and through.lower() in ids[:len(replies)])
+
+
 def check_review(job):
     # Follow DevJob.requestingReview / respondingToReview in order. An
     # explanation leaves the commit unchanged. A repair advances it.
@@ -151,9 +195,7 @@ def check_review(job):
         return value.lower()
 
     def single_line(text):
-        require(isinstance(text, str) and len(text.encode("utf-8")) <= 600)
-        require(any(not is_whitespace(c) for c in text))
-        require(not any(is_forbidden(c) for c in text))
+        require(valid_single_line(text))
 
     def delivery(item, *, repair=False):
         require(isinstance(item, dict))
@@ -169,7 +211,7 @@ def check_review(job):
         require(isinstance(item, dict))
         single_line(item.get("text"))
         value = item.get("reviewId")
-        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value))
+        require(valid_uuid(value))
         return value.lower()
 
     reviews = job.get("prReviews")
@@ -230,6 +272,7 @@ def check_jobs(db):
             raise ValueError("开发单记录格式无效或字段重复") from None
         if not isinstance(job, dict) or job.get("taskId") != task:
             raise ValueError("开发单编号与原记录不匹配")
+        check_clarifications(job)
         if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
             check_review(job)
 
