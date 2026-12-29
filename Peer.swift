@@ -92,6 +92,7 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published var busy = false
     private let quota: ModelQuota
     private var quotaChanges: AnyCancellable?
+    var quotaRestriction: ModelQuota.Restriction? { quota.restriction(for:quotaProject) }
     private var quotaProject: ModelQuota.Project? {
         guard online, trustedMode, let topic else { return nil }
         return ModelQuota.Project(device:deviceID,projectId:topic.projectId)

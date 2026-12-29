@@ -167,6 +167,9 @@ struct TeamMenu: View {
                 Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
             }
             IntakeControls(peer:peer)
+            if let restriction = peer.quotaRestriction {
+                Text(restriction.rawValue + " · 暂停新文本处理")
+            }
             let version = peer.intakeVersion
             Button("关闭全部接单") { peer.closeIntake(version:version) }.disabled(peer.intake.isEmpty)
             Divider()
@@ -328,8 +331,12 @@ struct Dashboard: View {
                         )) {
                             ForEach(0...ModelQuota.maximum,id:\.self) { value in Text("\(value) 次").tag(value) }
                         }.pickerStyle(.menu).fixedSize().disabled(peer.invites.pending)
-                        Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
-                            .font(.callout).foregroundStyle(.secondary)
+                        VStack(alignment:.leading,spacing:2) {
+                            Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
+                            if memberSettings, let restriction = peer.quotaRestriction {
+                                Text(restriction.rawValue).font(.caption)
+                            }
+                        }.font(.callout).foregroundStyle(.secondary)
                         Spacer()
                         IntakeHistoryButton(peer:peer,binding:peer.bindingID).id(peer.bindingID)
                     }
@@ -481,6 +488,11 @@ struct Dashboard: View {
                 HStack(spacing:16) {
                     Text("允许接收").font(.callout.weight(.medium))
                     IntakeControls(peer:peer).toggleStyle(.switch)
+                }
+                if let restriction = peer.quotaRestriction {
+                    Label(restriction.rawValue + "。暂停处理新文本和起草建议，取回旧回执仍需对应授权。",
+                          systemImage:"info.circle")
+                        .font(.callout).fixedSize(horizontal:false,vertical:true)
                 }
                 Text(peer.topic == nil
                      ? "未绑定时仅可接收文本任务，会调用本机 Codex。绑定主题后需重新开启。"
