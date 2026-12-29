@@ -129,7 +129,17 @@ struct DevInboxItem: Identifiable {
 
     func matchesSearch(_ query: String) -> Bool {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return term.isEmpty || id.uuidString.hasPrefix(term.uppercased())
+        // Keep unqualified IDs scoped to tasks, including deep links from a plan.
+        let upper = term.uppercased()
+        if upper.hasPrefix("Q:") || upper.hasPrefix("R:") {
+            let prefix = upper.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prefix.isEmpty else { return false }
+            if upper.hasPrefix("Q:") {
+                return job.questions?.contains { $0.questionId.uuidString.hasPrefix(prefix) } == true
+            }
+            return job.prReviews?.contains { $0.reviewId.uuidString.hasPrefix(prefix) } == true
+        }
+        return term.isEmpty || id.uuidString.hasPrefix(upper)
             || job.repository.localizedCaseInsensitiveContains(term)
     }
 

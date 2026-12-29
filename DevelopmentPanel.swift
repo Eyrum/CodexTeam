@@ -263,6 +263,8 @@ struct DevelopmentPanel: View {
         if let questions = job.questions {
             VStack(alignment:.leading,spacing:6) {
                 ForEach(questions,id:\.questionId) { question in
+                    Text(verbatim:"问题 ID · " + question.questionId.uuidString)
+                        .font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                     HStack(alignment:.firstTextBaseline) {
                         Text(question.kind == .help ? "求助" : "问").fontWeight(.semibold).foregroundStyle(Color.accentColor).fixedSize()
                         Text(verbatim:question.text)
@@ -401,7 +403,8 @@ struct DevelopmentPanel: View {
             }.pickerStyle(.segmented).labelsHidden()
             HStack(spacing:4) {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                TextField("任务 ID 前缀或仓库",text:$search).textFieldStyle(.plain)
+                TextField("任务 ID、仓库、q: 或 r:",text:$search).textFieldStyle(.plain)
+                    .help("任务 ID 前缀或仓库片段。输入 q: 加问题或求助 ID 前缀，r: 加评审 ID 前缀。")
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName:"xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除搜索")
