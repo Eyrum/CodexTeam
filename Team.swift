@@ -826,8 +826,8 @@ private struct DeviceTrustPanel: View {
                                     isPresented: $confirmRemoval, titleVisibility: .visible, presenting: removalSnapshot) { snapshot in
                     Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust(confirming:snapshot) } }
                     Button("取消", role: .cancel) {}
-                } message: { _ in
-                    Text(removalWarning)
+                } message: { snapshot in
+                    Text(removalWarning(snapshot))
                 }
             if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
         }
@@ -835,12 +835,14 @@ private struct DeviceTrustPanel: View {
         .disabled(peer.accessingKeychain).interactiveDismissDisabled(peer.accessingKeychain)
     }
 
-    private var removalWarning: String {
+    private func removalWarning(_ snapshot: Peer.RemovalConfirmation) -> String {
         let scope: String
-        if let impact = peer.removalImpact, let topic = peer.topic {
-            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。其他主题未检查。"
+        if let impact = snapshot.impact, let topic = snapshot.topic {
+            let events = snapshot.unconfirmedCount.map { "未确认共享事件 \($0) 条。" } ?? "无法核对未确认共享事件。"
+            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。"
+                + events + "其他主题未检查。"
         } else {
-            scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单和待同步记录。"
+            scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单、待同步记录和未确认共享事件。"
         }
         return scope + "\n将请求停止已唤醒的会话。历史和对端副本会保留，但删除密钥后本机无法再通过原连接补发记录。其他成员的连接不受影响。"
     }
