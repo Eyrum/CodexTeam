@@ -98,6 +98,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
     var sessionRemaining: Int { quota.remaining }
     var remaining: Int { quota.available(quotaProject) }
+    var hasDiscardedIntakeEntries: Bool { quota.hasDiscardedIntakeEntries }
     var intakeHistory: [IntakeHistory.Entry]? {
         guard let project = quotaProject else { return nil }
         return quota.changes(for:project)
