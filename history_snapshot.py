@@ -234,6 +234,30 @@ def check_jobs(db):
             check_review(job)
 
 
+def check_help_attempts(db):
+    # The app reserves one draft per (scope, task, question), even if generation
+    # fails. Answered requests remain in the history after the task is closed.
+    invalid = "求助起草记录与本机发单或求助编号不匹配"
+    if db.execute("""SELECT 1 FROM help_draft_attempt
+                     GROUP BY s,i,q HAVING count(*) > 1 LIMIT 1""").fetchone():
+        raise ValueError(invalid)
+    identifier = re.compile(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}")
+    for task, question, raw in db.execute("""
+            SELECT a.i,a.q,d.j FROM help_draft_attempt a
+            LEFT JOIN development d ON d.s=a.s AND d.i=a.i"""):
+        if raw is None or not all(isinstance(key, str) and identifier.fullmatch(key)
+                                  for key in (task, question)):
+            raise ValueError(invalid)
+        job = json.loads(raw)  # check_jobs already checked the JSON and task ID.
+        questions = job.get("questions")
+        if job.get("incoming") is not False or not isinstance(questions, list):
+            raise ValueError(invalid)
+        matches = [entry for entry in questions if isinstance(entry, dict)
+                   and isinstance(entry.get("questionId"), str) and entry["questionId"].upper() == question]
+        if len(matches) != 1 or matches[0].get("kind") != "help":
+            raise ValueError(invalid)
+
+
 def describe(path):
     # Only sealed, single-file copies are opened immutable. A source may have
     # committed transactions in WAL and must always use SQLite's normal reader.
@@ -246,6 +270,8 @@ def describe(path):
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
             raise ValueError("待同步记录缺少原单")
         check_jobs(db)
+        if "help_draft_attempt" in schema:
+            check_help_attempts(db)
         if "dev_plan" in schema:
             check_plans(db)
         if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
@@ -475,6 +501,7 @@ def main(args=None):
     counts = result["counts"]
     print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
           f" · 接收冲突 {counts.get(INBOUND, '旧库未记录')}"
+          f" · 求助起草尝试 {counts.get('help_draft_attempt', '旧库未记录')}"
           f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts.get('dev_plan', '旧库未记录')}"
           f" · 分工单 {counts.get('dev_child', '旧库未记录')} · 交接 {counts.get('dev_handoff', '旧库未记录')}"
           f" · SHA-256 {result['sha256']}")
