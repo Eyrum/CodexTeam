@@ -183,9 +183,13 @@ struct DevPlan: Codable, Equatable, Identifiable {
         var total: Int { chains.count }
         var accepted: Int { chains.filter { stage($0.current) == .accepted }.count }
         var awaitingReview: Int { chains.filter { stage($0.current) == .review }.count }
-        var pendingCount: Int { chains.filter { pending.contains($0.current.id) }.count }
-        var exceptions: Int {
-            chains.filter { [.blocked,.rejected,.cancelled,.conflict].contains(stage($0.current)) }.count
+        // A conflict wins the display stage but must not hide a pending receipt.
+        func isPending(_ child: Child) -> Bool { pending.contains(child.id) }
+        var pendingChains: [Chain] { chains.filter { isPending($0.current) } }
+        var exceptionChains: [Chain] {
+            chains.filter { [.blocked,.rejected,.cancelled,.conflict].contains(stage($0.current)) }
         }
+        var pendingCount: Int { pendingChains.count }
+        var exceptions: Int { exceptionChains.count }
     }
 }
