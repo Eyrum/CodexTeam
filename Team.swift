@@ -114,6 +114,24 @@ struct IntakeHistoryButton: View {
                             Spacer()
                             Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
                         }
+                        if let usage = peer.projectBudget?.usage, !usage.charges.isEmpty {
+                            DisclosureGroup("本次启动 · 此成员在本项目已用 \(usage.used) 次") {
+                                ScrollView {
+                                    VStack(alignment:.leading,spacing:6) {
+                                        ForEach(usage.charges.reversed()) { charge in
+                                            HStack(alignment:.firstTextBaseline) {
+                                                Text(charge.date.formatted(date:.omitted,time:.standard))
+                                                    .monospacedDigit().foregroundStyle(.secondary)
+                                                Text(verbatim:"\(charge.action.rawValue) · \(charge.topic)")
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }.frame(height:min(120,CGFloat(usage.used) * 32))
+                                Text("每条扣 1 次，启动后失败也计入。仅本机可见。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.font(.callout)
+                        }
                         if peer.member == 1 {
                             let version = peer.intakeVersion
                             let active = Peer.Intake.allCases.filter { peer.intake.contains($0) }
