@@ -11,6 +11,23 @@ struct InboxRecord: Decodable, Sendable {
         let delivery, reviews: String?
     }
 
+    struct Counts: Equatable, Sendable {
+        let total, closed, pending, conflicts, overlap: Int
+        var syncing: Int { pending + conflicts - overlap }
+    }
+
+    var counts: Counts {
+        // Conflict takes precedence in each row. Only the aggregate overlap
+        // tells us how many of those rows also await a receipt.
+        var closed = 0, pending = overlap, conflicts = 0
+        for row in jobs.values {
+            if row.closed { closed += 1 }
+            if row.sync == "pending" { pending += 1 }
+            if row.sync == "conflict" { conflicts += 1 }
+        }
+        return Counts(total:jobs.count,closed:closed,pending:pending,conflicts:conflicts,overlap:overlap)
+    }
+
     static let version = "CodexTeam.inbox.2"
     private static let limit = 1024 * 1024
     private static var invalid: Problem { Problem("记录格式无效，请保留原文件并重新导出") }
