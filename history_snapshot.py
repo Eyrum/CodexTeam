@@ -383,7 +383,9 @@ def _copy_history(source, directory):
     return verify(directory)
 
 
-def verify(directory):
+def verify(directory, *, expected_sha256=None):
+    if expected_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        raise ValueError("预期 SHA-256 应为 64 位十六进制字符")
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("请指定独立的备份目录")
     data = directory / DATABASE
@@ -399,6 +401,8 @@ def verify(directory):
         raise ValueError("历史库与备份清单的 SHA-256 不一致")
     if metadata != describe(data):
         raise ValueError("备份清单与历史库不一致")
+    if expected_sha256 is not None and metadata["sha256"] != expected_sha256.lower():
+        raise ValueError("备份与另存的 SHA-256 不一致，请核对回退版本和目录")
     return metadata
 
 
@@ -436,8 +440,8 @@ def new_directory(destination):
             publish_exclusive(fd, staged.relative_to(Path(work).parent), destination.name)
 
 
-def restore(directory, destination):
-    metadata = verify(directory)
+def restore(directory, destination, *, expected_sha256=None):
+    metadata = verify(directory, expected_sha256=expected_sha256)
     with new_directory(destination) as staged:
         data = staged / DATABASE
         data.touch(mode=0o600, exist_ok=False)
@@ -458,14 +462,16 @@ def main(args=None):
     stage = commands.add_parser("restore", help="将备份还原到新目录，不替换原库")
     stage.add_argument("directory", type=Path)
     stage.add_argument("destination", type=Path)
+    for command in (check, stage):
+        command.add_argument("--expect-sha256", metavar="HEX", help="核对备份时另行保存的 64 位 SHA-256")
     options = parser.parse_args(args)
     try:
         if options.action == "create":
             result = backup(options.source, options.directory)
         elif options.action == "verify":
-            result = verify(options.directory)
+            result = verify(options.directory, expected_sha256=options.expect_sha256)
         else:
-            result = restore(options.directory, options.destination)
+            result = restore(options.directory, options.destination, expected_sha256=options.expect_sha256)
     except FileExistsError:
         sys.exit("未通过 · 目标已存在，请使用新的目录名")
     except ValueError as exc:

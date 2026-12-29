@@ -45,6 +45,35 @@ class HistorySnapshotTests(unittest.TestCase):
             self.db.backup(db)
         return source
 
+    def test_expected_digest_selects_the_original_backup(self):
+        before = snapshot.backup(self.source, self.copy)
+        self.db.execute("INSERT INTO e VALUES('scope','next','private-update',1)")
+        self.db.commit()
+        other = self.root / "after"
+        after = snapshot.backup(self.source, other)
+        self.assertNotEqual(before["sha256"], after["sha256"])
+        self.assertEqual(snapshot.verify(other), after)
+        for command in (["verify", str(other)], ["restore", str(other), str(self.destination)]):
+            with patch.object(snapshot, "new_directory") as stage:
+                with self.assertRaisesRegex(SystemExit, "另存的 SHA-256 不一致") as error:
+                    snapshot.main(command + ["--expect-sha256", before["sha256"]])
+                stage.assert_not_called()
+                for private in (str(other), before["sha256"], after["sha256"]):
+                    self.assertNotIn(private, str(error.exception))
+        self.assertFalse(self.destination.exists())
+        with redirect_stdout(io.StringIO()) as output:
+            snapshot.main(["verify", str(self.copy), "--expect-sha256", before["sha256"].upper()])
+            snapshot.main(["restore", str(self.copy), str(self.destination), "--expect-sha256", before["sha256"]])
+        self.assertIn("PASS verify", output.getvalue())
+        self.assertIn("PASS restore", output.getvalue())
+        self.assertEqual(snapshot.describe(self.destination / snapshot.DATABASE), before)
+
+    def test_invalid_expected_digest_stops_before_reading_backup(self):
+        for value in ("", "f" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "64 位十六进制"):
+                snapshot.main(["restore", str(self.copy), str(self.destination), "--expect-sha256", value])
+            self.assertFalse(self.destination.exists())
+
     def test_busy_inbox_and_aliases_refused_before_open(self):
         source = self.inbox_store()
         box = source.parent.parent

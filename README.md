@@ -796,6 +796,14 @@ work="$(mktemp -d "$base/upgrade.XXXXXXXX")" &&
 python3 -B history_snapshot.py restore "$work/before" "$work/restored"
 ```
 
+若已另行保存升级前 `create` 输出的 SHA-256，可改用以下命令，避免选错一份自身校验也能通过的备份。将占位文字替换为当时保存的 64 位摘要，勿从待核对的清单中现取。摘要不符时不会创建还原目录。两种还原方式只需选一种。
+
+```bash
+before_sha='替换为升级前另存的摘要'
+python3 -B history_snapshot.py verify "$work/before" --expect-sha256 "$before_sha" &&
+  python3 -B history_snapshot.py restore "$work/before" "$work/restored" --expect-sha256 "$before_sha"
+```
+
 核对 `PASS restore` 的数量与摘要。这个步骤不会切换日常应用使用的数据库，也不会合并升级后产生的新单。需要实际回退时，先与其他成员核对升级后新增的单据、进度和回执。保留现有整个 `History` 目录，避免将其他版本的 WAL 或共享内存文件混入还原目录。在隔离环境确认旧版与对应数据能够一起恢复，再安排现场切换。出现版本不支持或数据不一致时，保留各版本副本，暂停补发和旧版写入。
 
 ## 升级与一键自检
