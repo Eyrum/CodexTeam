@@ -390,7 +390,7 @@ inbox_dir="$(mktemp -d "$HOME/Downloads/CodexTeam.XXXXXXXX")" &&
   python3 -B Tests/compare_inbox.py export CodexTeam inbox-72 B "$round_id" "$inbox_dir/B.json"
 ```
 
-3. 两端各自保留终端中的「核对码 · 本机单号前缀」对照表，只在获准范围内交换生成的 JSON。第一行输出是本轮在「下载」中新建的文件夹。把对方的 JSON 放入该文件夹后，在原终端中运行以下命令。导出不会覆盖现有文件。
+3. 两端各自保留终端中的「核对码 · 本机单号前缀」对照表，只在获准范围内交换生成的 JSON。第一行输出是本轮在「下载」中新建的文件夹。把对方的 JSON 放入该文件夹后，在原终端中运行以下命令。脚本在同一目录写入临时文件，刷新并读回核对后才生成目标 JSON，不覆盖现有文件。若目录不支持硬链接，请改在本人控制的本机 APFS 目录中导出。
 
 ```bash
 python3 -B Tests/compare_inbox.py compare "$inbox_dir/A.json" "$inbox_dir/B.json"

@@ -1,4 +1,5 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -173,6 +174,57 @@ class CompareInboxTests(unittest.TestCase):
                 path.write_bytes(damaged)
                 with self.assertRaises(ValueError):
                     inbox.load(path)
+
+    def test_incomplete_export_is_not_published(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "A.json"
+
+            def truncate(fd):
+                self.assertFalse(path.exists())
+                os.ftruncate(fd, 1)
+
+            for failure, expected in [(OSError("disk full"), OSError), (truncate, ValueError)]:
+                with self.subTest(failure=failure), patch.object(os, "fsync", side_effect=failure):
+                    with self.assertRaises(expected):
+                        inbox.save(self.left, path)
+                    self.assertEqual(list(path.parent.iterdir()), [])
+            with patch.object(os, "link", side_effect=OSError("unsupported")):
+                with self.assertRaisesRegex(ValueError, "硬链接"):
+                    inbox.save(self.left, path)
+            self.assertEqual(list(path.parent.iterdir()), [])
+            inbox.save(self.left, path)
+            self.assertEqual(inbox.load(path), self.left)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_replaced_staging_file_is_not_published_or_removed(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "A.json"
+
+            def replace_stage(fd):
+                stage, = path.parent.iterdir()
+                stage.unlink()
+                stage.write_bytes(b"other")
+
+            with patch.object(os, "fsync", side_effect=replace_stage):
+                with self.assertRaisesRegex(ValueError, "临时文件已变化"):
+                    inbox.save(self.left, path)
+            self.assertFalse(path.exists())
+            replacement, = path.parent.iterdir()
+            self.assertEqual(replacement.read_bytes(), b"other")
+
+    def test_destination_appearing_during_export_is_preserved(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "B.json"
+
+            def create_competing_file(fd):
+                self.assertFalse(path.exists())
+                path.write_bytes(b"existing")
+
+            with patch.object(os, "fsync", side_effect=create_competing_file):
+                with self.assertRaises(FileExistsError):
+                    inbox.save(self.right, path)
+            self.assertEqual(path.read_bytes(), b"existing")
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def batch_files(self, *records):
         directory = TemporaryDirectory()
