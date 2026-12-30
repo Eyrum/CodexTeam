@@ -363,6 +363,7 @@ class HistorySnapshotTests(unittest.TestCase):
             snapshot.main(["verify", str(self.copy)])
             snapshot.main(["restore", str(self.copy), str(self.destination)])
         self.assertEqual(output.getvalue().count("父任务 旧库未记录"), 3)
+        self.assertEqual(output.getvalue().count("求助起草尝试 旧库未记录"), 3)
         restored = snapshot.describe(self.destination / snapshot.DATABASE)
         self.assertEqual(restored, snapshot.verify(self.copy))
         self.assertEqual(restored["counts"], dict(e=1, development=1, development_pending=1,
@@ -379,6 +380,62 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "缺少原单"):
             snapshot.backup(self.source, self.copy)
         self.assertFalse(self.copy.exists())
+
+    def add_help_attempt(self):
+        task = "AAAAAAAA-1234-4321-8000-000000000001"
+        question = "BBBBBBBB-1234-4321-8000-000000000002"
+        job = dict(taskId=task, incoming=False, state="completed", closed=True,
+                   questions=[dict(questionId=question, kind="help", text="private-question")],
+                   answers=[dict(questionId=question, kind="advice", text="private-advice")])
+        self.db.execute("INSERT INTO development VALUES('private-scope',?,?)", (task, json.dumps(job)))
+        self.db.execute("INSERT INTO help_draft_attempt VALUES('private-scope',?,?)", (task, question))
+        self.db.commit()
+        return task, question
+
+    def test_help_attempt_round_trip_and_restore_guard(self):
+        task, question = self.add_help_attempt()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(out.getvalue().count("求助起草尝试 1"), 3)
+        for private in (task, question, "private"):
+            self.assertNotIn(private, out.getvalue())
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as restored:
+            self.assertEqual(restored.execute("SELECT * FROM help_draft_attempt").fetchall(),
+                             [("private-scope", task, question)])
+        data = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(data)) as db:
+            db.execute("UPDATE help_draft_attempt SET s='other'")
+            db.commit()
+        manifest = self.copy / snapshot.MANIFEST
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), sha256=snapshot.digest(data))))
+        target = self.root / "rejected"
+        with self.assertRaisesRegex(ValueError, "求助起草"):
+            snapshot.restore(self.copy, target)
+        self.assertFalse(target.exists())
+
+    def test_help_attempt_invalid_links(self):
+        self.add_help_attempt()
+        for sql in [
+            "UPDATE help_draft_attempt SET s='other'",
+            "UPDATE help_draft_attempt SET q=lower(q)",
+            "UPDATE help_draft_attempt SET q=i",
+            "INSERT INTO help_draft_attempt SELECT * FROM help_draft_attempt",
+            "UPDATE development SET j=json_set(j,'$.incoming',json('true')) WHERE s='private-scope'",
+            "UPDATE development SET j=json_remove(j,'$.questions[0].kind','$.answers[0].kind') WHERE s='private-scope'",
+        ]:
+            with self.subTest(sql=sql):
+                self.db.execute(sql)
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "求助起草") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
+                self.db.execute("DELETE FROM help_draft_attempt")
+                self.db.execute("DELETE FROM development WHERE s='private-scope'")
+                self.add_help_attempt()
 
     def test_wrong_schema_and_orphan_revision(self):
         self.db.execute("UPDATE development_pending SET s='other'")
