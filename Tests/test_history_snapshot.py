@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
+import base64
 import errno
 import fcntl
 import io
@@ -37,6 +38,55 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
+
+    def test_remembered_topic_restore(self):
+        device = base64.b64encode(bytes(32)).decode()
+        raw = json.dumps(dict(projectId="𠀀²Ⅲ._-", conversationId="A" * 64))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        snapshot.restore(self.copy, self.destination)
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM remembered_topic").fetchall(), [(device, raw)])
+
+    def test_duplicate_device_and_damaged_saved_topic(self):
+        device = base64.b64encode(bytes(32)).decode()
+        raw = json.dumps(dict(projectId="private", conversationId="inbox-72"))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        data = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(data)) as db:
+            db.execute("UPDATE remembered_topic SET j='{}'")
+            db.commit()
+        manifest = self.copy / snapshot.MANIFEST
+        metadata = json.loads(manifest.read_text())
+        metadata["sha256"] = snapshot.digest(data)
+        manifest.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "记忆主题"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(self.destination.exists())
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "记忆主题"):
+            snapshot.backup(self.source, self.root / "duplicate")
+
+    def test_remembered_topic_rejects_invalid_or_ambiguous_bindings(self):
+        device = base64.b64encode(bytes(32)).decode()
+        valid = json.dumps(dict(projectId="private", conversationId="inbox-72"))
+        cases = [("private", valid), (device, "private"), (device, "{}"),
+                 (device, '{"projectId":"private","projectId":"x","conversationId":"y"}')]
+        cases.extend((device, json.dumps(dict(projectId="private", conversationId=value)))
+                     for value in ("", "-x", "a/b", "x"*65, "a\n", 1, None))
+        for key, raw in cases:
+            with self.subTest(raw=raw):
+                self.db.execute("DELETE FROM remembered_topic")
+                self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (key, raw))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "记忆主题") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
 
     def inbox_store(self):
         source = self.root / "private-box" / "History" / snapshot.DATABASE
@@ -338,6 +388,21 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertEqual(restored, snapshot.verify(self.copy))
         self.assertEqual(restored["counts"], dict(e=1, development=1, development_pending=1,
                                                   remembered_topic=0, unconfirmed=1))
+
+    def test_build_15_topic_summary_hides_device_and_names(self):
+        self.use_build_15_layout()
+        device = base64.b64encode(bytes(32)).decode()
+        raw = json.dumps(dict(projectId="privateProject", conversationId="privateTopic"))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(output.getvalue().count("记忆主题 1"), 3)
+        self.assertNotIn(device, output.getvalue())
+        self.assertNotIn("private", output.getvalue())
 
     def test_build_15_rejects_partial_upgrade_and_orphan(self):
         self.use_build_15_layout()
