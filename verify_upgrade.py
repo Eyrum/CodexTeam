@@ -162,13 +162,27 @@ def restore_pair(copies, root, key):
             snapshot.restore(copies / side, database(root, side).parent)
 
 
-def check_orders(call, original, extra=None):
+def check_orders(call, original, extra=None, *, require_replay=False):
     expected = {original} if extra is None else {original, extra}
     for side in ("a", "b"):
         rows = call(side, "dev_list")
         require(len(rows) == len(expected) and {row["taskId"] for row in rows} == expected
                 and all(row["state"] == "pending" for row in rows),
                 f"{side} 端 dev_list 开发单丢失、重复或状态改变")
+        direction = "outgoing" if side == "a" else "incoming"
+        require(all(row.get("direction") == direction and row.get("repository") == "fixture/demo"
+                    for row in rows), f"{side} 端 dev_list 方向或仓库不符")
+        # Neither fixture has been acted on. A pending state alone does not
+        # rule out a stray cancellation request or local execution marker.
+        unexpected = {"cancelRequested", "accepted", "closed", "execution"}
+        require(not any(unexpected.intersection(row) for row in rows),
+                f"{side} 端 dev_list 待接单出现额外操作标记")
+        # New builds mark the restored B revision for replay. Build 14
+        # exposes only the sync marker, even when the same revision is saved.
+        for row in rows:
+            replay = side == "b" and row["taskId"] == original
+            if "replaying" in row or (replay and require_replay):
+                require(replay and row.get("replaying") == "true", f"{side} 端 dev_list 补发标记不符")
         # Build 14 exposes sync on each row but has no sync filter.
         pending = [(row["taskId"], row["sync"]) for row in rows if row.get("sync") is not None]
         require(pending == ([(original, "pending")] if side == "b" else []),
@@ -188,7 +202,10 @@ def check_saved_orders(root, task, revision, extra=None):
                     and len({row[0] for row in rows}) == 1, f"{side} 端本机开发单或分区不符")
             for _, identifier, payload in rows:
                 job = json.loads(payload)
-                require(isinstance(job, dict) and job.get("taskId") == identifier
+                require(isinstance(job, dict) and job.get("cancelRequest") is None
+                        and all(job.get(key) is None or job[key] is False for key in ("accepted", "closed")),
+                        f"{side} 端本机待接单的取消、验收或关闭标记异常")
+                require(job.get("taskId") == identifier
                         and job.get("incoming") is (side == "b") and job.get("state") == "pending"
                         and job.get("repository") == "fixture/demo" and job.get("text") == expected[identifier],
                         f"{side} 端本机单号、方向、状态或内容不符")
@@ -313,7 +330,7 @@ def rehearse(root, previous):
         else:
             raise ValueError("应用运行时错误放行还原")
         snapshot.verify(before / "a")
-        check_orders(call, task)
+        check_orders(call, task, require_replay=True)
         error = call("a", "receipt_recover", parentTaskId=review, refused=True)
         require("未开启" in error, "升级后应保持接单关闭")
     with paired(live, APP, key, allow=True) as (call, build):
@@ -322,7 +339,7 @@ def rehearse(root, previous):
                 "原评审回执未恢复")
         extra = call("a", "dev_submit", repository=repo, text="升级后新增")["taskId"]
         require(extra != task, "新旧单号相同")
-        check_orders(call, task, extra)
+        check_orders(call, task, extra, require_replay=True)
     check_saved_orders(live, task, revision, extra)
     after_sha256 = {}
     for side in ("a", "b"):
@@ -361,7 +378,7 @@ def rehearse(root, previous):
         restore_pair(copies, restored, key)
         with paired(restored, binary, key) as (call, build):
             require(build == expected, "恢复时运行版本不符")
-            check_orders(call, task, added)
+            check_orders(call, task, added, require_replay=build == new)
             rows = call("b", "conversation_history", reviewId=review)
             require(len(rows) == 1 and rows[0]["text"] == "升级前评审", "原评审丢失或重复")
             state = call("b", "dev_status", taskId=task)
