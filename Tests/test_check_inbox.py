@@ -1,5 +1,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -38,6 +40,14 @@ class TestInboxCheck(unittest.TestCase):
                 with self.subTest(counts=counts), self.assertRaisesRegex(ValueError, "计数不符"):
                     check_inbox.check("fixture", "inbox", expect=counts)
         self.assertEqual(out.getvalue().count("PASS"), 1)
+
+    def test_duplicate_baseline_is_rejected_before_reading_mcp(self):
+        result = subprocess.run([sys.executable, "-B", check_inbox.__file__, "fixture", "inbox",
+                                 "--expect", "6", "0", "0", "6", "--expect", "5", "0", "0", "5"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--expect 重复", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_empty_list_rebind_and_changed_readiness(self):
         for changed in (dict(revision=str(uuid4())), dict(state="waiting"), dict(pending=1),

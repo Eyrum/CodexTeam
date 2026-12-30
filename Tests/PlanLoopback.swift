@@ -200,6 +200,31 @@ extension InviteLoopback {
                 try check(text.contains("交付与评审记录一致 1 单") == (i == 1))
                 try check(owner.jobs == original && owner.pendingSync.isEmpty && owner.intake.isEmpty)
                 if i == 1 {
+                    let first = try InboxRecord.load(a.file)
+                    let second = try InboxRecord.load(URL(fileURLWithPath:b))
+                    let total = first.counts.total, closed = first.counts.closed
+                    let baseline = ["--expect-counts",String(total),String(closed)]
+                    let accepted = try await runInboxTool(worker,topic:topic,arguments:args + baseline)
+                    try check(accepted == text)
+                    guard total > 1, let omitted = first.jobs.first(where:{ !$0.value.closed })?.key,
+                          second.jobs[omitted] != nil else { throw Problem("缺少可用于核对共同缺单的原单") }
+                    let reduced = try [first,second].map { record in
+                        let copy = InboxRecord(format:record.format,side:record.side,round:record.round,
+                                               topic:record.topic,pair:record.pair,state:record.state,overlap:record.overlap,
+                                               jobs:record.jobs.filter { $0.key != omitted })
+                        let path = folder.appendingPathComponent(UUID().uuidString + ".json")
+                        try copy.encoded().write(to:path,options:.withoutOverwriting)
+                        return path.path
+                    }
+                    let reducedArgs = Array(args.prefix(2)) + reduced
+                    let matched = try await runInboxTool(worker,topic:topic,arguments:reducedArgs)
+                    try check(matched.contains("两份收件箱记录一致 · \(total-1) 单"))
+                    let blocked = try await runInboxTool(worker,topic:topic,arguments:reducedArgs + baseline,expectFailure:true)
+                    let expected = ["A","B"].map {
+                        "待核对 · \($0) 端预期共 \(total) 单、关闭 \(closed) 单，实际共 \(total-1) 单、关闭 \(closed) 单"
+                    }.joined(separator:"\n") + "\n"
+                    try check(blocked == expected)
+                    print("PASS offline inbox baseline · exact counts and both sides missing the same job")
                     let other = try await exportInbox(workers[2],topic:topic,scope:targets[2].scope,side:"B",round:a.round.uuidString)
                     wrongMember = other
                     let wrong = try await runInboxTool(worker,topic:topic,arguments:Array(args.dropLast()) + [other],expectFailure:true)
@@ -208,13 +233,32 @@ extension InviteLoopback {
                 print("PASS member inbox · \(target.member) · \(ids[i].uuidString.prefix(8)) · jobs=\(original.count) · native A and B")
             }
             func compareBatch(_ paths: [String], _ expected: Int, _ marker: String, blocked: Bool = false) async throws {
-                let args = ["Tests/compare_inbox.py","compare-many",String(expected)] + paths
-                let result = try await runInboxTool(participant,topic:topic,arguments:args,expectFailure:blocked)
-                let files = paths.reversed().map { URL(fileURLWithPath:$0) }
-                let batch = try InboxBatchComparison(files:files,expected:expected)
+                let files = paths.map { URL(fileURLWithPath:$0) }
+                let batch = try InboxBatchComparison(files:files.reversed(),expected:expected)
                 let lines = [batch.summary] + batch.lines + ["仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对"]
-                try check(batch.matched == !blocked && result.contains(marker) && result == lines.joined(separator:"\n") + "\n")
-                try check(!result.contains(folder.path) && !result.contains("private-") && !result.contains(topic.projectId))
+                let failedLabels = Set(batch.entries.filter { !$0.matched }.map(\.label))
+                for order in [paths,Array(paths.reversed())] {
+                    let args = ["Tests/compare_inbox.py","compare-many",String(expected)] + order
+                    let result = try await runInboxTool(participant,topic:topic,arguments:args,expectFailure:blocked)
+                    let records = try order.map { try InboxRecord.load(URL(fileURLWithPath:$0)) }
+                    let rounds = Set(records.map(\.round)).sorted()
+                    let positions = rounds.enumerated().compactMap { index, round -> String? in
+                        let label = "第 \(index+1) 组 · 轮次 \(round.prefix(12))"
+                        guard rounds.count != expected || failedLabels.contains(label) else { return nil }
+                        let sources = ["A","B"].compactMap { side -> String? in
+                            let numbers = records.indices.filter {
+                                records[$0].round == round && records[$0].side.rawValue == side
+                            }.map { String($0+1) }
+                            return numbers.isEmpty ? nil : "\(side) 端第 \(numbers.joined(separator:"、")) 份"
+                        }
+                        return label + " · 输入位置 · " + sources.joined(separator:"，")
+                    }
+                    let reported = result.components(separatedBy:"\n")
+                    try check(batch.matched == !blocked && result.contains(marker))
+                    try check(reported.filter { $0.contains(" · 输入位置 · ") } == positions)
+                    try check(reported.filter { !$0.contains(" · 输入位置 · ") }.joined(separator:"\n") == lines.joined(separator:"\n") + "\n")
+                    try check(!result.contains(folder.path) && !result.contains("private-") && !result.contains(topic.projectId))
+                }
                 print("PASS batch inbox · \(batch.summary) · \(marker)")
             }
             for count in 2...4 {
@@ -226,6 +270,7 @@ extension InviteLoopback {
             var mismatched = batchFiles
             mismatched[3] = wrongMember
             try await compareBatch(mismatched,4,"不同绑定",blocked:true)
+            print("PASS batch inbox positions · exact input indices in both orders")
             let selected = owners.compactMap { InboxSelection($0) }
             try check(selected.count == 4 && !beforeUpdate[1].isCurrent)
             let batches = folder.appendingPathComponent("batches")

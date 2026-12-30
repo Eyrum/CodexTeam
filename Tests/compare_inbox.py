@@ -129,12 +129,15 @@ def save(record, path):
     folder, name = os.path.split(os.fsdecode(path))
     require(name not in ("", ".", ".."), "请指定新的清单文件名")
     parent = os.open(folder or ".", os.O_RDONLY | os.O_DIRECTORY)
+    cleaned = True
     try:
         stage = ".CodexTeam-" + uuid4().hex + ".tmp"
         fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=parent)
-        original = os.fstat(fd)
+        original = None
 
         def staged_file_present():
+            if original is None:
+                return False
             try:
                 return os.path.samestat(original, os.stat(stage, dir_fd=parent, follow_symlinks=False))
             except FileNotFoundError:
@@ -142,25 +145,30 @@ def save(record, path):
 
         try:
             with os.fdopen(fd, "w+b") as output:
+                original = os.fstat(fd)
                 output.write(raw)
                 output.flush()
                 os.fsync(fd)
                 output.seek(0)
                 require(output.read(LIMIT + 1) == raw, "写入后内容不符，未导出清单")
-            require(staged_file_present(), "临时文件已变化，请重新导出")
-            # Creating a hard link fails if the destination appeared meanwhile.
-            # Never fall back to replace() or a second write at the final path.
-            try:
-                os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
-            except FileExistsError:
-                raise
-            except OSError:
-                raise ValueError("无法保存完整清单，请换用支持硬链接的可写本机目录") from None
+                require(staged_file_present(), "临时文件已变化，请重新导出")
+                # Creating a hard link fails if another export won the name.
+                try:
+                    os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    raise ValueError("无法保存完整清单，请换用支持硬链接的可写本机目录") from None
         finally:
-            if staged_file_present():
-                os.unlink(stage, dir_fd=parent)
+            try:
+                if staged_file_present():
+                    os.unlink(stage, dir_fd=parent)
+            except OSError:
+                # Leave the original export result intact when cleanup fails.
+                cleaned = False
     finally:
         os.close(parent)
+    return cleaned
 
 
 def load(path):
@@ -279,10 +287,10 @@ def main():
     export.add_argument("side", choices=("A", "B"))
     export.add_argument("round")
     export.add_argument("file")
-    compare = commands.add_parser("compare")
+    compare = commands.add_parser("compare", allow_abbrev=False)
     compare.add_argument("first")
     compare.add_argument("second")
-    compare.add_argument("--expect-counts", nargs=2, type=int, metavar=("TOTAL", "CLOSED"),
+    compare.add_argument("--expect-counts", action=check_inbox.StoreOnce, nargs=2, type=int, metavar=("TOTAL", "CLOSED"),
                          help="分别核对 A、B 两端恢复前记下的总单数和已关闭单数")
     batch = commands.add_parser("compare-many", help="按独立轮次核对 2–4 组连接的清单")
     batch.add_argument("expected", type=int, choices=(2, 3, 4), help="预期组数")
@@ -290,7 +298,8 @@ def main():
     args = parser.parse_args()
     if args.command == "export":
         record, local = snapshot(args.project, args.topic, args.side, args.round)
-        save(record, args.file)
+        if not save(record, args.file):
+            print("目标清单已生成，但目录中的临时副本未能清理，请核对本次导出目录", file=sys.stderr)
         print(f"已导出 {args.side} 端 {len(local)} 单 · {record['state']} · 仅交换 JSON 文件")
         for label, prefix in local:
             print(label, "· 本机单号前缀", prefix)

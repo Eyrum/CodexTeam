@@ -158,7 +158,16 @@ extension InviteLoopback {
             try await waitFor("connected") { owner.online && worker.online }
             if restart == nil {
                 try owner.bind(topic)
-                if audit { try await auditInbox(owner,topic:topic,expect:"等待对方绑定同一主题") }
+                if audit {
+                    try await auditInbox(owner,topic:topic,expect:"等待对方绑定同一主题")
+                    let report = try await runInboxTool(owner,topic:topic,arguments:[
+                        "Tests/check_inbox.py",topic.projectId,topic.conversationId,
+                        "--require-ready","--expect","0","0","0","0"
+                    ],expectFailure:true)
+                    guard report.contains("无法确认双方已就绪"), !report.contains("PASS 本机") else {
+                        throw Problem("单端绑定通过了双方就绪断言")
+                    }
+                }
                 try worker.bind(topic)
             }
             try await waitFor("binding") { owner.planTarget?.scope == scope && worker.lifecycleBinding != nil }
@@ -290,6 +299,18 @@ extension InviteLoopback {
         try verify()
         if let staleFile {
             try await auditInbox(owner,topic:topic,expect:"待发 0 · 冲突 0 · 两项重叠 0")
+            let args = ["Tests/check_inbox.py",topic.projectId,topic.conversationId,"--require-ready","--expect"]
+            for peer in [owner,worker] {
+                let passed = try await runInboxTool(peer,topic:topic,arguments:args + ["1","0","0","1"])
+                guard passed.contains("PASS 本机"), passed.contains("全部 1 · 待我处理 0 · 待同步 0 · 已关闭 1") else {
+                    throw Problem("恢复后的双端清单计数不符")
+                }
+                let rejected = try await runInboxTool(peer,topic:topic,arguments:args + ["1","0","0","0"],expectFailure:true)
+                guard rejected.contains("清单计数不符"), !rejected.contains("PASS 本机") else {
+                    throw Problem("已关闭计数不匹配却通过核对")
+                }
+            }
+            print("PASS inbox readiness and counts · both ends, waiting and wrong baseline blocked")
             let otherBinding = try await export(worker,"B",staleRound)
             try await compare(staleFile,otherBinding,["不同绑定"])
             let fresh = UUID().uuidString

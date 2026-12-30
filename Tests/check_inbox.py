@@ -2,12 +2,20 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from uuid import UUID
 
 
 APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
+
+
+class StoreOnce(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{self.option_strings[0]} 重复，请只填写一份基线")
+        setattr(namespace, self.dest, values)
 
 
 def parse_json(raw):
@@ -43,8 +51,23 @@ def tool_result(name, result):
             raise ValueError(invalid)
     elif not isinstance(data, dict):
         raise ValueError(invalid)
-    if name == "connection_status" and not all(type(data.get(k)) is bool for k in ("online", "trusted")):
-        raise ValueError(invalid)
+    if name == "connection_status":
+        if not all(type(data.get(key)) is bool for key in ("online", "trusted")):
+            raise ValueError(invalid)
+        if (data["trusted"] and not data["online"]) or "local" not in data:
+            raise ValueError(invalid)
+        for key in ("local", "remote", "mcp"):
+            if key not in data:
+                continue
+            info = data[key]
+            if not isinstance(info, dict):
+                raise ValueError(invalid)
+            if "build" in info and (not isinstance(info["build"], str)
+                                     or not re.fullmatch(r"[1-9][0-9]{0,8}", info["build"])):
+                raise ValueError(invalid)
+            for field in ("version", "state"):
+                if field in info and not isinstance(info[field], str):
+                    raise ValueError(invalid)
     return data
 
 
@@ -81,8 +104,9 @@ def read_lists(project, conversation, round_id=None):
     tools, start = query([("tools/list", {}), ("connection_status", {})])
     if not start["online"]:
         raise ValueError("尚未连接，请连接并绑定同一主题后重试")
-    scoped = "dev_sync_status" in tools and int(start["local"].get("build", 0)) >= 46
-    if round_id and (not scoped or int(start["local"]["build"]) < 48):
+    build = int(start["local"].get("build", "0"))
+    scoped = "dev_sync_status" in tools and build >= 46
+    if round_id and (not scoped or build < 48):
         raise ValueError("双端导出需升级本机应用和 MCP 至构建 48 或更高版本")
     probe_fields = dict(topic, roundId=round_id) if round_id else topic
     probe = [("dev_sync_status", probe_fields)] if scoped else []
@@ -160,7 +184,7 @@ def checked_lists(project, conversation, round_id=None):
 def check(project, conversation, *, require_ready=False, expect=None):
     start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
-        info = start[side]
+        info = start.get(side, {})
         print(label, info.get("version", "未知"), info.get("build", "未知"))
     tool = start.get("mcp", {})
     comparison = {"matched": "与本机应用一致", "different": "与本机应用不同，请检查 MCP 路径并重启 Codex"}
@@ -187,11 +211,11 @@ def check(project, conversation, *, require_ready=False, expect=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="只读核对当前绑定主题的开发单筛选")
+    parser = argparse.ArgumentParser(description="只读核对当前绑定主题的开发单筛选", allow_abbrev=False)
     parser.add_argument("projectId")
     parser.add_argument("conversationId")
     parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
-    parser.add_argument("--expect", nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
+    parser.add_argument("--expect", action=StoreOnce, nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
                         help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
     args = parser.parse_args()
     try:

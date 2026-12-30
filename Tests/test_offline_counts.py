@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -43,3 +43,9 @@ class OfflineCountsTests(unittest.TestCase):
         for counts in [("1", "2"), ("1", "-1"), ("-1", "0")]:
             with self.assertRaisesRegex(ValueError, "预期总数"):
                 self.compare("--expect-counts", *counts)
+
+    def test_duplicate_baseline_is_rejected(self):
+        with redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit) as result:
+            self.compare("--expect-counts", "2", "2", "--expect-counts", "1", "1")
+        self.assertEqual(result.exception.code, 2)
+        self.assertIn("--expect-counts 重复", error.getvalue())

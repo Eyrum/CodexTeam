@@ -1,4 +1,6 @@
 from copy import deepcopy
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -225,6 +227,20 @@ class CompareInboxTests(unittest.TestCase):
                     inbox.save(self.right, path)
             self.assertEqual(path.read_bytes(), b"existing")
             self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_cleanup_failure_keeps_successful_export(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "A.json"
+            args = ["compare_inbox.py", "export", "project", "topic", "A", self.run, str(path)]
+            with patch.object(inbox, "snapshot", return_value=(self.left, self.mapping)), \
+                    patch("sys.argv", args), patch.object(os, "unlink", side_effect=OSError("cleanup")), \
+                    redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as warning:
+                self.assertEqual(inbox.main(), 0)
+            self.assertIn("已导出 A 端", output.getvalue())
+            self.assertIn("临时副本未能清理", warning.getvalue())
+            self.assertEqual(inbox.load(path), self.left)
+            stage, = path.parent.glob(".CodexTeam-*.tmp")
+            self.assertTrue(stage.samefile(path))
 
     def batch_files(self, *records):
         directory = TemporaryDirectory()

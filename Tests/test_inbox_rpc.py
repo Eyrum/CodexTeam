@@ -18,7 +18,11 @@ class InboxRPCTests(unittest.TestCase):
             return list(inbox.query([(name, {})]))
 
     def test_valid_and_unicode_line_separator(self):
-        self.assertEqual(self.query('{"online":true,"trusted":false}'), [dict(online=True, trusted=False)])
+        legacy = dict(online=True, trusted=False, local={}, remote={})
+        self.assertEqual(self.query(json.dumps(legacy)), [legacy])
+        current = dict(online=True, trusted=True, local={"build": "72"}, remote={},
+                       mcp={"build": "72", "state": "matched"})
+        self.assertEqual(self.query(json.dumps(current)), [current])
         self.assertEqual(self.query('[{"repository":"a\u2028b"}]', name="dev_list"), [[dict(repository="a\u2028b")]])
         self.assertEqual(self.query("", name="tools/list", result=dict(tools=[dict(name="dev_list")])),
                          [{"dev_list"}])
@@ -30,6 +34,15 @@ class InboxRPCTests(unittest.TestCase):
                 self.query(raw)
         with self.assertRaises(ValueError):
             inbox.parse_json('{"id":0,"id":1}')
+
+    def test_wrong_metadata_types_do_not_reach_legacy_fallback(self):
+        for fields in (dict(local={"build": False}), dict(local={"build": 45.9}),
+                       dict(local={"build": " 45 "}), dict(local=[]), dict(remote=[]),
+                       dict(mcp=[]), dict(mcp={"state": []}), dict(online=False)):
+            status = dict(online=True, trusted=True, local={"build": "72"}, remote={})
+            status.update(fields)
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "connection_status 回执格式异常"):
+                self.query(json.dumps(status))
 
     def test_invalid_batch_never_returns_partial_rows(self):
         for fields in [dict(id=True), dict(id=1.0), dict(id=0), dict(jsonrpc="1.0"), dict(extra=[{}]),
