@@ -84,6 +84,24 @@ func testGitHubCI() async throws {
         let result = try? await fetch(a,b,nextRuns:c)
         try check(result == nil)
     }
+    let diagnostics: [(Data,Data,Data?,Data?,String)] = try [
+        (runs([run(1,"success",head:"private")]),green,nil,nil,"检查运行第 1 页 · 与交付提交不符"),
+        (passed,statuses([status(1,"success")],state:"failure"),nil,nil,"提交状态第 1 页 · 汇总状态与明细不符"),
+        (runs([],count:1001),green,nil,nil,"超过 1000 项"),
+        (many,green,runs([run(1,"success")],count:101),nil,"检查运行第 2 页 · 记录编号重复"),
+        (many,green,runs([run(101,"success")],count:102),nil,"检查运行第 2 页 · 读取期间记录总数变化"),
+        (passed,contexts,nil,statuses([status(101,"success")],state:"success",count:101),"提交状态第 2 页 · 读取期间汇总状态变化"),
+        (passed,contexts,nil,Data("private".utf8),"提交状态第 2 页 · 响应格式无效")
+    ]
+    for (a,b,c,d,reason) in diagnostics {
+        do {
+            _ = try await fetch(a,b,nextRuns:c,nextStatuses:d)
+            throw Problem("未拦截异常 CI 分页")
+        } catch let error as Problem {
+            try check(error.localizedDescription.contains(reason) && !error.localizedDescription.contains("private"))
+        }
+    }
+    print("PASS CI page diagnostics · source, page, pagination drift and private fields")
     func job(_ id: Int, _ conclusion: String, workflow: Int = 77, repo: String = "org/project",
              app: Int = 99, name: String = "Test") -> [String:Any] {
         var entry = run(id,conclusion)
