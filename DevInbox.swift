@@ -168,19 +168,42 @@ struct RecoveryOverview {
         let sequence: Int?
         let questions: Int
         let answers: Int
+        let reviews, replies: Int
+        let groups: Set<DevInboxItem.Filter>
+        let status: String
+
+        init(_ item: DevInboxItem) {
+            id = item.id
+            sequence = item.job.progress?.seq
+            questions = item.job.questions?.count ?? 0
+            answers = item.job.answers?.count ?? 0
+            reviews = item.job.prReviews?.count ?? 0
+            replies = item.job.prReplies?.count ?? 0
+            groups = Set(DevInboxItem.Filter.allCases.filter { item.matches($0) })
+            var labels = [item.job.incoming ? "接单方" : "发单方"]
+            if groups.contains(.closed) { labels.append("已关闭") }
+            if groups.contains(.attention) { labels.append("待我处理") }
+            switch item.sync {
+            case .conflict: labels.append("同步冲突")
+            case .pending: labels.append(item.replaying ? "补发待确认" : "等待回执")
+            case nil: break
+            }
+            status = labels.joined(separator:" · ")
+        }
     }
 
     let rows: [Row]
     let attention, sync, closed: Int
 
     init(_ items: [DevInboxItem]) {
-        rows = items.map { item in
-            Row(id:item.id,sequence:item.job.progress?.seq,
-                questions:item.job.questions?.count ?? 0,answers:item.job.answers?.count ?? 0)
-        }
-        attention = items.filter { $0.matches(.attention) }.count
-        sync = items.filter { $0.matches(.sync) }.count
-        closed = items.filter { $0.matches(.closed) }.count
+        rows = items.map(Row.init)
+        attention = rows.filter { $0.groups.contains(.attention) }.count
+        sync = rows.filter { $0.groups.contains(.sync) }.count
+        closed = rows.filter { $0.groups.contains(.closed) }.count
+    }
+
+    func visible(_ filter: DevInboxItem.Filter) -> [Row] {
+        rows.filter { $0.groups.contains(filter) }
     }
 }
 
