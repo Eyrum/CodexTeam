@@ -282,6 +282,8 @@ def main():
     compare = commands.add_parser("compare")
     compare.add_argument("first")
     compare.add_argument("second")
+    compare.add_argument("--expect-counts", nargs=2, type=int, metavar=("TOTAL", "CLOSED"),
+                         help="分别核对 A、B 两端恢复前记下的总单数和已关闭单数")
     batch = commands.add_parser("compare-many", help="按独立轮次核对 2–4 组连接的清单")
     batch.add_argument("expected", type=int, choices=(2, 3, 4), help="预期组数")
     batch.add_argument("files", nargs="+", help="各组的 A、B 清单，顺序不限")
@@ -299,8 +301,18 @@ def main():
             print(line)
         print("仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对")
         return 0 if matched else 1
+    if args.expect_counts is not None:
+        total, closed = args.expect_counts
+        require(0 <= closed <= total, "预期总数和关闭数不能为负，关闭数不能超过总数")
     first, second = load(args.first), load(args.second)
     issues = differences(first, second)
+    if args.expect_counts is not None:
+        for item in sorted((first, second), key=lambda entry: entry["side"]):
+            jobs = item["jobs"]
+            actual_closed = sum(row["closed"] for row in jobs.values())
+            if (len(jobs), actual_closed) != (total, closed):
+                issues.append(f"{item['side']} 端预期共 {total} 单、关闭 {closed} 单，"
+                              f"实际共 {len(jobs)} 单、关闭 {actual_closed} 单")
     if issues:
         for issue in issues:
             print("待核对 ·", issue)
