@@ -63,7 +63,13 @@ def main():
     python = [sys.executable, "-B"]
     verify = [*python, runner / "verify.py", "--offline"]
     checks = ["PASS inbox race", "PASS inbox takeover", "PASS concurrent claim", "PASS offline MCP"]
-    restore = ["PASS U+E0101 · current · UTF-8 preserved"]
+    rules = ["PASS inbox ownership", "PASS remembered NFC", "PASS import events", "PASS archive preflight", "PASS plan filters",
+             "PASS sync rebind", "PASS inbox search", "PASS submission draft", "PASS recovery overview",
+             "PASS offline inbox counts", "PASS reply locations", "PASS wake branch preflight"]
+    restore = ["PASS U+E0101 · current · UTF-8 preserved", "PASS delayed trust load", "PASS discovery restart",
+               "PASS import consent", "PASS receipt list", "PASS removal events", "PASS wake confirmation",
+               "PASS intake audit", "PASS intake history", "PASS quota menu revision", "PASS quota detail",
+               "PASS model quota", "PASS sync markers", "PASS sync diagnostics", "PASS trusted restore"]
     if legacy.is_dir():
         verify.extend(["--compat-dir", legacy])
         checks.extend(["PASS legacy 0.1", "PASS legacy 0.2", "PASS legacy 0.4", "PASS legacy inbox"])
@@ -71,20 +77,22 @@ def main():
         env["TEAM_SNAPSHOT_71"] = str(legacy / "snapshot71.py")
 
     stages = [
-        ("Swift 规则、搜索、唤醒前检查与设备隔离", [runner / "rules"], ["PASS inbox ownership"]),
+        ("Swift 规则、搜索、唤醒前检查与设备隔离", [runner / "rules"], rules),
         ("Python 备份、清单、交付与打包回归", [*python, "-m", "unittest", "discover", "-s", "Tests"], ["OK"]),
         ("系统 Python 历史库兼容", ["/usr/bin/python3", "-B", "-m", "unittest", "Tests.test_history_snapshot"], ["OK"]),
         ("GitHub PR 与 Codeup MR 离线命令", [*python, scripts / "platform_cli_e2e.py"], ["PASS platform CLI loopback"]),
-        ("离线项目唤醒、分支与进度", [runner / "wake"], ["PASS E2E offline project wake"]),
+        ("离线项目唤醒、分支与进度", [runner / "wake"], ["PASS E2E wake branch collision", "PASS E2E offline project wake"]),
         ("解压应用 MCP、收件箱接管与并发领取", verify, checks),
         ("双向文本、收件箱、权限与主题切换", [runner / "loopback", "--test-inbox-sync"],
-         ["PASS E2E bidirectional text", "PASS E2E topic roundtrip"]),
-        ("成员收件箱与批量清单", [runner / "loopback", "--test-member-inbox"], ["PASS member inbox isolation"]),
+         ["PASS E2E bidirectional text", "PASS E2E draft retry", "PASS E2E recovery overview", "PASS E2E topic roundtrip",
+          "PASS inbox readiness and counts", "PASS inbox recovery details · GitHub", "PASS inbox recovery details · Codeup"]),
+        ("成员收件箱与批量清单", [runner / "loopback", "--test-member-inbox"],
+         ["PASS member inbox isolation", "PASS batch inbox positions", "PASS batch selection", "PASS offline inbox baseline"]),
         ("分派、交接与归档拒绝", [runner / "loopback", "--test-plan-blocks"], ["PASS plan controls · enforce"]),
         ("权限、同步、备份恢复及模拟交付", [runner / "loopback", "--test"], restore),
         ("双端菜单与记录核对", [*python, scripts / "run_receipt_e2e.py", binary, "pair"], ["PASS E2E pair receipts"]),
         ("2 至 4 名成员的交接、记录及现场清单", [*python, scripts / "run_receipt_e2e.py", binary, "team"],
-         ["PASS E2E team receipts"]),
+         ["PASS E2E team receipts", *(f"PASS E2E field CLI · {n} 名成员" for n in (2, 3, 4))]),
     ]
     if legacy.is_dir():
         stages.extend([
@@ -94,6 +102,7 @@ def main():
         ])
         for number in ("14", "15", "29", "69"):
             markers = [f"PASS before · 构建 {number}", "PASS backup lock", "PASS rollback",
+                       "PASS rollback diff", "PASS rollback digest",
                        "PASS reopen", "PASS restore lock", "PASS upgrade rehearsal"]
             if number == "15":
                 markers.append("PASS build 15 snapshot")

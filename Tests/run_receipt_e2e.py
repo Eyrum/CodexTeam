@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from uuid import uuid4
 
@@ -82,6 +83,30 @@ def check_checklist(output, version, build, private, *details):
     require(len(rows) == 11 and all(line.endswith(" | 待验 | |") for line in rows), "现场项目应全部待验")
     require(all(detail in output for detail in details), "现场清单的演练结果不符")
     require(all(value not in output for value in private), "现场清单暴露了记录细节")
+
+
+def check_field_cli(exercise, output):
+    # Only synthetic copies in the disposable workspace receive test verdicts.
+    template = output[output.index(CHECKLIST):]
+    filled = template.replace("____", "fixture").replace("| 待验 | |", "| 通过 | fixture-01 |")
+    sheet = exercise / "fixture.md"
+    for text, status, marker in (
+        (template, 1, "物理设备 · 待验"),
+        (filled, 0, "11 项均填写通过并附有记录号"),
+        (filled.replace("现场项目", "未知列", 1), 2, "无法检查"),
+    ):
+        sheet.write_text(text, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", Path(__file__).with_name("check_field.py"), sheet],
+            cwd=exercise, capture_output=True, encoding="utf-8", timeout=10,
+        )
+        require(result.returncode == status and marker in (result.stderr if status == 2 else result.stdout),
+                f"现场清单检查结果不符，预期退出码 {status}")
+        if status == 1:
+            require(result.stdout.count(" · 待验") == 11, "现场清单必须保留全部待验项")
+        if status != 2:
+            require("未验证证据" in result.stdout, "填写核对缺少证据范围提示")
+        require(sheet.read_text(encoding="utf-8") == text, "填写核对改变了清单")
 
 
 def encoded(value):
@@ -310,6 +335,9 @@ def check_local_round(exercise, binary, kind, count, previous_member):
         )
         blank = success(menu(kind, 6, ""), "空白现场清单")
         check_checklist(blank, record["version"], record["build"], private, "未载入多人记录")
+        check_field_cli(exercise, field)
+        check_field_cli(exercise, blank)
+        print(f"PASS E2E field CLI · {count} 名成员 · 待验、模拟填写与格式错误", flush=True)
     check_round_failures(
         exercise, menu, save_failure, kind, verified, entries, private, prefixes, previous_member,
     )
