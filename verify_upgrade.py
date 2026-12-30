@@ -48,8 +48,15 @@ def run_tool(executable, root, env, side, packet, refused):
         raise ValueError(f"{label} 无法启动或读取输出") from None
 
     invalid = f"{label} 回执格式异常"
+
+    def decode(value):
+        try:
+            return json.loads(value, object_pairs_hook=snapshot.unique_fields)
+        except (ValueError, RecursionError):
+            raise ValueError(invalid) from None
+
     try:
-        reply = json.loads(raw)
+        reply = decode(raw)
         require(reply["jsonrpc"] == "2.0" and type(reply["id"]) is int
                 and reply["id"] == packet["id"] and "error" not in reply, invalid)
         result = reply["result"]
@@ -58,14 +65,34 @@ def run_tool(executable, root, env, side, packet, refused):
         require(isinstance(content, list) and len(content) == 1 and content[0]["type"] == "text", invalid)
         text = content[0]["text"]
         require(isinstance(text, str) and text.strip(), invalid)
-        if refused or name in ("context_publish", "receipt_recover"):
+        if refused:
             return text
-        data = json.loads(text)
-        expected = list if name in ("dev_list", "conversation_history") else dict
-        require(isinstance(data, expected) and (expected is dict or all(isinstance(row, dict) for row in data)),
-                invalid)
+        if name in ("context_publish", "receipt_recover"):
+            kind, _, identifier = text.splitlines()[0].partition("=")
+            require(kind == "reviewId" and snapshot.valid_uuid(identifier), invalid)
+            return text
+        data = decode(text)
+        if name in ("dev_list", "conversation_history"):
+            require(isinstance(data, list) and all(isinstance(row, dict) for row in data), invalid)
+            if name == "dev_list":
+                require(all(snapshot.valid_uuid(row.get("taskId")) and isinstance(row.get("state"), str)
+                            and (row.get("sync") is None or isinstance(row["sync"], str)) for row in data), invalid)
+            else:
+                require(all(isinstance(row.get("text"), str) for row in data), invalid)
+        else:
+            require(isinstance(data, dict), invalid)
+            if name == "connection_status":
+                require(type(data["online"]) is bool and type(data["trusted"]) is bool, invalid)
+                for node in (data["local"], data["remote"]):
+                    build = node["build"]
+                    require(isinstance(build, str) and build.isascii() and build.isdecimal()
+                            and len(build) <= 19, invalid)
+            elif name == "dev_submit":
+                require(snapshot.valid_uuid(data.get("taskId")), invalid)
+            elif name == "dev_status":
+                require(type(data.get("syncPending")) is bool and isinstance(data.get("text"), str), invalid)
         return data
-    except (KeyError, TypeError, json.JSONDecodeError):
+    except (KeyError, TypeError):
         raise ValueError(invalid) from None
 
 
@@ -91,7 +118,8 @@ def paired(root, executable, key, allow=False):
             return run_tool(executable, root, environments[side], side, packet, refused)
 
         info = call("a", "connection_status")
-        require(info["online"] and not info["trusted"] and info["local"] == info["remote"], "测试节点版本不一致")
+        require(info["online"] and not info["trusted"] and info["local"] == info["remote"],
+                "a 端 connection_status 测试节点版本或连接状态不符")
         yield call, int(info["local"]["build"])
     finally:
         for process in processes:
@@ -139,7 +167,8 @@ def check_orders(call, original, extra=None):
     for side in ("a", "b"):
         rows = call(side, "dev_list")
         require(len(rows) == len(expected) and {row["taskId"] for row in rows} == expected
-                and all(row["state"] == "pending" for row in rows), "开发单丢失、重复或状态改变")
+                and all(row["state"] == "pending" for row in rows),
+                f"{side} 端 dev_list 开发单丢失、重复或状态改变")
         # Build 14 exposes sync on each row but has no sync filter.
         pending = [(row["taskId"], row["sync"]) for row in rows if row.get("sync") is not None]
         require(pending == ([(original, "pending")] if side == "b" else []),
@@ -184,6 +213,45 @@ def check_legacy_snapshot(root, source):
     print("PASS build 15 snapshot · 旧库统计与还原一致", flush=True)
 
 
+def check_rollback_cli(root, before, after, before_sha256):
+    report_script = Path(snapshot.__file__).with_name("rollback_diff.py")
+    for side in ("a", "b"):
+        old_copy, new_copy = before / side, after / side
+        report = subprocess.run([sys.executable, "-B", report_script, old_copy, new_copy],
+                                capture_output=True, text=True, timeout=20)
+        lines = report.stdout.splitlines()
+        require(report.returncode == 1 and not report.stderr and lines
+                and lines[0].startswith("升级后新增 1 单 · 缺少 0 单 · ")
+                and lines[-1].startswith("待核对 · "), f"{side} 端回退比较未报告新增开发单")
+        if side == "a":
+            require("未确认共享事件 · 升级前 1 条 · 升级后 0 条" in lines,
+                    "a 端回退比较未报告原评审确认变化")
+        else:
+            for phase in ("升级前", "升级后"):
+                require(any(line.startswith(f"{phase}待发 1 单 · ") for line in lines),
+                        f"b 端回退比较未保留{phase}待发原单")
+    print("PASS rollback diff · 双端分别核对新单、未确认评审及待发原单", flush=True)
+
+    for side in ("a", "b"):
+        destination = root / f"pinned-{side}"
+        wanted = before_sha256[side]
+        for action in ("verify", "restore"):
+            cli = [sys.executable, "-B", snapshot.__file__, action]
+            output = [destination] if action == "restore" else []
+            wrong = subprocess.run([*cli, after / side, *output, "--expect-sha256", wanted],
+                                   capture_output=True, text=True, timeout=20)
+            require(wrong.returncode == 1 and "另存的 SHA-256 不一致" in wrong.stderr
+                    and not wrong.stdout and not destination.exists(), f"{side} 端 {action} 未拒绝选错的副本")
+            right = subprocess.run([*cli, before / side, *output, "--expect-sha256", wanted],
+                                   capture_output=True, text=True, timeout=20)
+            require(right.returncode == 0 and not right.stderr and right.stdout.startswith(f"PASS {action} · ")
+                    and right.stdout.strip().endswith(" · SHA-256 " + wanted),
+                    f"{side} 端 {action} 未通过升级前另存的摘要核对")
+        require(snapshot.digest(destination / snapshot.DATABASE) == wanted,
+                f"{side} 端还原文件与升级前另存的摘要不符")
+    print("PASS rollback digest · 双端匹配升级前摘要并拒绝误选升级后副本", flush=True)
+
+
 def rehearse(root, previous):
     live, before, after = root / "live", root / "before", root / "after"
     before.mkdir()
@@ -197,6 +265,7 @@ def rehearse(root, previous):
     # Only stopped fixtures are changed. Model the receipt and outbox windows
     # explicitly: ordinary invitations cannot generate trusted sync traffic.
     revision = str(uuid.uuid4()).upper()
+    before_sha256 = {}
     for side in ("a", "b"):
         with closing(sqlite3.connect(database(live, side))) as db:
             db.execute("PRAGMA wal_autocheckpoint=0")
@@ -208,7 +277,9 @@ def rehearse(root, previous):
             require(change.rowcount == 1, "未找到原单或评审")
             db.commit()
             require(Path(str(database(live, side)) + "-wal").stat().st_size > 32, "未生成 WAL")
-            counts = snapshot.backup(database(live, side), before / side)["counts"]
+            saved = snapshot.backup(database(live, side), before / side)
+            before_sha256[side] = saved["sha256"]
+            counts = saved["counts"]
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
     check_saved_orders(live, task, revision)
@@ -251,6 +322,7 @@ def rehearse(root, previous):
         snapshot.backup(database(live, side), after / side)
     print("PASS backup lock · 备份持锁时拒绝启动 · 应用运行时拒绝备份 · 独立副本可校验 · 退出后可备份", flush=True)
     print(f"PASS upgrade · 构建 {new} · 新单 {extra[:8]} · 原评审回执恢复 · 待同步版本保留", flush=True)
+    check_rollback_cli(root, before, after, before_sha256)
 
     # Simulate an incompatible migration after both builds have been saved.
     # Neither the old app nor the recovery tool may overwrite this database.

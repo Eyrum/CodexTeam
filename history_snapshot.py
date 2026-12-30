@@ -150,6 +150,10 @@ def valid_uuid(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
 
 
+def canonical_uuid(value):
+    return valid_uuid(value) and value == value.upper()
+
+
 def check_clarifications(job):
     # Mirror DevJob.validateClarifications. Only the last question may be open.
     def require(condition):
@@ -266,6 +270,51 @@ def unique_fields(pairs):
     return item
 
 
+def valid_remembered_name(name, category):
+    if not isinstance(name, str) or not name:
+        return False
+    letters_and_numbers = (1, 2, 3, 4, 5, 9, 10, 11)
+    if len(name) <= 64 and all(category(ord(c)) in letters_and_numbers or (i and c in "_.-")
+                               for i, c in enumerate(name)):
+        return True
+
+    # Swift can store one letter as several scalars, e.g. U+0958 in NFC.
+    # Walk the system's character boundaries instead of counting code points.
+    try:
+        data = name.encode("utf-16-le")
+        icu = ctypes.CDLL("/usr/lib/libicucore.dylib")
+        open_breaks, advance, close = icu.ubrk_open, icu.ubrk_next, icu.ubrk_close
+    except (UnicodeError, OSError, AttributeError):
+        return False
+    integer = ctypes.c_int32
+    open_breaks.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, integer, ctypes.POINTER(integer)]
+    open_breaks.restype = ctypes.c_void_p
+    advance.argtypes = close.argtypes = [ctypes.c_void_p]
+    advance.restype = integer
+    close.restype = None
+    error = integer()
+    iterator = open_breaks(0, b"root", data, len(data) // 2, ctypes.byref(error))  # UBRK_CHARACTER
+    if not iterator:
+        return False
+    try:
+        if error.value > 0:
+            return False
+        start = 0
+        for index in range(64):
+            end = advance(iterator)
+            if end == -1:
+                return start == len(data) // 2
+            if not start < end <= len(data) // 2:
+                return False
+            char = data[start*2:end*2].decode("utf-16-le")
+            if category(ord(char[0])) not in letters_and_numbers and not (index and char in "_.-"):
+                return False
+            start = end
+        return start == len(data) // 2
+    finally:
+        close(iterator)
+
+
 def check_remembered_topics(db):
     invalid = "记忆主题或设备标记无效，请在原应用核对上次绑定"
     if db.execute("SELECT 1 FROM remembered_topic GROUP BY device HAVING count(*) > 1 LIMIT 1").fetchone():
@@ -290,13 +339,8 @@ def check_remembered_topics(db):
             category.argtypes = [ctypes.c_int32]
             category.restype = ctypes.c_int8
         for name in (topic.get("projectId"), topic.get("conversationId")):
-            if not isinstance(name, str) or not 1 <= len(name) <= 64:
+            if not valid_remembered_name(name, category):
                 raise ValueError(invalid)
-            for index, char in enumerate(name):
-                if index and char in "_.-":
-                    continue
-                if category(ord(char)) not in (1, 2, 3, 4, 5, 9, 10, 11):
-                    raise ValueError(invalid)
 
 
 def check_jobs(db):
@@ -319,12 +363,10 @@ def check_help_attempts(db):
     if db.execute("""SELECT 1 FROM help_draft_attempt
                      GROUP BY s,i,q HAVING count(*) > 1 LIMIT 1""").fetchone():
         raise ValueError(invalid)
-    identifier = re.compile(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}")
     for task, question, raw in db.execute("""
             SELECT a.i,a.q,d.j FROM help_draft_attempt a
             LEFT JOIN development d ON d.s=a.s AND d.i=a.i"""):
-        if raw is None or not all(isinstance(key, str) and identifier.fullmatch(key)
-                                  for key in (task, question)):
+        if raw is None or not all(canonical_uuid(key) for key in (task, question)):
             raise ValueError(invalid)
         job = json.loads(raw)  # check_jobs already checked the JSON and task ID.
         questions = job.get("questions")
@@ -344,19 +386,28 @@ def describe(path):
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
         check_remembered_topics(db)
-        if db.execute("""SELECT 1 FROM development_pending p
-                         LEFT JOIN development d ON p.s=d.s AND p.i=d.i
-                         WHERE d.i IS NULL LIMIT 1""").fetchone():
-            raise ValueError("待同步记录缺少原单")
+        # The app acknowledges by exact scope, task UUID and revision UUID.
+        for scope, task, revision, original in db.execute("""
+                SELECT p.s,p.i,p.r,d.i FROM development_pending p
+                LEFT JOIN development d ON d.s COLLATE BINARY=p.s AND d.i COLLATE BINARY=p.i"""):
+            if original is None:
+                raise ValueError("待同步记录缺少原单")
+            if (not isinstance(scope, str) or "\x00" in scope
+                    or not canonical_uuid(task) or not canonical_uuid(revision)):
+                raise ValueError("待同步分区、原单编号或版本编号格式无效")
         check_jobs(db)
         if "help_draft_attempt" in schema:
             check_help_attempts(db)
         if "dev_plan" in schema:
             check_plans(db)
-        if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
-                                              LEFT JOIN development d ON d.s=c.s AND d.i=c.i
-                                              WHERE d.i IS NULL LIMIT 1""").fetchone():
-            raise ValueError("接收冲突记录缺少原单")
+        if INBOUND in schema:
+            for scope, task, original in db.execute("""
+                    SELECT c.s,c.i,d.i FROM development_inbound_conflict c
+                    LEFT JOIN development d ON d.s COLLATE BINARY=c.s AND d.i COLLATE BINARY=c.i"""):
+                if original is None:
+                    raise ValueError("接收冲突记录缺少原单")
+                if not isinstance(scope, str) or "\x00" in scope or not canonical_uuid(task):
+                    raise ValueError("接收冲突分区或原单编号格式无效")
         counts = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in schema}
         counts["unconfirmed"] = db.execute("SELECT count(*) FROM e WHERE p=1").fetchone()[0]
     return dict(format=1, schema=1, sha256=digest(path), counts=counts)

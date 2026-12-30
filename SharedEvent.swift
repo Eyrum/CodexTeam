@@ -13,12 +13,39 @@ struct Topic: Codable, Equatable, Sendable {
     let projectId: String
     let conversationId: String
 
+    private static func validSpelling(_ name: String) -> Bool {
+        name.range(of: #"\A[\p{L}\p{N}][\p{L}\p{N}_.-]{0,63}\z"#, options:.regularExpression) != nil
+    }
+
+    // Some valid letters (e.g. U+0958) expand in NFC. After trying the
+    // original input rule, count complete expansions as one letter each.
+    private static let expansions: [String] = {
+        let ranges = [0x0900...0x0FFF, 0xFB1D...0xFB4E] // Indic, Tibetan and Hebrew exclusions
+        var values = [String]()
+        for range in ranges {
+            for value in range {
+                guard let scalar = Unicode.Scalar(value) else { continue }
+                let saved = String(scalar).precomposedStringWithCanonicalMapping
+                if saved.unicodeScalars.count > 1 && validSpelling(String(scalar)) { values.append(saved) }
+            }
+        }
+        return values.sorted { $0.unicodeScalars.count > $1.unicodeScalars.count }
+    }()
+
+    private static func validName(_ name: String) -> Bool {
+        if validSpelling(name) { return true }
+        guard name.unicodeScalars.count <= 64 * 3,
+              name.unicodeScalars.contains(where:{ $0.properties.generalCategory == .nonspacingMark }),
+              name.utf8.elementsEqual(name.precomposedStringWithCanonicalMapping.utf8) else { return false }
+        let compact = expansions.reduce(name) { $0.replacingOccurrences(of:$1, with:"X", options:.literal) }
+        return compact.unicodeScalars.count < name.unicodeScalars.count && validSpelling(compact)
+    }
+
     init(_ project: String, _ conversation: String) throws {
         let project = project.trimmingCharacters(in: .whitespacesAndNewlines)
         let conversation = conversation.trimmingCharacters(in: .whitespacesAndNewlines)
         for name in [project, conversation] {
-            guard name.range(of: #"\A[\p{L}\p{N}][\p{L}\p{N}_.-]{0,63}\z"#,
-                             options: .regularExpression) != nil else {
+            guard Self.validName(name) else {
                 throw Problem("项目和主题使用 1–64 个字母、汉字、数字或 _.-，以文字或数字开头")
             }
         }

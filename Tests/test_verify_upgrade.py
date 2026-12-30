@@ -6,17 +6,51 @@ import tempfile
 import unittest
 from contextlib import closing
 
-from verify_upgrade import check_orders, check_saved_orders, database
+import history_snapshot as snapshot
+from verify_upgrade import check_orders, check_rollback_cli, check_saved_orders, database
+
+
+ORIGINAL = "AAAAAAAA-1234-4321-8000-000000000001"
+EXTRA = "AAAAAAAA-1234-4321-8000-000000000002"
+REVISION = "BBBBBBBB-1234-4321-8000-000000000003"
 
 
 class UpgradeChecks(unittest.TestCase):
+    def test_rollback_cli_with_two_stopped_histories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            before, after = root / "before", root / "after"
+            before.mkdir()
+            after.mkdir()
+            digests = {}
+            for side in ("a", "b"):
+                source = root / f"{side}.sqlite"
+                with closing(sqlite3.connect(source)) as db:
+                    db.execute("PRAGMA user_version=1")
+                    for name in snapshot.BUILD_15_TABLES:
+                        db.execute(f"CREATE TABLE {name} ({','.join(snapshot.TABLES[name])})")
+                    db.execute("INSERT INTO development VALUES('scope',?,?)",
+                               (ORIGINAL, json.dumps(dict(taskId=ORIGINAL))))
+                    if side == "a":
+                        db.execute("INSERT INTO e VALUES('scope','review','review',1)")
+                    else:
+                        db.execute("INSERT INTO development_pending VALUES('scope',?,?)", (ORIGINAL, REVISION))
+                    db.commit()
+                    digests[side] = snapshot.backup(source, before / side)["sha256"]
+                    db.execute("UPDATE e SET p=0")
+                    db.execute("INSERT INTO development VALUES('scope',?,?)",
+                               (EXTRA, json.dumps(dict(taskId=EXTRA))))
+                    db.commit()
+                    snapshot.backup(source, after / side)
+            check_rollback_cli(root, before, after, digests)
+
     def test_sender_sync_cannot_hide_behind_correct_recipient(self):
         def call(side, name):
             self.assertEqual(name, "dev_list")
-            return [dict(taskId="original", state="pending", sync="pending")]
+            return [dict(taskId=ORIGINAL, state="pending", sync="pending")]
 
         with self.assertRaisesRegex(ValueError, "a 端待同步"):
-            check_orders(call, "original")
+            check_orders(call, ORIGINAL)
 
     def test_saved_orders(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -27,32 +61,32 @@ class UpgradeChecks(unittest.TestCase):
                 with closing(sqlite3.connect(path)) as db:
                     db.execute("CREATE TABLE development(s,i,j)")
                     db.execute("CREATE TABLE development_pending(s,i,r)")
-                    for identifier, text in [("original", "升级前原单"), ("extra", "升级后新增")]:
+                    for identifier, text in [(ORIGINAL, "升级前原单"), (EXTRA, "升级后新增")]:
                         job = dict(taskId=identifier, text=text, incoming=side == "b",
                                    state="pending", repository="fixture/demo")
                         db.execute("INSERT INTO development VALUES ('scope',?,?)", (identifier, json.dumps(job)))
                     if side == "b":
-                        db.execute("INSERT INTO development_pending VALUES ('scope','original','revision')")
+                        db.execute("INSERT INTO development_pending VALUES ('scope',?,?)", (ORIGINAL, REVISION))
                     db.commit()
 
             def verify(root):
-                check_saved_orders(root, "original", "revision", "extra")
+                check_saved_orders(root, ORIGINAL, REVISION, EXTRA)
 
             verify(root)
-            for side, sql in [
-                ("a", "INSERT INTO development_pending VALUES ('scope','original','revision')"),
-                ("a", "UPDATE development SET j=replace(j,'false','true')"),
-                ("a", "UPDATE development SET j=replace(j,'fixture/demo','other/repo') WHERE i='extra'"),
-                ("b", "UPDATE development_pending SET s='other'"),
-                ("b", "UPDATE development_pending SET r='stale'"),
-                ("b", "UPDATE development_pending SET i='extra'"),
-                ("b", "UPDATE development SET s='other' WHERE i='extra'"),
+            for side, sql, parameters in [
+                ("a", "INSERT INTO development_pending VALUES ('scope',?,?)", (ORIGINAL, REVISION)),
+                ("a", "UPDATE development SET j=replace(j,'false','true')", ()),
+                ("a", "UPDATE development SET j=replace(j,'fixture/demo','other/repo') WHERE i=?", (EXTRA,)),
+                ("b", "UPDATE development_pending SET s='other'", ()),
+                ("b", "UPDATE development_pending SET r=?", ("BBBBBBBB-1234-4321-8000-000000000004",)),
+                ("b", "UPDATE development_pending SET i=?", (EXTRA,)),
+                ("b", "UPDATE development SET s='other' WHERE i=?", (EXTRA,)),
             ]:
                 with self.subTest(side=side, sql=sql), tempfile.TemporaryDirectory() as copy:
                     damaged = Path(copy).resolve() / "damaged"
                     shutil.copytree(root, damaged)
                     with closing(sqlite3.connect(database(damaged, side))) as db:
-                        db.execute(sql)
+                        db.execute(sql, parameters)
                         db.commit()
                     with self.assertRaisesRegex(ValueError, side + " 端"):
                         verify(damaged)

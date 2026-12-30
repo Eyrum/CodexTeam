@@ -13,8 +13,13 @@ import tempfile
 from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
+import unicodedata
 
 import history_snapshot as snapshot
+
+
+TASK = "AAAAAAAA-1234-4321-8000-000000000001"
+REVISION = "BBBBBBBB-1234-4321-8000-000000000002"
 
 
 class HistorySnapshotTests(unittest.TestCase):
@@ -32,9 +37,9 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("PRAGMA user_version=1")
         for table, columns in snapshot.TABLES.items():
             self.db.execute(f"CREATE TABLE {table} ({','.join(columns)})")
-        self.db.execute("INSERT INTO development VALUES('scope','task',?)",
-                        (json.dumps(dict(taskId="task", text="private-payload")),))
-        self.db.execute("INSERT INTO development_pending VALUES('scope','task','revision')")
+        self.db.execute("INSERT INTO development VALUES('scope',?,?)",
+                        (TASK, json.dumps(dict(taskId=TASK, text="private-payload"))))
+        self.db.execute("INSERT INTO development_pending VALUES('scope',?,?)", (TASK, REVISION))
         self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
@@ -48,6 +53,33 @@ class HistorySnapshotTests(unittest.TestCase):
         snapshot.restore(self.copy, self.destination)
         with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
             self.assertEqual(db.execute("SELECT * FROM remembered_topic").fetchall(), [(device, raw)])
+
+    def test_remembered_topic_restore_normalized_expansions(self):
+        device = base64.b64encode(bytes(32)).decode()
+        # The Swift initializer accepts U+0958 as a letter, then saves its
+        # NFC representation, including U+093C and extra stored scalars.
+        saved_name = unicodedata.normalize("NFC", "\u0958" * 64)
+        self.assertEqual(saved_name, "\u0915\u093c" * 64)
+        raw = json.dumps(dict(projectId=saved_name, conversationId="x\u093c"))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        self.assertEqual(snapshot.verify(self.copy), saved)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM remembered_topic").fetchall(), [(device, raw)])
+
+    def test_legacy_combining_names_count_characters(self):
+        device = base64.b64encode(bytes(32)).decode()
+        for index, name in enumerate(("x\u093c" * 64, "x\u0903", "x\u20dd", "x\u200d", "x" + "\u093c"*64)):
+            with self.subTest(index=index):
+                self.db.execute("DELETE FROM remembered_topic")
+                raw = json.dumps(dict(projectId=name, conversationId="restore"))
+                self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+                self.db.commit()
+                copy = self.root / str(index)
+                saved = snapshot.backup(self.source, copy)
+                self.assertEqual(snapshot.restore(copy, self.root / ("restore-" + str(index))), saved)
 
     def test_duplicate_device_and_damaged_saved_topic(self):
         device = base64.b64encode(bytes(32)).decode()
@@ -77,7 +109,8 @@ class HistorySnapshotTests(unittest.TestCase):
         cases = [("private", valid), (device, "private"), (device, "{}"),
                  (device, '{"projectId":"private","projectId":"x","conversationId":"y"}')]
         cases.extend((device, json.dumps(dict(projectId="private", conversationId=value)))
-                     for value in ("", "-x", "a/b", "x"*65, "a\n", 1, None))
+                     for value in ("", "-x", "a/b", "x"*65, "x\u093c"*65, "a\n", "a-\u093c", "\u093c",
+                                   "\u0915\u093c" * 65, 1, None))
         for key, raw in cases:
             with self.subTest(raw=raw):
                 self.db.execute("DELETE FROM remembered_topic")
@@ -231,7 +264,7 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertIn("接收冲突 旧库未记录", out.getvalue())
         self.assertEqual((counts["development"], counts["development_pending"], counts["unconfirmed"]), (1, 1, 1))
         with closing(sqlite3.connect(self.destination / "events.sqlite")) as db:
-            self.assertEqual(db.execute("SELECT r FROM development_pending").fetchall(), [("revision",)])
+            self.assertEqual(db.execute("SELECT r FROM development_pending").fetchall(), [(REVISION,)])
             self.assertEqual(db.execute("SELECT name FROM member_alias").fetchall(), [("private-alias",)])
         self.assertEqual(self.db.execute("SELECT count(*) FROM development_pending").fetchone(), (0,))
         for path in (self.copy, self.destination, self.copy / "snapshot.json",
@@ -241,14 +274,14 @@ class HistorySnapshotTests(unittest.TestCase):
     def test_inbound_conflict_without_outbox(self):
         self.db.execute("DELETE FROM development_pending")
         self.db.execute("CREATE TABLE development_inbound_conflict(s,i,PRIMARY KEY(s,i))")
-        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope','task')")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope',?)", (TASK,))
         self.db.commit()
         saved = snapshot.backup(self.source, self.copy)
         self.assertEqual(saved["counts"][snapshot.INBOUND], 1)
         self.assertEqual(saved["counts"]["development_pending"], 0)
         self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
         with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
-            self.assertEqual(db.execute("SELECT * FROM development_inbound_conflict").fetchall(), [("scope", "task")])
+            self.assertEqual(db.execute("SELECT * FROM development_inbound_conflict").fetchall(), [("scope", TASK)])
         self.db.execute("UPDATE development_inbound_conflict SET s='other'")
         self.db.commit()
         with self.assertRaisesRegex(ValueError, "接收冲突记录缺少原单"):
@@ -256,6 +289,27 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("ALTER TABLE development_inbound_conflict ADD COLUMN invalid")
         with self.assertRaisesRegex(ValueError, "表结构"):
             snapshot.backup(self.source, self.root / "invalid")
+
+    def test_inbound_id_must_be_canonical_even_when_the_original_matches(self):
+        self.db.execute("DELETE FROM development_pending")
+        self.db.execute("CREATE TABLE development_inbound_conflict(s,i,PRIMARY KEY(s,i))")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope',?)", (TASK,))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(sealed)) as copy:
+            for db in (self.db, copy):
+                db.execute("UPDATE development SET i=?,j=?", (TASK.lower(), json.dumps(dict(taskId=TASK.lower()))))
+                db.execute("UPDATE development_inbound_conflict SET i=?", (TASK.lower(),))
+                db.commit()
+        (self.copy / "snapshot.json").write_text(json.dumps(dict(saved, sha256=snapshot.digest(sealed))))
+        target = self.root / "bad-marker"
+        with self.assertRaisesRegex(ValueError, "接收冲突.*编号格式无效"):
+            snapshot.backup(self.source, target)
+        with self.assertRaisesRegex(ValueError, "接收冲突.*编号格式无效"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(target.exists())
+        self.assertFalse(self.destination.exists())
 
     def test_existing_directories_never_overwritten(self):
         saved = snapshot.backup(self.source, self.copy)
@@ -512,10 +566,42 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "表结构"):
             snapshot.backup(self.source, self.destination)
 
+    def test_invalid_pending_keys_block_backup_and_restore(self):
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        manifest = self.copy / snapshot.MANIFEST
+        target = self.root / "rejected-backup"
+        cases = (
+            ("scope", TASK, REVISION.lower()),
+            ("scope", TASK, REVISION.replace("-", "")),
+            ("scope", TASK, REVISION + "\n"),
+            ("scope", TASK, REVISION.encode()),
+            ("scope", TASK, None),
+            ("scope", TASK.lower(), REVISION),
+            ("scope", "private-task", REVISION),
+            (b"scope", TASK, REVISION),
+            ("scope\x00suffix", TASK, REVISION),
+        )
+        with closing(sqlite3.connect(sealed)) as copy_db:
+            for scope, task, revision in cases:
+                with self.subTest(scope=scope, task=task, revision=revision):
+                    for db in (self.db, copy_db):
+                        db.execute("UPDATE development SET s=?,i=?,j=?",
+                                   (scope, task, json.dumps(dict(taskId=task))))
+                        db.execute("UPDATE development_pending SET s=?,i=?,r=?", (scope, task, revision))
+                        db.commit()
+                    manifest.write_text(json.dumps(dict(saved, sha256=snapshot.digest(sealed))))
+                    with self.assertRaisesRegex(ValueError, "待同步.*编号.*格式无效"):
+                        snapshot.backup(self.source, target)
+                    with self.assertRaisesRegex(ValueError, "待同步.*编号.*格式无效"):
+                        snapshot.restore(self.copy, self.destination)
+                    self.assertFalse(target.exists())
+                    self.assertFalse(self.destination.exists())
+
     @staticmethod
     def reviewed_job():
         reviews = ["00000000-0000-4000-8000-00000000000" + str(n) for n in range(3)]
-        return dict(taskId="task", state="submitted", incoming=True, repository="fixture/mobile",
+        return dict(taskId=TASK, state="submitted", incoming=True, repository="fixture/mobile",
                     prURL="https://github.com/fixture/mobile/pull/12", headSHA="c"*40, tests="third",
                     originalDelivery=dict(headSHA="a"*40, tests="private-payload\nfirst"),
                     prReviews=[dict(reviewId=r, reviewedSHA=sha*40, text="request")
@@ -567,7 +653,7 @@ class HistorySnapshotTests(unittest.TestCase):
 
     def test_unpaired_help_blocks_backup_and_restore(self):
         question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="private", kind="help")
-        job = dict(taskId="task", state="completed", questions=[question],
+        job = dict(taskId=TASK, state="completed", questions=[question],
                    answers=[dict(question, kind="advice")])
         self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
         self.db.commit()
@@ -653,7 +739,7 @@ class HistorySnapshotTests(unittest.TestCase):
             self.assertEqual(snapshot.backup(self.source, path), snapshot.verify(path))
 
     def test_ambiguous_job_and_wrong_task_id(self):
-        for n, raw in enumerate(['{"taskId":"other"}', '{"taskId":"task","taskId":"task"}',
+        for n, raw in enumerate(['{"taskId":"other"}', f'{{"taskId":"{TASK}","taskId":"{TASK}"}}',
                                  'private-payload', '[]']):
             with self.subTest(n=n):
                 self.db.execute("UPDATE development SET j=?", (raw,))

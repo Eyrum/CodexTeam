@@ -64,6 +64,22 @@ func testHistoryStore() throws {
     try db.remember(remembered, for: "device-A")
     try check(HistoryStore(url: url).remembered(for: "device-A") == remembered, "重启恢复")
     try check(db.remembered(for: "device-B") == nil, "设备隔离")
+    let expanded = try Topic(String(repeating:"\u{0958}",count:64), "\u{FB2C}\u{0F43}")
+    try db.remember(expanded, for:"device-A")
+    let reloaded = try HistoryStore(url:url).remembered(for:"device-A")
+    try check(reloaded == expanded && reloaded?.projectId.unicodeScalars.count == 128, "恢复 NFC 展开的主题")
+    let legacy = try Topic("x\u{093C}", "historic")
+    try db.remember(legacy, for:"device-A")
+    try check(HistoryStore(url:url).remembered(for:"device-A") == legacy, "恢复旧版已接受的组合名称")
+    for invalid in ["\u{093C}", String(repeating:"\u{0915}\u{093C}",count:65)] {
+        let raw = try JSONEncoder().encode(["projectId":invalid,"conversationId":"restore"])
+        try db.remember(JSONDecoder().decode(Topic.self,from:raw), for:"device-A")
+        do {
+            _ = try db.remembered(for:"device-A")
+        } catch { continue }
+        throw Problem("损坏的记忆主题被恢复")
+    }
+    print("PASS remembered NFC · expanded letters survive restart, invalid marks and excess length rejected")
     try db.remember(nil, for: "device-A")
     try check(db.remembered(for: "device-A") == nil, "显式解除绑定")
     let fresh = "trusted", source = "legacy"
@@ -132,10 +148,20 @@ private func testImportEvents(_ url: URL) throws {
     for payload in ["broken", #"{"id":"wrong","kind":"ask","text":"private"}"#,
                     #"{"id":"bad","kind":"ask","text":"x","text":"y"}"#,
                     #"{"id":"bad","kind":"ask","text":"x","review":1}"#,
+                    #"{"id":"bad","kind":"ask","text":"\ud800"}"#,
                     #"{"id":"bad","kind":"result","text":"x","parent":"task"}"#] {
         try sql("INSERT INTO e VALUES('old','bad','\(payload)',0)")
         try blocked()
         try sql("DELETE FROM e WHERE i='bad'")
+    }
+    try db.put(SharedEvent(id:"review",kind:"review",text:"shared",parent:nil),in:source,pending:false)
+    for parent in ["review", "task:result"] {
+        try sql("""
+            INSERT INTO e VALUES('old','\(parent):result',
+                '{"id":"\(parent):result","kind":"result","text":"x","parent":"\(parent)"}',0)
+            """)
+        try blocked()
+        try sql("DELETE FROM e WHERE i='\(parent):result'")
     }
     for flag in [1,2] {
         try sql("UPDATE e SET p=\(flag) WHERE s='old' AND i='task'")

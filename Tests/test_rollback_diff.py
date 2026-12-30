@@ -10,6 +10,11 @@ import history_snapshot as snapshot
 import rollback_diff
 
 
+TASK = "AAAAAAAA-1234-4321-8000-000000000001"
+NEXT = "AAAAAAAA-1234-4321-8000-000000000002"
+REVISION = "BBBBBBBB-1234-4321-8000-000000000003"
+
+
 class RollbackDiffTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -22,9 +27,9 @@ class RollbackDiffTests(unittest.TestCase):
         for name, columns in snapshot.TABLES.items():
             self.db.execute(f"CREATE TABLE {name} ({','.join(columns)})")
         self.db.execute("CREATE TABLE development_inbound_conflict(s,i)")
-        self.job = dict(taskId="private-id", state="claimed", text="private-text",
+        self.job = dict(taskId=TASK, state="claimed", text="private-text",
                         progress=dict(seq=1, phase="testing", message="private-summary", updatedAt=1))
-        self.db.execute("INSERT INTO development VALUES('private-scope','private-id',?)", (json.dumps(self.job),))
+        self.db.execute("INSERT INTO development VALUES('private-scope',?,?)", (TASK, json.dumps(self.job)))
         self.before = self.save("before")
 
     def save(self, name):
@@ -39,6 +44,8 @@ class RollbackDiffTests(unittest.TestCase):
         result = out.getvalue() + err.getvalue()
         self.assertNotIn("private", result)
         self.assertNotIn(str(self.root), result)
+        self.assertNotIn(TASK, result)
+        self.assertNotIn(REVISION, result)
         return result
 
     def test_key_order_and_read_only(self):
@@ -53,14 +60,14 @@ class RollbackDiffTests(unittest.TestCase):
         self.job["progress"]["seq"] = 2
         self.job["questions"] = [dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="private-question")]
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
-        self.db.execute("INSERT INTO development_pending VALUES('private-scope','private-id','private-version')")
-        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope','private-id')")
+        self.db.execute("INSERT INTO development_pending VALUES('private-scope',?,?)", (TASK, REVISION))
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope',?)", (TASK,))
         result = self.report(self.save("after"), 1)
         for label in ("原单", "进度", "问答", "待发版本", "接收冲突"):
             self.assertIn(label + "变化 1 单", result)
 
     def test_unchanged_outstanding_receipts_still_require_review(self):
-        self.db.execute("INSERT INTO development_pending VALUES('private-scope','private-id','private-version')")
+        self.db.execute("INSERT INTO development_pending VALUES('private-scope',?,?)", (TASK, REVISION))
         self.before = self.save("pending")
         result = self.report(self.save("pending-again"), 1)
         self.assertIn("原单变化 0 单", result)
@@ -69,8 +76,8 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertNotIn("记录一致", result)
 
     def test_conflict_and_pending_overlap_counted_once(self):
-        self.db.execute("INSERT INTO development_pending VALUES('private-scope','private-id','private-version')")
-        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope','private-id')")
+        self.db.execute("INSERT INTO development_pending VALUES('private-scope',?,?)", (TASK, REVISION))
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope',?)", (TASK,))
         self.before = self.save("both")
         result = self.report(self.save("both-again"), 1)
         self.assertEqual(result.count("接收冲突 1 单 · 重叠 1 单 · 合计 1 单"), 2)
@@ -109,7 +116,7 @@ class RollbackDiffTests(unittest.TestCase):
         self.job.update(incoming=False)
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
         self.db.execute("INSERT INTO dev_plan VALUES('private-plan',?)", (json.dumps(dict(id="private-plan")),))
-        self.db.execute("INSERT INTO dev_child VALUES('private-plan',1,'private-scope','private-id')")
+        self.db.execute("INSERT INTO dev_child VALUES('private-plan',1,'private-scope',?)", (TASK,))
         self.before = self.save("assigned")
         self.assertIn("记录一致", self.report(self.save("unchanged"), 0))
         self.db.execute("UPDATE dev_plan SET j=?", (json.dumps(dict(id="private-plan", title="private-title")),))
@@ -122,12 +129,12 @@ class RollbackDiffTests(unittest.TestCase):
     def test_missing_handoff_without_job_change(self):
         self.job.update(incoming=False, state="blocked", closed=True)
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
-        self.db.execute("INSERT INTO development VALUES('other','next',?)",
-                        (json.dumps(dict(taskId="next", incoming=False)),))
+        self.db.execute("INSERT INTO development VALUES('other',?,?)",
+                        (NEXT, json.dumps(dict(taskId=NEXT, incoming=False))))
         self.db.execute("INSERT INTO dev_plan VALUES('work',?)", (json.dumps(dict(id="work")),))
-        self.db.execute("INSERT INTO dev_child VALUES('work',1,'private-scope','private-id')")
-        self.db.execute("INSERT INTO dev_child VALUES('work',2,'other','next')")
-        self.db.execute("INSERT INTO dev_handoff VALUES('private-id','next')")
+        self.db.execute("INSERT INTO dev_child VALUES('work',1,'private-scope',?)", (TASK,))
+        self.db.execute("INSERT INTO dev_child VALUES('work',2,'other',?)", (NEXT,))
+        self.db.execute("INSERT INTO dev_handoff VALUES(?,?)", (TASK, NEXT))
         self.before = self.save("handed-off")
         self.db.execute("DELETE FROM dev_handoff")
         self.assertIn("交接新增 0 条 · 缺少 1 条", self.report(self.save("lost"), 1))
@@ -148,7 +155,7 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertIn("没有开发单", self.report(self.save("empty-after"), 1))
 
     def test_unknown_conflict_is_not_a_confirmed_change(self):
-        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope','private-id')")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('private-scope',?)", (TASK,))
         after = self.save("with-conflict")
         self.db.execute("DROP TABLE development_inbound_conflict")
         self.before = self.save("legacy")

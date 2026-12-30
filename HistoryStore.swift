@@ -90,7 +90,11 @@ final class HistoryStore {
         guard let saved = try rows("SELECT j FROM remembered_topic WHERE device=?", [device], Topic.self).first else {
             return nil
         }
-        return try Topic(saved.projectId, saved.conversationId)
+        let topic = try Topic(saved.projectId, saved.conversationId)
+        guard topic == saved else {
+            throw Problem("上次绑定的项目或主题无效")
+        }
+        return topic
     }
 
     func remember(_ topic: Topic?, for device: String) throws {
@@ -105,6 +109,7 @@ final class HistoryStore {
     // Migration can expose historical text to future model requests. Check
     // the entire confirmed partition, not just the recent window shown on bind.
     private func validateImportEvents(in scope: String) throws {
+        let problem = Problem("共享事件、确认状态或结果引用异常，未迁移。请保留原库并核对备份。")
         let invalid = try rows("""
             SELECT 1 FROM e AS event WHERE event.s=? AND CASE
                 WHEN typeof(event.p)<>'integer' OR event.p NOT IN (0,1) THEN 1
@@ -122,12 +127,14 @@ final class HistoryStore {
                     event.i IS NOT (json_extract(event.j,'$.parent') || ':result')
                     OR NOT EXISTS(SELECT 1 FROM e AS original
                                   WHERE original.s=event.s AND original.p=0
-                                    AND original.i=json_extract(event.j,'$.parent'))
+                                    AND original.i=json_extract(event.j,'$.parent')
+                                    AND CASE WHEN json_valid(original.j)
+                                        THEN json_extract(original.j,'$.kind') IN ('ask','delegate')
+                                        ELSE 0 END)
                 ELSE 0 END LIMIT 1
             """, [scope], Int.self)
-        guard invalid.isEmpty else {
-            throw Problem("共享事件、确认状态或结果引用异常，未迁移。请保留原库并核对备份。")
-        }
+        guard invalid.isEmpty else { throw problem }
+        _ = try rows("SELECT j FROM e WHERE s=? AND p=0", [scope], SharedEvent.self, decodingError:problem)
     }
 
     func importConfirmed(from old: String, into current: String) throws {

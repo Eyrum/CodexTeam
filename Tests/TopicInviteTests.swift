@@ -4,8 +4,14 @@ func testTopicInvites() throws {
     let topic = try Topic(" 项目\n", "  reverse-review\t")
     let other = try Topic("项目", "other")
     require(topic.projectId == "项目" && topic.conversationId == "reverse-review", "trim")
-    for bad in ["  ", " a b ", "a/b", "-name", String(repeating: "a", count: 65)] {
+    for bad in ["  ", " a b ", "a/b", "-name", String(repeating: "a", count: 65),
+                "\u{093C}", String(repeating:"\u{0915}\u{093C}", count:65)] {
         require((try? Topic("p", bad)) == nil, "invalid id")
+    }
+    for scalar in ["\u{0958}", "\u{0F43}", "\u{FB2C}"] {
+        let full = try Topic("p", String(repeating:scalar,count:64))
+        let normalized = try Topic("p", full.conversationId)
+        require(normalized == full, "NFC topic did not round trip")
     }
     func fresh() -> TopicInvites { TopicInvites(remote: TopicInvites.capabilities) }
     var a = fresh(), b = fresh()
