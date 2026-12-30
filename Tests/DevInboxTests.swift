@@ -22,6 +22,30 @@ func testDevInbox() throws {
     let submitted = try original.mirroring(claimed.changing("dev_report",[
         "prURL":"https://github.com/org/Project/pull/1","headSHA":String(repeating:"a",count:40),"tests":"ok"]))
 
+    // A round may reuse an ID from another job. Never widen a task deep link.
+    let roundID = UUID()
+    let asked = try claimed.clarifying("dev_clarify",questionId:roundID,text:"private question")
+    let questionOwner = try original.mirroring(asked,supportsLifecycle:true,supportsClarification:true)
+    let answered = try questionOwner.clarifying("dev_answer",questionId:roundID,text:"private answer")
+    let seen = try asked.receivingReview(answered.reviewPacket(),supportsClarification:true)
+    let helpID = UUID()
+    let help = try seen.clarifying("dev_request_help",questionId:helpID,text:"private help")
+    let reviewed = try submitted.requestingReview(DevPRReview(reviewId:roundID,
+        reviewedSHA:String(repeating:"a",count:40),text:"private review"))
+    let prefix = roundID.uuidString.prefix(8).lowercased()
+    for job in [asked,questionOwner,answered,seen,help] {
+        let row = item(job)
+        precondition(row.matchesSearch(" Q: " + prefix + " ") && row.matchesSearch("q:" + roundID.uuidString))
+        precondition(!row.matchesSearch("r:" + prefix) && !row.matchesSearch(roundID.uuidString))
+        precondition(!row.matchesSearch("private") && !row.matchesSearch("q: "))
+    }
+    precondition(item(help).matchesSearch("q:" + helpID.uuidString))
+    precondition(item(reviewed).matchesSearch("R:" + prefix))
+    precondition(!item(reviewed).matchesSearch("q:" + prefix) && !item(reviewed).matchesSearch("r:"))
+    precondition(!item(reviewed).matchesSearch("private review"))
+    precondition(!item(original).matchesSearch("q:" + original.id.uuidString))
+    print("PASS inbox search · question, help and review IDs, historical rounds and task isolation")
+
     let cases: [(Item, Item.Attention?)] = [
         (item(original), .checkDelivery), (item(incoming), .reviewRequest),
         (item(approved,ready:false), .claim), (item(approved,waking:true), nil),
