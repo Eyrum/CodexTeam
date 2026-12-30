@@ -1,6 +1,7 @@
 """Create, check or stage a local Codex Team history copy. Never replace a live store."""
 import argparse
 import atexit
+import base64
 from contextlib import closing, contextmanager
 import ctypes
 import errno
@@ -265,6 +266,39 @@ def unique_fields(pairs):
     return item
 
 
+def check_remembered_topics(db):
+    invalid = "记忆主题或设备标记无效，请在原应用核对上次绑定"
+    if db.execute("SELECT 1 FROM remembered_topic GROUP BY device HAVING count(*) > 1 LIMIT 1").fetchone():
+        raise ValueError(invalid)
+    category = None
+    for device, raw in db.execute("SELECT device,j FROM remembered_topic"):
+        try:
+            key = base64.b64decode(device, validate=True)
+            topic = json.loads(raw, object_pairs_hook=unique_fields)
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError(invalid) from None
+        if (len(key) != 32 or base64.b64encode(key).decode("ascii") != device or
+                not isinstance(raw, str) or not isinstance(topic, dict)):
+            raise ValueError(invalid)
+        if category is None:
+            # Match Topic.init's ICU letter and number categories on this Mac,
+            # including letters newer than the system Python Unicode database.
+            try:
+                category = ctypes.CDLL("/usr/lib/libicucore.dylib").u_charType
+            except (OSError, AttributeError):
+                raise ValueError("无法读取系统字符分类，未核对记忆主题") from None
+            category.argtypes = [ctypes.c_int32]
+            category.restype = ctypes.c_int8
+        for name in (topic.get("projectId"), topic.get("conversationId")):
+            if not isinstance(name, str) or not 1 <= len(name) <= 64:
+                raise ValueError(invalid)
+            for index, char in enumerate(name):
+                if index and char in "_.-":
+                    continue
+                if category(ord(char)) not in (1, 2, 3, 4, 5, 9, 10, 11):
+                    raise ValueError(invalid)
+
+
 def check_jobs(db):
     for task, raw in db.execute("SELECT i,j FROM development"):
         try:
@@ -309,6 +343,7 @@ def describe(path):
         schema = check_schema(db)
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
+        check_remembered_topics(db)
         if db.execute("""SELECT 1 FROM development_pending p
                          LEFT JOIN development d ON p.s=d.s AND p.i=d.i
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
@@ -564,6 +599,7 @@ def main(args=None):
           f" · 求助起草尝试 {counts.get('help_draft_attempt', '旧库未记录')}"
           f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts.get('dev_plan', '旧库未记录')}"
           f" · 分工单 {counts.get('dev_child', '旧库未记录')} · 交接 {counts.get('dev_handoff', '旧库未记录')}"
+          f" · 记忆主题 {counts['remembered_topic']}"
           f" · SHA-256 {result['sha256']}")
 
 
