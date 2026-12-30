@@ -181,13 +181,20 @@ struct RuntimeInfo: Encodable, Equatable {
         }
         if rejectedSync.contains(id) {
             notes.append("发送冲突：对端未接受本机版本。请先确认对端有对应原单，再核对状态。")
-        } else if pendingSync[id] != nil {
+        } else if let revision = pendingSync[id] {
             if !supportsSync || !supports(job) || (!job.incoming && !supportsLifecycle) {
                 notes.append("本机有待发记录，当前连接不支持此单的补发。请核对可信连接和双方版本。")
             } else if remoteBinding == nil {
                 notes.append("本机有待发记录，正在等待对端绑定同一主题。")
             } else {
-                notes.append("本机版本待对端确认。")
+                switch syncQueue.stage(taskID:id, revision:revision) {
+                case .queued:
+                    notes.append("本机版本排队等待补发，暂未占用同步名额。")
+                case .active(let seconds):
+                    notes.append("本机版本同步中，本轮等待回执最多 \(seconds) 秒，超时后自动重新排队。")
+                case nil:
+                    notes.append("本机版本待对端确认。")
+                }
             }
         }
         if replaying.contains(id) && !inboundConflicts.contains(id) && !rejectedSync.contains(id) {
@@ -1345,7 +1352,10 @@ extension Peer {
 
     private func flushSync() {
         guard online, supportsSync, let topic, let remoteBinding else { return }
-        for attempt in syncQueue.poll(now:uptime) {
+        let attempts = syncQueue.poll(now:uptime)
+        // A retry can change the displayed stage without changing pendingSync.
+        if !attempts.isEmpty { objectWillChange.send() }
+        for attempt in attempts {
             guard pendingSync[attempt.taskID] == attempt.revision,
                   let item = try? job(attempt.taskID),
                   supports(item), item.incoming || supportsLifecycle,
