@@ -206,6 +206,8 @@ extension InviteLoopback {
                     let baseline = ["--expect-counts",String(total),String(closed)]
                     let accepted = try await runInboxTool(worker,topic:topic,arguments:args + baseline)
                     try check(accepted == text)
+                    let originalPair = try InboxComparison(second,first)
+                    try check(originalPair.checkingCounts(total:String(total),closed:String(closed)).matched)
                     guard total > 1, let omitted = first.jobs.first(where:{ !$0.value.closed })?.key,
                           second.jobs[omitted] != nil else { throw Problem("缺少可用于核对共同缺单的原单") }
                     let reduced = try [first,second].map { record in
@@ -220,11 +222,49 @@ extension InviteLoopback {
                     let matched = try await runInboxTool(worker,topic:topic,arguments:reducedArgs)
                     try check(matched.contains("两份收件箱记录一致 · \(total-1) 单"))
                     let blocked = try await runInboxTool(worker,topic:topic,arguments:reducedArgs + baseline,expectFailure:true)
-                    let expected = ["A","B"].map {
-                        "待核对 · \($0) 端预期共 \(total) 单、关闭 \(closed) 单，实际共 \(total-1) 单、关闭 \(closed) 单"
-                    }.joined(separator:"\n") + "\n"
+                    let countIssues = ["A","B"].map {
+                        "\($0) 端预期共 \(total) 单、关闭 \(closed) 单，实际共 \(total-1) 单、关闭 \(closed) 单"
+                    }
+                    let expected = countIssues.map { "待核对 · " + $0 }.joined(separator:"\n") + "\n"
                     try check(blocked == expected)
                     print("PASS offline inbox baseline · exact counts and both sides missing the same job")
+
+                    let reducedA = try InboxRecord.load(URL(fileURLWithPath:reduced[0]))
+                    let reducedB = try InboxRecord.load(URL(fileURLWithPath:reduced[1]))
+                    let reducedPair = try InboxComparison(reducedA,reducedB)
+                    let checkedPair = reducedPair.checkingCounts(total:String(total),closed:String(closed))
+                    try check(reducedPair.matched && !checkedPair.matched && checkedPair.issues == countIssues)
+                    let missingB = try InboxComparison(first,reducedB)
+                    try check(missingB.issues.contains { $0.contains("B 端缺单") })
+                    let checkedMissingB = missingB.checkingCounts(total:String(total),closed:String(closed))
+                    try check(checkedMissingB.issues == missingB.issues + Array(countIssues.suffix(1)))
+                    let invalid = originalPair.checkingCounts(total:String(total),closed:String(total+1))
+                    try check(!invalid.matched && invalid.issues.count == 1)
+
+                    let otherCounts = try InboxRecord.load(URL(fileURLWithPath:batchFiles[0])).counts
+                    try check(otherCounts.total != total)
+                    let reducedBatch = Array(batchFiles.prefix(2)) + reduced
+                    let batchCommand = ["Tests/compare_inbox.py","compare-many","2"]
+                    for order in [[0,1,2,3],[3,0,1,2]] {
+                        let otherA = order.firstIndex(of:0)! + 1
+                        let recoveryA = order.firstIndex(of:2)! + 1
+                        let recoveryB = order.firstIndex(of:3)! + 1
+                        let expectations = ["--expect-counts",String(recoveryB),String(total),String(closed),
+                                            "--expect-counts",String(otherA),String(otherCounts.total),String(otherCounts.closed)]
+                        let full = try await runInboxTool(worker,topic:topic,
+                            arguments:batchCommand + order.map { batchFiles[$0] } + expectations)
+                        try check(full.hasPrefix("2 组清单分别一致\n"))
+                        let reducedCommand = batchCommand + order.map { reducedBatch[$0] }
+                        let withoutCounts = try await runInboxTool(worker,topic:topic,arguments:reducedCommand)
+                        try check(withoutCounts.hasPrefix("2 组清单分别一致\n"))
+                        let difference = try await runInboxTool(worker,topic:topic,
+                            arguments:reducedCommand + expectations,expectFailure:true)
+                        try check(difference.hasPrefix("待核对 · 2 个轮次中 1 组一致\n"))
+                        try check(difference.contains("输入位置 · A 端第 \(recoveryA) 份，B 端第 \(recoveryB) 份"))
+                        try check(countIssues.allSatisfy { difference.contains($0) })
+                        try check(!difference.contains(folder.path) && !difference.contains(first.round))
+                    }
+                    print("PASS E2E batch recovery counts · reordered exported records, shared omissions and Swift issue preservation")
                     let other = try await exportInbox(workers[2],topic:topic,scope:targets[2].scope,side:"B",round:a.round.uuidString)
                     wrongMember = other
                     let wrong = try await runInboxTool(worker,topic:topic,arguments:Array(args.dropLast()) + [other],expectFailure:true)

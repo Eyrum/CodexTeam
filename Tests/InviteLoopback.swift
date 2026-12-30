@@ -77,6 +77,14 @@ private actor DelayedTrustStore: DeviceKeyStore {
         try await wait("timing listener") { !a.trustedAddress.isEmpty }
         try await b.joinTrusted(a.trustedAddress)
         try await wait("timing handshake") { a.online && b.online }
+        // Issue an already-due receiver deadline to exercise the scheduled
+        // timeout (no click) independently of the delayed button path below.
+        b.testConnectionTime = start.advanced(by:.seconds(-60))
+        try a.invite(topic)
+        try await wait("automatic expiry receipt") { !a.invites.pending }
+        guard !b.invites.pending, a.invites.status.contains("已超时"), b.invites.status.contains("已超时"),
+              a.topic == nil, b.topic == nil else { throw Problem("接收端未自动退回过期邀请") }
+        advance(0)
         try a.invite(topic)
         try await wait("incoming timed invitation") { b.invites.incoming != nil }
         guard let timed = b.invites.incoming else { throw Problem("未收到邀请") }

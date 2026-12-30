@@ -85,25 +85,40 @@ def check_checklist(output, version, build, private, *details):
     require(all(value not in output for value in private), "现场清单暴露了记录细节")
 
 
-def check_field_cli(exercise, output):
+def check_field_cli(exercise, output, *, roles=None, simulated_lan=False):
     # Only synthetic copies in the disposable workspace receive test verdicts.
     template = output[output.index(CHECKLIST):]
     filled = template.replace("____", "fixture").replace("| 待验 | |", "| 通过 | fixture-01 |")
     sheet = exercise / "fixture.md"
-    for text, status, marker in (
-        (template, 1, "物理设备 · 待验"),
-        (filled, 0, "11 项均填写通过并附有记录号"),
-        (filled.replace("现场项目", "未知列", 1), 2, "无法检查"),
-    ):
+    cases = [
+        (template, 1, "物理设备 · 待验", None),
+        (filled, 0, "11 项均填写通过并附有记录号", None),
+        (filled.replace("现场项目", "未知列", 1), 2, "无法检查", None),
+    ]
+    if simulated_lan:
+        cases.extend([
+            (template, 1, "物理设备 · 待验", roles),
+            (filled, 0, "11 项均填写通过并附有记录号", roles),
+            (filled, 1, "角色数或启动会话不符", 3 if roles != 3 else 4),
+            (filled.replace("的响应记录", "的其他记录", 1), 1, "响应成员不符", roles),
+            (filled + "\n本机回环 · 混入\n", 1, "唯一的多机局域网演练摘要", roles),
+        ])
+    elif roles:
+        cases.append((filled, 1, "唯一的多机局域网演练摘要", roles))
+    for text, status, marker, expected_roles in cases:
         sheet.write_text(text, encoding="utf-8")
+        args = ["--expect-lan-roles", str(expected_roles)] if expected_roles else []
         result = subprocess.run(
-            [sys.executable, "-I", "-B", Path(__file__).with_name("check_field.py"), sheet],
+            [sys.executable, "-I", "-B", Path(__file__).with_name("check_field.py"), sheet, *args],
             cwd=exercise, capture_output=True, encoding="utf-8", timeout=10,
         )
         require(result.returncode == status and marker in (result.stderr if status == 2 else result.stdout),
                 f"现场清单检查结果不符，预期退出码 {status}")
-        if status == 1:
+        if text == template:
             require(result.stdout.count(" · 待验") == 11, "现场清单必须保留全部待验项")
+        if expected_roles:
+            require("未读取原始角色记录" in result.stdout and
+                    ("11 项均填写通过" in result.stdout) == (status == 0), "现场摘要误报或缺少范围提示")
         if status != 2:
             require("未验证证据" in result.stdout, "填写核对缺少证据范围提示")
         require(sheet.read_text(encoding="utf-8") == text, "填写核对改变了清单")
@@ -340,8 +355,21 @@ def check_local_round(exercise, binary, kind, count, previous_member):
         )
         blank = success(menu(kind, 6, ""), "空白现场清单")
         check_checklist(blank, record["version"], record["build"], private, "未载入多人记录")
-        check_field_cli(exercise, field)
-        check_field_cli(exercise, blank)
+        check_field_cli(exercise, field, roles=expected)
+        check_field_cli(exercise, blank, roles=expected)
+        # Synthetic copies test Swift menu 6 -> Python CLI compatibility only.
+        # Original local receipts are checked again below and stay unchanged.
+        for mode in ("bonjour", "lan"):
+            copies = []
+            for path, receipt in entries:
+                data = replace_field(path.read_bytes(), "mode", "local", mode)
+                if mode == "lan" and receipt["slot"] == 0:
+                    data = replace_field(data, "distinctBoots", 1, expected)
+                copies.append(data)
+            directory = write_case(exercise, f"fixture-{mode}", copies)
+            simulated = success(menu(kind, 6, directory), "合成演练摘要")
+            check_field_cli(exercise, simulated, roles=expected, simulated_lan=mode == "lan")
+        print(f"PASS E2E field roles · {expected} 份角色 · 合成摘要与菜单一致，非实机结论", flush=True)
         print(f"PASS E2E field CLI · {count} 名成员 · 待验、模拟填写与格式错误", flush=True)
     check_round_failures(
         exercise, menu, save_failure, kind, verified, entries, private, prefixes, previous_member,

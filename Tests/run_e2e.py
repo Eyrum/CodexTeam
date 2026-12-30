@@ -93,11 +93,13 @@ def main():
     checks = ["PASS inbox race", "PASS inbox takeover", "PASS concurrent claim", "PASS offline MCP"]
     rules = ["PASS inbox ownership", "PASS remembered NFC", "PASS import events", "PASS archive preflight", "PASS plan filters",
              "PASS sync rebind", "PASS inbox search", "PASS submission draft", "PASS recovery overview",
-             "PASS offline inbox counts", "PASS reply locations", "PASS wake branch preflight"]
+             "PASS offline inbox counts", "PASS reply locations", "PASS wake branch preflight",
+             "PASS invitation deadlines", "PASS connection heartbeat", "PASS offline recovery counts"]
     restore = ["PASS U+E0101 · current · UTF-8 preserved", "PASS delayed trust load", "PASS discovery restart",
                "PASS import consent", "PASS receipt list", "PASS removal events", "PASS wake confirmation",
                "PASS intake audit", "PASS intake history", "PASS quota menu revision", "PASS quota detail",
-               "PASS model quota", "PASS sync markers", "PASS sync diagnostics", "PASS trusted restore"]
+               "PASS model quota", "PASS sync markers", "PASS sync diagnostics", "PASS trusted restore",
+               "PASS E2E recovery review counts"]
     if legacy.is_dir():
         verify.extend(["--compat-dir", legacy])
         checks.extend(["PASS legacy 0.1", "PASS legacy 0.2", "PASS legacy 0.4", "PASS legacy inbox"])
@@ -115,17 +117,20 @@ def main():
          ["PASS E2E wake branch collision", "PASS E2E wake launch failure", "PASS E2E wake interruption",
           "PASS E2E wake MCP scope", "PASS E2E offline project wake"]),
         ("解压应用 MCP、收件箱接管与并发领取", verify, checks),
-        ("双向文本、收件箱、权限与主题切换", [runner / "loopback", "--test-inbox-sync"],
+        ("邀请到期、心跳重连、双向文本、权限与主题恢复", [runner / "loopback", "--test-inbox-sync"],
          ["PASS E2E bidirectional text", "PASS E2E draft retry", "PASS E2E recovery overview", "PASS E2E topic roundtrip",
+          "PASS E2E invitation timeout", "PASS E2E heartbeat reconnect", "PASS E2E refusal scope", "PASS E2E recovery filters",
           "PASS inbox readiness and counts", "PASS inbox recovery details · GitHub", "PASS inbox recovery details · Codeup"]),
         ("成员收件箱与批量清单", [runner / "loopback", "--test-member-inbox"],
-         ["PASS member inbox isolation", "PASS batch inbox positions", "PASS batch selection", "PASS offline inbox baseline"]),
+         ["PASS member inbox isolation", "PASS batch inbox positions", "PASS batch selection", "PASS offline inbox baseline",
+          "PASS E2E batch recovery counts"]),
         ("分派、交接与归档拒绝", [runner / "loopback", "--test-plan-blocks"], ["PASS plan controls · enforce"]),
         ("权限、同步、备份恢复及模拟交付", [runner / "loopback", "--test"], restore),
         ("双端菜单与记录核对", [*python, scripts / "run_receipt_e2e.py", binary, "pair"],
          ["PASS E2E pair receipts", "PASS E2E pair transport", "PASS E2E pair auto"]),
         ("2 至 4 名成员的交接、记录及现场清单", [*python, scripts / "run_receipt_e2e.py", binary, "team"],
          ["PASS E2E team receipts", *(f"PASS E2E field CLI · {n} 名成员" for n in (2, 3, 4)),
+          *(f"PASS E2E field roles · {n} 份角色" for n in (3, 4, 5)),
           *(f"PASS E2E team auto · {n} 名成员" for n in (2, 3, 4))]),
     ]
     if legacy.is_dir():
