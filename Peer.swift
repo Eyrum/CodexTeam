@@ -189,6 +189,7 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private var remoteBinding: UUID?
     private func updateRemoteBinding(_ value: UUID?) {
         guard value != remoteBinding else { return }
+        if remoteBinding != nil { syncQueue.remoteBindingEnded() }
         inboxRevision = UUID()
         if remoteBinding != nil { clearIntake(.remote) }
         else { intakeVersion = UUID() } // Discard actions from the waiting state.
