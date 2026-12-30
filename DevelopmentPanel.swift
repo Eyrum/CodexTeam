@@ -5,8 +5,7 @@ struct DevelopmentPanel: View {
     @ObservedObject var peer: Peer
     let topic: Topic
     @Environment(\.dismiss) private var dismiss
-    @State private var repository = ""
-    @State private var request = ""
+    @State private var submission = DevSubmissionDraft()
     @State private var message = ""
     @State private var waiting = false
     @State private var filter = DevInboxItem.Filter.all
@@ -20,7 +19,7 @@ struct DevelopmentPanel: View {
 
     @State private var inspecting: UUID?
     @State private var issues: [UUID:(root:URL, detail:String, command:String?)] = [:]
-    @State private var wakePlan: ProjectWake?
+    @State private var wakePlan: (plan: ProjectWake, binding: UUID)?
     @State private var decision: Decision?
     @State private var resend: Peer.SavedResend?
     @State private var checkedResend = false
@@ -65,7 +64,7 @@ struct DevelopmentPanel: View {
     }
 
     private func inspect(_ job: DevJob, choose: Bool = false) {
-        guard inspecting == nil else { return }
+        guard inspecting == nil, let binding = peer.wakeBinding else { return }
         var directory = issues[job.id]?.root ?? peer.savedDirectory(job)
         if choose || directory == nil {
             let picker = NSOpenPanel()
@@ -78,7 +77,7 @@ struct DevelopmentPanel: View {
             guard picker.runModal() == .OK else { return }
             directory = picker.url
         }
-        guard let root = directory else { return }
+        guard peer.wakeBinding == binding, let root = directory else { return }
         let selected = topic
         inspecting = job.id
         issues[job.id] = nil
@@ -89,9 +88,10 @@ struct DevelopmentPanel: View {
                 let plan = try await Task.detached {
                     try ProjectWake(directory:root,job:job,topic:selected)
                 }.value
-                guard peer.topic == selected, peer.jobs.contains(job) else { return }
-                wakePlan = plan
+                guard peer.wakeBinding == binding, peer.topic == selected, peer.jobs.contains(job) else { return }
+                wakePlan = (plan,binding)
             } catch {
+                guard peer.wakeBinding == binding, peer.jobs.contains(job) else { return }
                 issues[job.id] = (root,error.localizedDescription,(error as? ProjectWake.MissingUpstream)?.command)
             }
         }
@@ -120,7 +120,7 @@ struct DevelopmentPanel: View {
         }
     }
 
-    private func confirm(_ plan: ProjectWake) -> some View {
+    private func confirm(_ plan: ProjectWake, binding: UUID) -> some View {
         VStack(alignment:.leading,spacing:12) {
             Text("批准并启动独立项目会话").font(.title2.bold())
             Label("本地检查通过 · main 工作区干净",systemImage:"checkmark.circle").foregroundStyle(.green)
@@ -137,9 +137,9 @@ struct DevelopmentPanel: View {
                     wakePlan = nil
                     guard let path = Bundle.main.executableURL?.path else { message = "未找到本机应用"; return }
                     Task {
-                        do { try await peer.approveAndWake(plan,executable:path) }
+                        do { try await peer.approveAndWake(plan,binding:binding,executable:path) }
                         catch {
-                            if peer.jobs.contains(plan.job) {
+                            if peer.wakeBinding == binding && peer.jobs.contains(plan.job) {
                                 issues[plan.job.id] = (plan.directory,error.localizedDescription,(error as? ProjectWake.MissingUpstream)?.command)
                             } else { message = error.localizedDescription }
                         }
@@ -218,14 +218,18 @@ struct DevelopmentPanel: View {
     private func send(_ action: String, _ fields: [String:String]) {
         do {
             let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+            let binding = peer.bindingID
             waiting = true
             peer.submit(Packet(id:UUID(),kind:action,text:text,topic:topic)) { ok, result in
                 waiting = false
+                guard peer.bindingID == binding else { return }
                 message = ok ? "已同步开发单状态" : result
-                if ok && action == "dev_submit" {
-                    request = ""
-                    filter = .all
-                    search = ""
+                if ok, action == "dev_submit", let id = fields["taskId"] {
+                    message = "已确认送达 · " + id
+                    if submission.acknowledge(fields) {
+                        filter = .all
+                        search = ""
+                    }
                 }
             }
         } catch { message = error.localizedDescription }
@@ -263,6 +267,8 @@ struct DevelopmentPanel: View {
         if let questions = job.questions {
             VStack(alignment:.leading,spacing:6) {
                 ForEach(questions,id:\.questionId) { question in
+                    Text(verbatim:"问题 ID · " + question.questionId.uuidString)
+                        .font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                     HStack(alignment:.firstTextBaseline) {
                         Text(question.kind == .help ? "求助" : "问").fontWeight(.semibold).foregroundStyle(Color.accentColor).fixedSize()
                         Text(verbatim:question.text)
@@ -401,7 +407,8 @@ struct DevelopmentPanel: View {
             }.pickerStyle(.segmented).labelsHidden()
             HStack(spacing:4) {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                TextField("任务 ID 前缀或仓库",text:$search).textFieldStyle(.plain)
+                TextField("任务 ID、仓库、q: 或 r:",text:$search).textFieldStyle(.plain)
+                    .help("任务 ID 前缀或仓库片段。输入 q: 加问题或求助 ID 前缀，r: 加评审 ID 前缀。")
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName:"xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除搜索")
@@ -525,11 +532,11 @@ struct DevelopmentPanel: View {
             }
             if peer.member == 1 && peer.supportsDevelopment {
                 HStack {
-                    TextField("GitHub owner/repo 或 codeup:组织/仓库",text:$repository)
-                    Button("发送开发单") { send("dev_submit",["repository":repository,"text":request]) }
-                        .disabled(peer.invites.pending || waiting || repository.isEmpty || request.isEmpty || request.utf8.count > 6000)
+                    TextField("GitHub owner/repo 或 codeup:组织/仓库",text:$submission.repository)
+                    Button("发送开发单") { send("dev_submit",submission.fields) }
+                        .disabled(peer.invites.pending || waiting || submission.repository.isEmpty || submission.text.isEmpty || submission.text.utf8.count > 6000)
                 }
-                TextField("开发目标、限制与验收要求，最多 6000 字节",text:$request,axis:.vertical)
+                TextField("开发目标、限制与验收要求，最多 6000 字节",text:$submission.text,axis:.vertical)
                     .lineLimit(2...4)
             } else if !peer.supportsDevelopment { Text("对端需升级至 v0.3.0 后再同步开发单。") }
             Divider()
@@ -593,10 +600,10 @@ struct DevelopmentPanel: View {
                                     }
                                     if job.state == .pending && !job.isCodeup {
                                         Button(issues[job.id] == nil ? "批准并唤醒…" : "重新检查") { inspect(job) }.buttonStyle(.borderedProminent)
-                                            .disabled(inspecting != nil || peer.waking != nil || peer.invites.pending)
+                                            .disabled(inspecting != nil || peer.waking != nil || peer.wakeBinding == nil)
                                         if issues[job.id] != nil || peer.savedDirectory(job) != nil {
                                             Button("更换目录") { inspect(job,choose:true) }
-                                                .disabled(inspecting != nil || peer.waking != nil || peer.invites.pending)
+                                                .disabled(inspecting != nil || peer.waking != nil || peer.wakeBinding == nil)
                                         }
                                     }
                                     if job.state == .approved || job.state == .claimed {
@@ -641,7 +648,14 @@ struct DevelopmentPanel: View {
             }
         }
         .sheet(isPresented:Binding(get:{ wakePlan != nil },set:{ if !$0 { wakePlan = nil } })) {
-            if let plan = wakePlan { confirm(plan) }
+            if let wakePlan { confirm(wakePlan.plan,binding:wakePlan.binding) }
+        }
+        .onChange(of:peer.wakeBinding) { _,_ in
+            if wakePlan != nil || inspecting != nil {
+                message = "主题绑定已变化，请重新检查仓库。"
+            }
+            wakePlan = nil
+            issues.removeAll()
         }
     }
 }

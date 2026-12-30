@@ -129,7 +129,17 @@ struct DevInboxItem: Identifiable {
 
     func matchesSearch(_ query: String) -> Bool {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return term.isEmpty || id.uuidString.hasPrefix(term.uppercased())
+        // Keep unqualified IDs scoped to tasks, including deep links from a plan.
+        let upper = term.uppercased()
+        if upper.hasPrefix("Q:") || upper.hasPrefix("R:") {
+            let prefix = upper.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prefix.isEmpty else { return false }
+            if upper.hasPrefix("Q:") {
+                return job.questions?.contains { $0.questionId.uuidString.hasPrefix(prefix) } == true
+            }
+            return job.prReviews?.contains { $0.reviewId.uuidString.hasPrefix(prefix) } == true
+        }
+        return term.isEmpty || id.uuidString.hasPrefix(upper)
             || job.repository.localizedCaseInsensitiveContains(term)
     }
 
@@ -148,5 +158,50 @@ struct DevInboxItem: Identifiable {
         fields["execution"] = execution?.rawValue
         fields["attention"] = attention?.rawValue
         return fields
+    }
+}
+
+// Local-only details for a visual check after binding. Do not export task text.
+struct RecoveryOverview {
+    struct Row: Identifiable {
+        let id: UUID
+        let sequence: Int?
+        let questions: Int
+        let answers: Int
+    }
+
+    let rows: [Row]
+    let attention, sync, closed: Int
+
+    init(_ items: [DevInboxItem]) {
+        rows = items.map { item in
+            Row(id:item.id,sequence:item.job.progress?.seq,
+                questions:item.job.questions?.count ?? 0,answers:item.job.answers?.count ?? 0)
+        }
+        attention = items.filter { $0.matches(.attention) }.count
+        sync = items.filter { $0.matches(.sync) }.count
+        closed = items.filter { $0.matches(.closed) }.count
+    }
+}
+
+// Keep a task ID across uncertain sends of the same draft. Editing either
+// field starts a new draft, even if the user later restores the old text.
+struct DevSubmissionDraft {
+    private(set) var taskID = UUID()
+    var repository = "" {
+        didSet { if !repository.utf8.elementsEqual(oldValue.utf8) { taskID = UUID() } }
+    }
+    var text = "" {
+        didSet { if !text.utf8.elementsEqual(oldValue.utf8) { taskID = UUID() } }
+    }
+
+    var fields: [String:String] {
+        ["taskId":taskID.uuidString, "repository":repository, "text":text]
+    }
+
+    mutating func acknowledge(_ sent: [String:String]) -> Bool {
+        guard sent == fields else { return false }
+        text = ""
+        return true
     }
 }

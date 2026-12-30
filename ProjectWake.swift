@@ -96,6 +96,19 @@ struct ProjectWake: Sendable {
         self.topic = topic
         self.job = job
         head = try Self.git(root,["rev-parse","HEAD"],failure:"无法确认 main 的提交，请检查本地仓库。")
+        // Detect a pre-existing task branch before approving the job. Include
+        // packed refs and namespace collisions without checking out any work.
+        let refs = try Self.git(root,["for-each-ref","--format=%(refname)","refs/heads/codex-team"],
+                                failure:"无法读取本机任务分支，请检查仓库。")
+        let target = "refs/heads/" + branch
+        for ref in refs.split(separator:"\n") {
+            if ref == target {
+                throw Problem("本单任务分支已存在，请先核对原会话和本地改动，避免重复启动。")
+            }
+            if ref == "refs/heads/codex-team" || ref.hasPrefix(target + "/") {
+                throw Problem("本机分支名称与任务分支冲突，请保留现有工作并核对分支。")
+            }
+        }
     }
 
     func recheck() throws {

@@ -1,6 +1,29 @@
 import Foundation
 
 func testDevInbox() throws {
+    var draft = DevSubmissionDraft()
+    draft.repository = "org/repo"
+    draft.text = "first"
+    let firstSend = draft.fields
+    let sentJob = try DevJob(request:firstSend)
+    let repeatedJob = try DevJob(request:draft.fields)
+    precondition(sentJob == repeatedJob && sentJob.id == draft.taskID)
+    draft.text = "next"
+    precondition(!draft.acknowledge(firstSend) && draft.text == "next")
+    draft.text = "first"
+    precondition(!draft.acknowledge(firstSend) && draft.text == "first")
+    let beforeRepoEdit = draft.fields
+    draft.repository = "org/second"
+    precondition(!draft.acknowledge(beforeRepoEdit) && draft.text == "first")
+    let submittedDraft = draft.fields
+    let sameText = draft.text
+    draft.text = sameText
+    precondition(draft.fields == submittedDraft)
+    precondition(draft.acknowledge(submittedDraft) && draft.text.isEmpty && draft.repository == "org/second")
+    draft.text = "first"
+    precondition(!draft.acknowledge(submittedDraft) && draft.text == "first")
+    print("PASS submission draft · stable retry ID, delayed receipt, repository edit and duplicate ACK")
+
     typealias Item = DevInboxItem
     func item(_ job: DevJob, _ sync: Item.Sync? = nil, execution: Item.Execution? = nil,
               waking: Bool = false, ready: Bool = true) -> Item {
@@ -21,6 +44,30 @@ func testDevInbox() throws {
     let rejected = try original.mirroring(incoming.changing("reject"))
     let submitted = try original.mirroring(claimed.changing("dev_report",[
         "prURL":"https://github.com/org/Project/pull/1","headSHA":String(repeating:"a",count:40),"tests":"ok"]))
+
+    // A round may reuse an ID from another job. Never widen a task deep link.
+    let roundID = UUID()
+    let asked = try claimed.clarifying("dev_clarify",questionId:roundID,text:"private question")
+    let questionOwner = try original.mirroring(asked,supportsLifecycle:true,supportsClarification:true)
+    let answered = try questionOwner.clarifying("dev_answer",questionId:roundID,text:"private answer")
+    let seen = try asked.receivingReview(answered.reviewPacket(),supportsClarification:true)
+    let helpID = UUID()
+    let help = try seen.clarifying("dev_request_help",questionId:helpID,text:"private help")
+    let reviewed = try submitted.requestingReview(DevPRReview(reviewId:roundID,
+        reviewedSHA:String(repeating:"a",count:40),text:"private review"))
+    let prefix = roundID.uuidString.prefix(8).lowercased()
+    for job in [asked,questionOwner,answered,seen,help] {
+        let row = item(job)
+        precondition(row.matchesSearch(" Q: " + prefix + " ") && row.matchesSearch("q:" + roundID.uuidString))
+        precondition(!row.matchesSearch("r:" + prefix) && !row.matchesSearch(roundID.uuidString))
+        precondition(!row.matchesSearch("private") && !row.matchesSearch("q: "))
+    }
+    precondition(item(help).matchesSearch("q:" + helpID.uuidString))
+    precondition(item(reviewed).matchesSearch("R:" + prefix))
+    precondition(!item(reviewed).matchesSearch("q:" + prefix) && !item(reviewed).matchesSearch("r:"))
+    precondition(!item(reviewed).matchesSearch("private review"))
+    precondition(!item(original).matchesSearch("q:" + original.id.uuidString))
+    print("PASS inbox search · question, help and review IDs, historical rounds and task isolation")
 
     let cases: [(Item, Item.Attention?)] = [
         (item(original), .checkDelivery), (item(incoming), .reviewRequest),
@@ -50,6 +97,13 @@ func testDevInbox() throws {
         precondition(row.matchesSearch("ORG/pro") && row.matchesSearch("  "))
         precondition(!row.matchesSearch("private fixture"))
     }
+    let recovered = RecoveryOverview([item(closed,.conflict)])
+    precondition(recovered.rows.count == 1 && recovered.closed == 1 && recovered.sync == 1 && recovered.attention == 1)
+    precondition(recovered.rows.first?.sequence == review.progress?.seq && review.progress?.seq == 1)
+    let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"private question")
+    let openRound = RecoveryOverview([item(question)])
+    precondition(openRound.rows.first?.questions == 1 && openRound.rows.first?.answers == 0)
+    print("PASS recovery overview · overlapping counts, progress and open questions")
     let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
         (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
     ]

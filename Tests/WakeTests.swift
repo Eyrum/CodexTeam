@@ -73,6 +73,21 @@ func testWake() throws {
     let argsCLI = try plan.process(cli:"/usr/bin/false",executable:"/tmp/Team App",network:Codex.network([:],[:])).arguments ?? []
     try check(argsCLI.contains("workspace-write") && argsCLI.contains("--ignore-user-config"))
     try check(!argsCLI.joined().contains(job.text) && !argsCLI.joined().contains("dev_report"))
+    // Simulate a conflicting branch appearing after the confirmation page opened.
+    for (index,name) in ["codex-team",plan.branch + "/draft",plan.branch].enumerated() {
+        try git("branch",name)
+        if name == plan.branch { try git("pack-refs","--all") }
+        try expectIssue(name == plan.branch ? "任务分支已存在" : "分支名称与任务分支冲突")
+        try check((try? planAfterCopy.recheck()) == nil)
+        try check((try? planAfterCopy.prepareBranch()) == nil)
+        try check(try ProjectWake.git(dir,["branch","--show-current"]) == "main")
+        try check(try ProjectWake.git(dir,["rev-parse","refs/heads/" + name]) == planAfterCopy.head)
+        try git("branch","-m",name,"preserved-" + String(index))
+    }
+    try git("branch",plan.branch + "-other")
+    try git("tag",plan.branch)
+    try planAfterCopy.recheck()
+    print("PASS wake branch preflight · packed branch, namespace, late collision and unrelated refs")
     try planAfterCopy.prepareBranch()
     try check((try? planAfterCopy.prepareBranch()) == nil)
     try check(try ProjectWake.git(dir,["branch","--show-current"]) == plan.branch)

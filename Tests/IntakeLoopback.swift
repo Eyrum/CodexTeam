@@ -297,13 +297,21 @@ extension InviteLoopback {
             }
             return id
         }
+        let receiptBinding = a.bindingID
         let review = try pending("review"), task = try pending("delegate")
+        let listed = try a.pendingReceipts(for:receiptBinding)
+        precondition(listed.map(\.id) == [task,review] && listed.map(\.kind) == ["delegate","review"])
+        precondition((try? a.pendingReceipts(for:UUID())) == nil)
+        let incomingReceipts = try b.pendingReceipts(for:b.bindingID)
+        precondition(incomingReceipts.isEmpty && b.intake.isEmpty)
         let orderID = UUID()
         let order = #"{"taskId":"\#(orderID.uuidString)","repository":"demo/project","text":"manual"}"#
         set(.review)
         try await send("review","allowed review",ok:true)
         try await send("recover",reference:review,ok:true,contains:"评审已发布")
         try await send("recover",reference:task,ok:false)
+        let remainingReceipts = try a.pendingReceipts(for:receiptBinding)
+        precondition(remainingReceipts.map(\.id) == [task])
         try await send("ask",ok:false,contains:"未开启文本任务")
         try await send("dev_submit",order,ok:false,contains:"未开启新开发单")
         precondition(b.jobs.isEmpty)
@@ -321,6 +329,8 @@ extension InviteLoopback {
         try await send("review","blocked review",ok:false,contains:"未开启共享评审")
         try await send("delegate",ok:false,contains:"次数已用完")
         try await send("recover",reference:task,ok:true,contains:"receipt")
+        let confirmed = try a.pendingReceipts(for:receiptBinding)
+        precondition(!confirmed.contains { $0.id == task || $0.id == review })
         set(.text,false)
         set(.development)
         try await send("delegate",ok:false,contains:"未开启文本任务")
@@ -357,9 +367,12 @@ extension InviteLoopback {
         precondition(b.jobs.map(\.id) == [orderID] && b.intakeHistory?.map(\.id) == afterClose)
         for permission in Peer.Intake.allCases { set(permission) }
         let original = b.intakeVersion
+        let oldBinding = b.bindingID
+        precondition(b.recoveryOverview(for:oldBinding)?.rows.first?.id == orderID)
         try a.bind(nil)
         try await wait("remote intake revoked") { b.lifecycleBinding == nil && b.intake.isEmpty }
         precondition(b.intakeHistory?.first?.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.remote))
+        precondition(b.recoveryOverview(for:oldBinding) == nil)
         let previous = b.intakeHistory!.map(\.id)
         try b.bind(nil)
         precondition(b.intakeHistory == nil)
@@ -376,12 +389,33 @@ extension InviteLoopback {
         try a.bind(nil)
         try b.bind(nil)
         try await bind(topic)
+        let version = b.intakeVersion
+        guard b.recoveryOverview(for:oldBinding) == nil,
+              let report = b.recoveryOverview(for:b.bindingID),
+              report.rows.map(\.id) == [orderID], report.attention == 1, report.closed == 0,
+              b.intake.isEmpty, b.intakeVersion == version else { throw Problem("恢复核对绑定或授权异常") }
+        precondition((try? a.pendingReceipts(for:receiptBinding)) == nil)
+        let restoredReceipts = try a.pendingReceipts(for:a.bindingID)
+        precondition(restoredReceipts.contains { $0.id == refused })
+        print("PASS receipt list · scoped pending IDs, denied recovery, confirmed results and stale binding")
         precondition(b.jobs.map(\.id) == [orderID] && b.history.contains { $0.contains("allowed review") })
         precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"beta",reason:.unbound))
         set(.review)
+        guard let localWake = b.wakeBinding else { throw Problem("缺少重新绑定后的启动标记") }
         try b.bind(topic)
         try await wait("same topic rebound") { b.lifecycleBinding != nil }
         precondition(b.intakeHistory?.first?.change == .closed([.review],topic:"alpha",reason:.rebound))
+        precondition((try? b.checkWakeBinding(localWake)) == nil && b.wakeBinding != nil)
+        guard let initialWake = b.wakeBinding else { throw Problem("缺少启动绑定") }
+        try b.checkWakeBinding(initialWake)
+        try a.bind(nil)
+        try await wait("remote wake binding cleared") { b.wakeBinding == nil }
+        precondition(b.wakeBinding == nil && (try? b.checkWakeBinding(initialWake)) == nil)
+        try a.bind(topic)
+        try await wait("remote wake binding renewed") { b.wakeBinding != nil && a.wakeBinding != nil }
+        precondition((try? b.checkWakeBinding(initialWake)) == nil && b.jobs.first?.id == orderID)
+        precondition(b.waking == nil && b.jobs.first?.state == .pending && b.intake.isEmpty)
+        print("PASS wake confirmation · stale after remote and local same-topic rebind")
         set(.development)
         let audit = b.intakeHistory!
         func filtered(_ filter: IntakeHistory.Filter, _ topic: String?) -> [IntakeHistory.Entry] {

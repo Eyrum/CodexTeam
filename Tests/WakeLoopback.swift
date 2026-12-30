@@ -69,13 +69,14 @@ import CryptoKit
         try JSONEncoder().encode(packet).write(to:file,options:.atomic)
         for _ in 0..<150 where b.jobs.isEmpty { try await Task.sleep(for:.milliseconds(50)) }
         guard let job = b.jobs.first, job.text == goal, job.id == id else { throw Problem("Fixture not delivered") }
+        guard let binding = b.wakeBinding else { throw Problem("Missing wake binding") }
         let plan = try ProjectWake(directory:repo,job:job,topic:topic)
         guard b.supportsProgress else { throw Problem("Progress capability missing") }
         let mirror = try HistoryStore(url:senderBox.appendingPathComponent("History/events.sqlite"))
         let scope = topic.scope(key:key)
         try git("remote","remove","upstream")
         do {
-            try await b.approveAndWake(plan,executable:app.path)
+            try await b.approveAndWake(plan,binding:binding,executable:app.path)
             throw Problem("Approved a stale repository")
         } catch is ProjectWake.MissingUpstream {
             guard b.jobs.first == job, try mirror.jobs(in:scope).first?.state == .pending,
@@ -105,11 +106,11 @@ import CryptoKit
             return phases
         }
         defer { observe.cancel() }
-        let launch = Task { try await b.approveAndWake(retry,executable:app.path) }
+        let launch = Task { try await b.approveAndWake(retry,binding:binding,executable:app.path) }
         for _ in 0..<100 where b.waking == nil { try await Task.sleep(for:.milliseconds(10)) }
         guard b.waking == id else { throw Problem("Missing in-flight wake") }
         do {
-            try await b.approveAndWake(retry,executable:app.path)
+            try await b.approveAndWake(retry,binding:binding,executable:app.path)
             fatalError("Concurrent wake")
         } catch { print("Concurrent wake refused") }
         try await launch.value
@@ -135,7 +136,7 @@ import CryptoKit
         try check.run()
         check.waitUntilExit()
         precondition(check.terminationStatus == 0)
-        do { try await b.approveAndWake(plan,executable:app.path); fatalError("Duplicate wake") }
+        do { try await b.approveAndWake(plan,binding:binding,executable:app.path); fatalError("Duplicate wake") }
         catch { print("Duplicate wake refused") }
 #if OFFLINE_WAKE
         guard b.savedDirectory(job)?.resolvingSymlinksInPath().path == repo.resolvingSymlinksInPath().path,

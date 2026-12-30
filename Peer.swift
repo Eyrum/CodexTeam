@@ -518,6 +518,12 @@ struct RuntimeInfo: Encodable, Equatable {
         }
     }
 
+    func pendingReceipts(for binding: UUID) throws -> [HistoryStore.PendingReceipt] {
+        guard member == 1, online, bindingID == binding, topic != nil,
+              supportsHistory, let db, let scope else { throw Problem("绑定已变化，请重新查看未确认回执") }
+        return try db.pendingReceipts(in:scope)
+    }
+
     private func localHistory(_ msg: Packet) throws -> String {
         guard let db, let scope else { throw Problem("未绑定主题") }
         return try db.context(in: scope, parent: msg.parentTaskId, review: msg.reviewId)
@@ -1186,6 +1192,12 @@ struct RuntimeInfo: Encodable, Equatable {
 }
 
 extension Peer {
+    func recoveryOverview(for binding: UUID) -> RecoveryOverview? {
+        guard binding == bindingID, online, supportsSync, topic != nil, !waitingForTopic,
+              !invites.pending else { return nil }
+        return RecoveryOverview(inbox)
+    }
+
     var inbox: [DevInboxItem] {
         let running = runningJob
         let conflicts = syncConflicts
@@ -1846,7 +1858,19 @@ extension Peer {
         if let process = wakeProcess, process.isRunning { process.terminate() }
     }
 
-    func approveAndWake(_ plan: ProjectWake, executable: String) async throws {
+    // The same topic and job can return after a rebind. A repository inspection
+    // belongs to the original binding, including the remote side on sync peers.
+    var wakeBinding: UUID? {
+        guard online, topic != nil, !waitingForTopic, !invites.pending else { return nil }
+        return inboxRevision
+    }
+
+    func checkWakeBinding(_ binding: UUID) throws {
+        guard binding == wakeBinding else { throw Problem("主题绑定已变化或尚未就绪，请重新检查仓库并确认启动") }
+    }
+
+    func approveAndWake(_ plan: ProjectWake, binding: UUID, executable: String) async throws {
+        try checkWakeBinding(binding)
         let item = plan.job
         try checkEdits(item.id)
         guard waking == nil, online, !invites.pending, topic == plan.topic,
@@ -1863,7 +1887,8 @@ extension Peer {
             try plan.recheck()
             return network
         }.value
-        guard !wakeCancelled, link === connection, self.scope == scope, topic == plan.topic, !invites.pending else {
+        try checkWakeBinding(binding)
+        guard !wakeCancelled, link === connection, self.scope == scope, topic == plan.topic else {
             throw Problem("连接或主题已变化，请重新确认")
         }
         let process = try plan.process(cli:cli, executable:executable, network:network)
@@ -1873,7 +1898,7 @@ extension Peer {
         try decide(item,approve:true)
         do {
             try await Task.detached { try plan.prepareBranch() }.value
-            guard !wakeCancelled, link === connection, self.scope == scope, !syncBlocksEdits(item.id),
+            guard binding == wakeBinding, !wakeCancelled, link === connection, self.scope == scope, !syncBlocksEdits(item.id),
                   try job(item.id).state == .approved else {
                 throw Problem("连接或开发单已变化，请检查本机任务分支")
             }

@@ -20,7 +20,14 @@ func testHistoryStore() throws {
     let c = event("3", "完成")
     do {
         let db = try HistoryStore(url: url)
+        let receiptIDs = (0..<31).map { _ in UUID().uuidString }
+        for id in receiptIDs {
+            try db.put(SharedEvent(id:id,kind:"ask",text:"private",parent:nil),in:"receipts",pending:true)
+        }
+        try check(db.pendingReceipts(in:"receipts").map(\.id) == Array(receiptIDs.reversed()), "未确认列表被截断")
+        try check(db.pendingReceipts(in:s).isEmpty, "其他主题混入未确认列表")
         try check(db.put(a, in: s, pending: true), "首次写入")
+        try check((try? db.pendingReceipts(in:s)) == nil, "无效编号不应允许取回")
         try check(db.get("1", in: s) == nil, "未确认的事件不可引用")
         try check(db.recent(in: s, limit: 10, pending: true) == [a], "pending")
         try check(db.recent(in: s, limit: 10, pending: false).isEmpty, "未确认泄漏")
@@ -163,13 +170,18 @@ private func testPlanHistory(_ url: URL) throws {
         try db.saveJob(end,replacing:job,in:"member-\(member)")
         return try snapshot().children.first { $0.id == job.id }!
     }
+    let empty = try snapshot()
+    precondition(empty.archiveBlockers.isEmpty)
     let first = try rejected(assign(1),member:1)
+    let closed = try snapshot()
+    precondition(closed.archiveBlockers.isEmpty)
     let independent = try rejected(assign(1),member:1)
     let second = try rejected(assign(2,after:first),member:2)
     let last = try assign(1,after:second)
     let before = try snapshot()
     let chain = before.chains[0]
     precondition(before.total == 2 && before.children.count == 4 && before.exceptions == 1)
+    precondition(before.pendingChains.isEmpty && before.exceptionChains.map(\.id) == [independent.id])
     precondition(chain.history.map(\.id) == [first.id,second.id] && chain.current.id == last.id)
     precondition(before.chains[1].current == independent && before.chains[1].history.isEmpty)
     for id in [first.id,second.id,last.id] {
@@ -201,9 +213,22 @@ private func testPlanHistory(_ url: URL) throws {
     for _ in 0..<2 { try db.recordInboundConflict(first.id,in:first.scope) }
     let both = try snapshot()
     precondition(both.pendingCount == 1 && both.stage(chain.current) == .conflict)
+    precondition(both.pendingChains.map(\.id) == [first.id])
+    precondition(both.exceptionChains.map(\.id) == [first.id, independent.id])
+    precondition(both.isPending(chain.current) && both.isPending(chain.history[0]) && !both.isPending(chain.history[1]))
+    precondition(both.pendingChains[0].matches(second.id.uuidString) && both.pendingChains[0].matches(last.id.uuidString))
+    precondition(before.archiveBlockers.map(\.id) == [last.id])
+    precondition(disputed.archiveBlockers.filter(\.conflict).map(\.id) == [first.id,second.id])
+    let blockers = both.archiveBlockers
+    precondition(blockers.map(\.id) == [first.id,last.id])
+    precondition(blockers[0].pending && blockers[0].conflict && !blockers[0].open)
+    precondition(blockers[1].open && !blockers[1].conflict && !blockers[1].pending)
+    precondition(chain.matchesHistory(blockers[0].id.uuidString))
+    print("PASS archive preflight · empty, closed, live conflicts and historical pending conflict")
     let cleared = try db.acknowledge(first.id,revision:revision,in:first.scope)
     precondition(cleared)
     let received = try snapshot()
+    precondition(received.pendingChains.isEmpty && received.exceptionChains.map(\.id) == [first.id, independent.id])
     guard received.pendingCount == 0, received.stage(chain.current) == .conflict,
           received.stage(chain.history[0]) == .conflict, received.canHandOff(independent),
           try db.inboundConflicts(in:first.scope) == [first.id], try db.inboundConflicts(in:other).isEmpty,
@@ -215,7 +240,10 @@ private func testPlanHistory(_ url: URL) throws {
     guard (try? db.reconcileInbound(stale,replacing:stale,in:first.scope)) == nil,
           try db.inboundConflicts(in:first.scope) == [first.id] else { throw Problem("旧核对覆盖了冲突记录") }
     try db.reconcileInbound(first.job,replacing:first.job,in:first.scope)
-    guard try snapshot().children == before.children else { throw Problem("核对后交接历史变化") }
+    let reconciled = try snapshot()
+    guard reconciled.children == before.children else { throw Problem("核对后交接历史变化") }
+    precondition(reconciled.pendingChains.isEmpty && reconciled.exceptionChains.map(\.id) == [independent.id])
+    print("PASS plan filters · historical pending, overlapping conflict, ACK and reconciliation")
     print("PASS inbound history · duplicate, independent ACK, stale check, device scope and handoff")
     let claimed = try last.received().changing("approve").changing("dev_claim",["repository":last.repository])
     let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"question")
