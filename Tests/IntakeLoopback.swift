@@ -401,9 +401,21 @@ extension InviteLoopback {
         precondition(b.jobs.map(\.id) == [orderID] && b.history.contains { $0.contains("allowed review") })
         precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"beta",reason:.unbound))
         set(.review)
+        guard let localWake = b.wakeBinding else { throw Problem("缺少重新绑定后的启动标记") }
         try b.bind(topic)
         try await wait("same topic rebound") { b.lifecycleBinding != nil }
         precondition(b.intakeHistory?.first?.change == .closed([.review],topic:"alpha",reason:.rebound))
+        precondition((try? b.checkWakeBinding(localWake)) == nil && b.wakeBinding != nil)
+        guard let initialWake = b.wakeBinding else { throw Problem("缺少启动绑定") }
+        try b.checkWakeBinding(initialWake)
+        try a.bind(nil)
+        try await wait("remote wake binding cleared") { b.wakeBinding == nil }
+        precondition(b.wakeBinding == nil && (try? b.checkWakeBinding(initialWake)) == nil)
+        try a.bind(topic)
+        try await wait("remote wake binding renewed") { b.wakeBinding != nil && a.wakeBinding != nil }
+        precondition((try? b.checkWakeBinding(initialWake)) == nil && b.jobs.first?.id == orderID)
+        precondition(b.waking == nil && b.jobs.first?.state == .pending && b.intake.isEmpty)
+        print("PASS wake confirmation · stale after remote and local same-topic rebind")
         set(.development)
         let audit = b.intakeHistory!
         func filtered(_ filter: IntakeHistory.Filter, _ topic: String?) -> [IntakeHistory.Entry] {
