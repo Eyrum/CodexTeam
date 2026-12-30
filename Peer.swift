@@ -239,7 +239,15 @@ struct RuntimeInfo: Encodable, Equatable {
 #if LOOPBACK_TEST
     var omitCodeupCapability = false
     var testTextResult: (ok: Bool, reply: String, health: String)?
+    var testConnectionTime: ContinuousClock.Instant?
+    private(set) var testPingsReceived = 0
 #endif
+    private var connectionTime: ContinuousClock.Instant {
+#if LOOPBACK_TEST
+        if let testConnectionTime { return testConnectionTime }
+#endif
+        return .now
+    }
     private var listener: NWListener?
     private var link: NWConnection?
     private var retryTarget: NWEndpoint?
@@ -378,21 +386,23 @@ struct RuntimeInfo: Encodable, Equatable {
 
     func invite(_ selection: Topic) throws {
         guard canNegotiate, topic == nil || topic == selection else { throw Problem("请先完成任务或解除现有绑定") }
-        let request = try invites.propose(selection)
+        let request = try invites.propose(selection, now:connectionTime)
         send(request)
-        expireInvite(request.id, after: 75)
+        expireInvite(request.id, at:invites.deadline)
     }
 
-    private func expireInvite(_ id: UUID, after seconds: Double) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak connection = link] in
-            guard let self, let connection, self.link === connection else { return }
+    private func expireInvite(_ id: UUID, at deadline: ContinuousClock.Instant?) {
+        guard let deadline else { return }
+        Task { [weak self, weak connection = link] in
+            try await Task.sleep(until:deadline, clock:.continuous)
+            guard let self, let connection, self.link === connection, self.invites.deadline == deadline else { return }
             if let reply = self.invites.expire(id) { self.send(reply) }
         }
     }
 
     func respond(to id: UUID, accept: Bool) {
         var state = invites
-        let reply = state.respond(to: id, accept: accept, bound: topic) { try applyBinding($0) }
+        let reply = state.respond(to: id, accept: accept, bound: topic, now:connectionTime) { try applyBinding($0) }
         invites = state
         if let reply { send(reply) }
     }
@@ -1051,7 +1061,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     }
                     self.invites = TopicInvites(remote: info.capabilities)
                     self.offline = nil
-                    self.heartbeat = ConnectionHeartbeat()
+                    self.heartbeat = ConnectionHeartbeat(now:self.connectionTime)
                     self.online = true
                     self.restoreBinding(msg)
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
@@ -1066,7 +1076,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     self.status = self.trustedMode ? "可信设备已连接" : "已加密连接"
                     self.record("已配对")
                 } else {
-                    self.heartbeat.received()
+                    self.heartbeat.received(at:self.connectionTime)
                     self.handle(msg)
                 }
                 if self.link === c { self.readFrame(c) }
@@ -1090,7 +1100,7 @@ struct RuntimeInfo: Encodable, Equatable {
             }
         }
         guard online else { return }
-        let action = heartbeat.poll()
+        let action = heartbeat.poll(at:connectionTime)
         if action == .timeout { connectionLost("对端超时，请重新连接"); return }
         flushSync()
         if action == .ping {
@@ -1195,8 +1205,8 @@ struct RuntimeInfo: Encodable, Equatable {
             receiveDevelopment(msg)
         case "topic_invite", "topic_accept", "topic_reject":
             var state = invites
-            let reply = state.receive(msg, bound: topic, available: canNegotiate) { try applyBinding($0) }
-            if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, after: 60) }
+            let reply = state.receive(msg, bound: topic, available: canNegotiate, now:connectionTime) { try applyBinding($0) }
+            if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, at:state.deadline) }
             invites = state
             if let reply { send(reply) }
         case "history_import":
@@ -1216,7 +1226,11 @@ struct RuntimeInfo: Encodable, Equatable {
             if msg.text == trustCode && localConfirmed && remoteConfirmed { savedRemotely = true }
         case "trusted_stop":
             if listener == nil && canRetry { stop("对端已主动断开",reason:.remoteStop) }
-        case "ping": return
+        case "ping":
+#if LOOPBACK_TEST
+            testPingsReceived += 1
+#endif
+            return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }
             if msg.kind == "ok" && msg.topic != topic { cb(false, "对端未确认主题"); return }

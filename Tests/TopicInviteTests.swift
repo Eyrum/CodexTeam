@@ -19,6 +19,28 @@ func testTopicInvites() throws {
     var invalid = request
     invalid.topic = try JSONDecoder().decode(Topic.self, from: Data(#"{"projectId":"a/b","conversationId":"c"}"#.utf8))
     func never(_ value: Topic) throws { fatalError("unexpected binding") }
+    // Deliver the click or the reply before the scheduled timeout handler runs.
+    let start = ContinuousClock.Instant.now
+    for delay in [60, 3600] {
+        var sender = fresh(), receiver = fresh()
+        let request = try sender.propose(topic,now:start)
+        _ = receiver.receive(request,bound:nil,available:true,now:start,bind:never)
+        let late = start.advanced(by:.seconds(delay))
+        let reply = receiver.respond(to:request.id,accept:true,bound:nil,now:late,bind:never)
+        require(reply?.text == "expired" && receiver.deadline == nil, "late approval")
+        let replay = receiver.receive(request,bound:nil,available:true,now:late,bind:never)
+        require(replay?.text == "expired" && !receiver.pending, "expired invitation replay")
+    }
+    for delay in [74, 75, 3600] {
+        var sender = fresh(), receiver = fresh()
+        let request = try sender.propose(topic,now:start)
+        _ = receiver.receive(request,bound:nil,available:true,now:start,bind:never)
+        let reply = receiver.respond(to:request.id,accept:true,bound:nil,now:start.advanced(by:.seconds(59))) { _ in }!
+        var selected: Topic?
+        _ = sender.receive(reply,bound:nil,available:true,now:start.advanced(by:.seconds(delay))) { selected = $0 }
+        require((selected == topic) == (delay < 75) && !sender.pending && sender.deadline == nil, "sender deadline")
+    }
+    print("PASS invitation deadlines · delayed acceptance, receiver timeout and replay")
     for caps in [[], ["sharedHistoryV1"], ["topicInviteV1"]] {
         var old = TopicInvites(remote: caps)
         require((try? old.propose(topic)) == nil, "old peer")
