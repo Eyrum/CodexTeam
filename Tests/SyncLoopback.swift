@@ -134,6 +134,10 @@ extension InviteLoopback {
         a.tick(); b.tick()
         try await Task.sleep(for:.milliseconds(150))
         precondition(b.pendingSync[second] != nil && a.jobs.isEmpty)
+        let held = b.jobs.first { $0.id == second }!
+        let waiting = b.syncDiagnosis(for:held)
+        precondition(waiting?.contains("等待对端绑定同一主题") == true)
+        precondition(waiting?.contains("暂停更新") == true)
         let previousBinding = b.removalConfirmation
         try a.bind(nil)
         precondition(a.removalImpact == nil)
@@ -143,6 +147,7 @@ extension InviteLoopback {
         precondition(b.online && a.online)
         precondition(a.jobs.first { $0.id == second }?.state == .blocked && a.jobs.count == 2)
         precondition(a.jobs.first { $0.id == task } == result)
+        precondition(b.syncDiagnosis(for:held) == nil)
         // Simulate a crash after the receiver commits but before the sender deletes its outbox entry.
         let scope = topic.scope(key:key)
         let stored = b.jobs.first { $0.id == task }!
@@ -179,6 +184,14 @@ extension InviteLoopback {
             precondition(row?.attention == .conflict && row?.sync == .conflict)
         }
         precondition(b.inbox.first { $0.id == unknown.id }?.attention == .conflict)
+        let received = a.syncDiagnosis(for:result)
+        let sent = b.syncDiagnosis(for:rival)
+        precondition(received?.contains("接收冲突") == true && received?.contains("发送冲突") == false)
+        precondition(sent?.contains("发送冲突") == true && sent?.contains("接收冲突") == false)
+        precondition(b.syncDiagnosis(for:unknown)?.contains("对应原单") == true)
+        precondition(a.syncDiagnosis(for:unknown) == nil)
+        precondition(sent?.contains(rival.text) == false && sent?.contains(rival.id.uuidString) == false)
+        print("PASS sync diagnostics · waiting, recovered, incoming, rejected and missing counterpart")
         // A conflict may also have a pending revision. Count its task only once.
         precondition(a.removalImpact == .init(open:2,unsynced:1))
         precondition(b.removalImpact == .init(open:3,unsynced:2))
