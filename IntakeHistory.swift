@@ -35,6 +35,24 @@ struct IntakeHistory {
         }
     }
 
+    enum Filter: Hashable {
+        case all, permission(Peer.Intake), limits
+
+        func matches(_ change: Change, topic: String?) -> Bool {
+            switch change {
+            case .limit:
+                // A limit applies to the whole project, including the selected topic.
+                return self == .all || self == .limits
+            case let .enabled(permission, name):
+                return (topic == nil || topic == name) && (self == .all || self == .permission(permission))
+            case let .closed(permissions, name, _):
+                guard topic == nil || topic == name else { return false }
+                if case let .permission(permission) = self { return permissions.contains(permission) }
+                return self == .all
+            }
+        }
+    }
+
     struct Entry: Identifiable {
         let id = UUID()
         let date = Date()

@@ -103,9 +103,15 @@ struct IntakeHistoryButton: View {
     @ObservedObject var peer: Peer
     let binding: UUID
     @State private var showing = false
+    @State private var filter = IntakeHistory.Filter.all
+    @State private var currentOnly = false
 
     var body: some View {
-        Button("授权记录") { showing = true }
+        Button("授权记录") {
+            filter = .all
+            currentOnly = false
+            showing = true
+        }
             .popover(isPresented:$showing) {
                 if binding == peer.bindingID, let topic = peer.topic, let entries = peer.intakeHistory {
                     VStack(alignment:.leading,spacing:12) {
@@ -133,19 +139,41 @@ struct IntakeHistoryButton: View {
                         if entries.isEmpty {
                             Text("当前保留的记录中没有此设备在本项目的授权变更。").foregroundStyle(.secondary)
                         } else {
-                            ScrollView {
-                                LazyVStack(alignment:.leading,spacing:10) {
-                                    ForEach(entries) { entry in
-                                        VStack(alignment:.leading,spacing:3) {
-                                            Text(entry.date.formatted(date:.abbreviated,time:.standard))
-                                                .font(.caption).foregroundStyle(.secondary)
-                                            Text(entry.change.summary)
-                                        }
+                            let visible = entries.filter {
+                                filter.matches($0.change,topic:currentOnly ? topic.conversationId : nil)
+                            }
+                            if peer.member == 1 {
+                                Picker("变更类型",selection:$filter) {
+                                    Text("全部").tag(IntakeHistory.Filter.all)
+                                    ForEach(Peer.Intake.allCases,id:\.self) { item in
+                                        Text(item.rawValue).tag(IntakeHistory.Filter.permission(item))
                                     }
-                                }.frame(maxWidth:.infinity,alignment:.leading)
-                            }.frame(height:min(260,CGFloat(entries.count) * 72))
+                                    Text("项目上限").tag(IntakeHistory.Filter.limits)
+                                }.labelsHidden().pickerStyle(.segmented)
+                                HStack {
+                                    Toggle("仅当前主题（含项目级调整）",isOn:$currentOnly)
+                                        .disabled(filter == .limits)
+                                    Spacer()
+                                    Text("\(visible.count) / \(entries.count) 条").monospacedDigit()
+                                }
+                            }
+                            if visible.isEmpty {
+                                Text("保留的记录中没有符合筛选条件的变更。").foregroundStyle(.secondary)
+                            } else {
+                                ScrollView {
+                                    LazyVStack(alignment:.leading,spacing:10) {
+                                        ForEach(visible) { entry in
+                                            VStack(alignment:.leading,spacing:3) {
+                                                Text(entry.date.formatted(date:.abbreviated,time:.standard))
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                                Text(entry.change.summary)
+                                            }
+                                        }
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }.frame(height:min(260,CGFloat(visible.count) * 72))
+                            }
                         }
-                        Text("仅保留本机本次运行最近 \(IntakeHistory.capacity) 条变更。这里显示此可信设备在本项目的所有主题，最新在前。")
+                        Text("仅保留本机本次运行最近 \(IntakeHistory.capacity) 条变更。仅显示此可信设备在本项目的记录，最新在前。")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(18).frame(width:430).fixedSize(horizontal:false,vertical:true)
                 }

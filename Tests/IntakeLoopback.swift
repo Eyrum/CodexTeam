@@ -383,6 +383,26 @@ extension InviteLoopback {
         try await wait("same topic rebound") { b.lifecycleBinding != nil }
         precondition(b.intakeHistory?.first?.change == .closed([.review],topic:"alpha",reason:.rebound))
         set(.development)
+        let audit = b.intakeHistory!
+        func filtered(_ filter: IntakeHistory.Filter, _ topic: String?) -> [IntakeHistory.Entry] {
+            audit.filter { filter.matches($0.change,topic:topic) }
+        }
+        precondition(filtered(.all,nil).map(\.id) == audit.map(\.id))
+        precondition(filtered(.permission(.development),"beta").map(\.change) == [
+            .closed([.development],topic:"beta",reason:.unbound), .enabled(.development,topic:"beta")
+        ])
+        precondition(filtered(.permission(.review),"beta").isEmpty)
+        precondition(filtered(.permission(.review),"alpha").first?.change == .closed([.review],topic:"alpha",reason:.rebound))
+        for permission in Peer.Intake.allCases {
+            let rows = filtered(.permission(permission),"alpha")
+            precondition(rows.filter { $0.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.remote) }.count == 1)
+        }
+        let limit = IntakeHistory.Change.limit(from:8,to:0)
+        precondition(IntakeHistory.Filter.all.matches(limit,topic:"alpha"))
+        precondition(IntakeHistory.Filter.limits.matches(limit,topic:"beta"))
+        precondition(!IntakeHistory.Filter.permission(.text).matches(limit,topic:nil))
+        precondition(filtered(.limits,nil).isEmpty && b.intakeHistory!.map(\.id) == audit.map(\.id))
+        print("PASS intake audit · topic, individual switches, grouped closure and project limits")
         let oldDevice = b.intakeVersion
         try await b.revokeTrust(confirming:b.removalConfirmation)
         precondition(b.intakeHistory == nil && b.intake.isEmpty && !b.online)
