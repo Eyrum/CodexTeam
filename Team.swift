@@ -771,6 +771,14 @@ private struct InboxComparisonPanel: View {
     @State private var choosing = false
     @State private var loading = false
     @State private var report: InboxComparison?
+    @State private var checkCounts = false
+    @State private var expectedTotal = ""
+    @State private var expectedClosed = ""
+
+    private var checkedReport: InboxComparison? {
+        checkCounts ? report?.checkingCounts(total:expectedTotal,closed:expectedClosed) : report
+    }
+
     @State private var multiple = false
     @State private var expectedGroups = 2
     @State private var batch: InboxBatchComparison?
@@ -778,6 +786,9 @@ private struct InboxComparisonPanel: View {
 
     private func clearResults() {
         records.removeAll()
+        checkCounts = false
+        expectedTotal = ""
+        expectedClosed = ""
         report = nil
         batch = nil
         issue = ""
@@ -794,6 +805,8 @@ private struct InboxComparisonPanel: View {
             Button(records[role] == nil ? "选择清单…" : "重新选择…") {
                 side = role
                 records[role] = nil
+                expectedTotal = ""
+                expectedClosed = ""
                 report = nil
                 issue = ""
                 choosing = true
@@ -852,6 +865,17 @@ private struct InboxComparisonPanel: View {
                             }
                         }
                     }.font(.callout).monospacedDigit()
+                    if report != nil {
+                        HStack {
+                            Toggle("核对恢复前单数",isOn:$checkCounts)
+                            if checkCounts {
+                                Text("全部")
+                                TextField("总单数",text:$expectedTotal).frame(width:70)
+                                Text("已关闭")
+                                TextField("关闭数",text:$expectedClosed).frame(width:70)
+                            }
+                        }
+                    }
                     Text("待同步按单去重。待发和冲突都包含重叠单。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -881,7 +905,7 @@ private struct InboxComparisonPanel: View {
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(height:190)
-            } else if let report {
+            } else if let report = checkedReport {
                 Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
                     .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
                 if !report.matched {

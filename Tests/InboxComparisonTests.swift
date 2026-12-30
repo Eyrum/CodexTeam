@@ -40,6 +40,20 @@ func testInboxComparison() throws {
     try check(try InboxComparison(a,waiting).issues == ["B 端仍在等待对方绑定"])
     let conflicts = try read(.coordinator,[id:row("outgoing",sync:"conflict")],overlap:1)
     let pending = try read(.participant,[id:row("outgoing","claimed",sync:"pending",accepted:false,closed:false)])
+    let base = try InboxComparison(b,a)
+    try check(base.checkingCounts(total:" 1 ",closed:"1").matched)
+    let short = base.checkingCounts(total:"6",closed:"6")
+    try check(!short.matched && short.issues.count == 2 && short.issues[0].hasPrefix("A 端") && short.issues[1].hasPrefix("B 端"))
+    try check(base.matched && !base.checkingCounts(total:"1",closed:"0").matched)
+    for invalid in ["", "-1", "1.0", "2", "private", String(repeating:"9",count:30)] {
+        let result = base.checkingCounts(total:"1",closed:invalid)
+        try check(!result.matched && !result.summary.contains("一致") && !result.issues.joined().contains("private"))
+    }
+    try check(!empty.checkingCounts(total:"0",closed:"0").matched)
+    try check(try !InboxComparison(conflicts,b).checkingCounts(total:"1",closed:"1").matched)
+    let partial = try InboxComparison(a,pending).checkingCounts(total:"1",closed:"1")
+    try check(partial.issues.last?.hasPrefix("B 端预期") == true && partial.issues.joined().contains("待回执"))
+    print("PASS offline recovery counts · reversed inputs, missing jobs, invalid baseline and pending receipts")
     let issues = try InboxComparison(pending,conflicts).issues.joined()
     for label in ["同时待发","A 端有冲突","B 端待回执","方向相同","状态不一致","验收不一致","关闭不一致"] {
         try check(issues.contains(label))

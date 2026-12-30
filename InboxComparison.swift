@@ -123,13 +123,34 @@ struct InboxRecord: Decodable, Sendable {
 
 struct InboxComparison: Sendable {
     let total, submitted: Int
-    let issues: [String]
+    private let countsA, countsB: InboxRecord.Counts
+    private(set) var issues: [String]
     var matched: Bool { issues.isEmpty }
 
     var summary: String {
         guard matched else { return "待核对 · \(issues.count) 项" }
         let result = submitted > 0 ? "PR/MR 交付与评审记录一致 \(submitted) 单" : "仅核对状态，无 PR/MR 交付"
         return "两份收件箱记录一致 · \(total) 单 · \(result)"
+    }
+
+    // Only compare cached counts while typing. Keep all original pair issues.
+    func checkingCounts(total: String, closed: String) -> Self {
+        func parse(_ text: String) -> Int? {
+            let value = text.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(value)
+        }
+        var result = self
+        guard let total = parse(total), let closed = parse(closed), closed <= total else {
+            result.issues.append("请填写恢复前的总单数和关闭数，均为非负整数，关闭数不能超过总单数。")
+            return result
+        }
+        for (side, counts) in [("A", countsA), ("B", countsB)] {
+            if counts.total != total || counts.closed != closed {
+                result.issues.append("\(side) 端预期共 \(total) 单、关闭 \(closed) 单，实际共 \(counts.total) 单、关闭 \(counts.closed) 单")
+            }
+        }
+        return result
     }
 
     init(_ first: InboxRecord, _ second: InboxRecord) throws {
@@ -169,6 +190,8 @@ struct InboxComparison: Sendable {
             }
             if !reasons.isEmpty { issues.append("\(key.prefix(12)) · " + reasons.joined(separator:"、")) }
         }
+        countsA = a.counts
+        countsB = b.counts
         total = keys.count
         submitted = a.jobs.values.filter { $0.state == "submitted" }.count
         self.issues = issues
