@@ -10,6 +10,44 @@ from uuid import UUID
 APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
 
 
+def parse_json(raw):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("重复字段")
+        return fields
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("MCP 回执格式异常或字段重复，请重新核对") from None
+
+
+def tool_result(name, result):
+    invalid = f"{name} 回执格式异常，请核对本机应用和 MCP 版本"
+    if name == "tools/list":
+        tools = result.get("tools")
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) and
+                isinstance(tool.get("name"), str) for tool in tools):
+            raise ValueError(invalid)
+        return {tool["name"] for tool in tools}
+    if result.get("isError") is not False:
+        raise ValueError(f"{name} 未成功，请核对运行版本、连接和当前主题后重试")
+    content = result.get("content")
+    if not (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
+        raise ValueError(invalid)
+    data = parse_json(content[0]["text"])
+    if name == "dev_list":
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise ValueError(invalid)
+    elif not isinstance(data, dict):
+        raise ValueError(invalid)
+    if name == "connection_status" and not all(type(data.get(k)) is bool for k in ("online", "trusted")):
+        raise ValueError(invalid)
+    return data
+
+
 def query(calls):
     requests = [dict(jsonrpc="2.0", id=0, method="initialize", params=dict(protocolVersion="2025-06-18"))]
     for index, (name, arguments) in enumerate(calls, 1):
@@ -19,18 +57,22 @@ def query(calls):
             requests.append(dict(jsonrpc="2.0", id=index, method="tools/call",
                                  params=dict(name=name, arguments=arguments)))
     data = "".join(json.dumps(req) + "\n" for req in requests)
-    output = subprocess.check_output([APP, "--mcp"], input=data, text=True, timeout=40)
-    replies = [json.loads(line) for line in output.splitlines()]
-    if [reply.get("id") for reply in replies] != list(range(len(requests))):
-        raise ValueError("MCP 回执缺失或顺序异常")
-    for (name, _), reply in zip(calls, replies[1:]):
-        result = reply["result"]
-        if name == "tools/list":
-            yield {tool["name"] for tool in result["tools"]}
-            continue
-        if result["isError"]:
-            raise ValueError(f"{name} 未成功，请核对运行版本、连接和当前主题后重试")
-        yield json.loads(result["content"][0]["text"])
+    try:
+        output = subprocess.check_output([APP, "--mcp"], input=data, text=True, timeout=40,
+                                         stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ValueError("MCP 核对超过 40 秒，请检查本机应用是否响应") from None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError("无法读取 MCP 回执，请检查本机应用和构建版本") from None
+    replies = [parse_json(line) for line in output.removesuffix("\n").split("\n")]
+    if len(replies) != len(requests):
+        raise ValueError("MCP 回执数量异常")
+    for index, reply in enumerate(replies):
+        if not (isinstance(reply, dict) and reply.get("jsonrpc") == "2.0" and
+                type(reply.get("id")) is int and reply["id"] == index and
+                "error" not in reply and isinstance(reply.get("result"), dict)):
+            raise ValueError(f"MCP 第 {index + 1} 份回执无效或顺序异常")
+    return [tool_result(name, reply["result"]) for (name, _), reply in zip(calls, replies[1:])]
 
 
 def read_lists(project, conversation, round_id=None):
@@ -52,6 +94,28 @@ def read_lists(project, conversation, round_id=None):
     if scoped and not all(isinstance(item, dict) for item in (before, after)):
         raise ValueError("同步状态回执无效，请重新核对")
     return start, before, *replies, after, finish
+
+
+def recovery_details(rows):
+    # dev_list is local. dev_status could refresh an outgoing job from the peer.
+    details = []
+    for row in rows:
+        fields = []
+        if "replaying" in row:
+            if row["replaying"] != "true" or row.get("sync") != "pending":
+                raise ValueError("补发标记与待同步状态不符，请重新核对原单")
+            fields.append("补发待确认，请等对端确认后再更新")
+        for key, label in (("questionCount", "提问"), ("reviewCount", "评审")):
+            if key not in row:
+                continue
+            count = row[key]
+            if not (isinstance(count, str) and count.isascii() and count.isdecimal()
+                    and (count == "0" or not count.startswith("0")) and len(count) <= 19):
+                raise ValueError("提问或评审轮数无效，请核对运行版本")
+            fields.append(f"{label} {count} 轮")
+        if fields:
+            details.append(" · ".join([row["taskId"][:8], *fields]))
+    return details
 
 
 def sync_summary(status, snapshot, sync):
@@ -93,8 +157,8 @@ def checked_lists(project, conversation, round_id=None):
     return start, before, rows, attention, sync, closed, summary
 
 
-def check(project, conversation):
-    start, _, rows, attention, sync, closed, summary = checked_lists(project, conversation)
+def check(project, conversation, *, require_ready=False, expect=None):
+    start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start[side]
         print(label, info.get("version", "未知"), info.get("build", "未知"))
@@ -104,11 +168,21 @@ def check(project, conversation):
           comparison.get(tool.get("state"), "版本信息不全，请核对本机应用与 MCP 配置"))
     print("可信连接" if start["trusted"] else "普通邀请")
     print(summary)
+    details = recovery_details(rows)
+    if details:
+        print("本机原单核对 · 仅列已返回的补发标记和轮数，回复及正文请打开原单确认")
+        for line in details:
+            print(line)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")
     print("ID 前缀   方向      状态       待办 / 同步 / 执行 / 验收 / 关闭")
     for row in rows:
         flags = " / ".join(row.get(key, "-") for key in ("attention", "sync", "execution", "accepted", "closed"))
         print(row["taskId"][:8], row["direction"], row["state"], flags)
+    if require_ready and (snapshot is None or snapshot["state"] != "ready"):
+        raise ValueError("无法确认双方已就绪，请核对可信连接、版本和主题绑定")
+    counts = [len(rows), len(attention), len(sync), len(closed)]
+    if expect is not None and counts != list(expect):
+        raise ValueError(f"清单计数不符，预期 {list(expect)}，实际 {counts}")
     print("PASS 本机筛选与全量摘要一致 · 双机仍需独立核对")
 
 
@@ -116,8 +190,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="只读核对当前绑定主题的开发单筛选")
     parser.add_argument("projectId")
     parser.add_argument("conversationId")
+    parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
+    parser.add_argument("--expect", nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
+                        help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
     args = parser.parse_args()
     try:
-        check(args.projectId, args.conversationId)
+        check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect)
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError) as exc:
         sys.exit(f"未通过 · {exc}")

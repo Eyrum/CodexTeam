@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -52,7 +53,7 @@ class TestPR(unittest.TestCase):
         with patch("verify_pr.subprocess.check_output", return_value=json.dumps(self.pr)) as gh, \
                 redirect_stdout(io.StringIO()) as output:
             main(self.argv)
-            gh.assert_called_once_with(["gh", "api", "--hostname", "github.com", "repos/org/repo/pulls/7"], timeout=30)
+            gh.assert_called_once_with(["gh", "api", "--hostname", "github.com", "repos/org/repo/pulls/7"], timeout=30, stderr=subprocess.DEVNULL)
             self.assertIn("PR 元数据匹配", output.getvalue())
             output.seek(0)
             output.truncate()
@@ -60,6 +61,36 @@ class TestPR(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UUID"):
                 main(self.argv + ["--base", "main", "--base-sha", "c"*40])
             self.assertEqual(output.getvalue(), "")
+
+    def test_invalid_options_and_commits_never_reach_gh(self):
+        with patch("verify_pr.subprocess.check_output") as gh:
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                main(self.argv + ["--unknown=private-value"])
+            self.assertNotIn("private-value", err.getvalue())
+            invalid = self.argv.copy()
+            invalid[invalid.index("--sha") + 1] = "a"*39
+            for argv in [invalid, self.argv + ["--base-sha", "x"*40]]:
+                with self.assertRaisesRegex(ValueError, "SHA"):
+                    main(argv)
+            gh.assert_not_called()
+
+    def test_private_gh_failures(self):
+        for failure, reason in [(FileNotFoundError("private-value"), "无法启动"),
+                                (subprocess.TimeoutExpired(["gh", "private-value"], 30), "超时"),
+                                (subprocess.CalledProcessError(1, ["gh", "private-value"]), "登录")]:
+            with self.subTest(reason=reason), patch("verify_pr.subprocess.check_output", side_effect=failure) as gh, \
+                    self.assertRaisesRegex(ValueError, reason) as caught:
+                main(self.argv)
+            self.assertNotIn("private-value", str(caught.exception))
+            self.assertEqual(gh.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_ambiguous_response_rejected(self):
+        raw = json.dumps(self.pr).replace('"fork": true', '"fork": false, "fork": true')
+        with patch("verify_pr.subprocess.check_output", return_value=raw), self.assertRaisesRegex(ValueError, "重复"):
+            main(self.argv)
+        for number in [True, 1.0]:
+            with self.assertRaisesRegex(ValueError, "编号"):
+                check_pr(dict(self.pr, number=number), *self.args, number=1)
 
     def test_delivery(self):
         args, pr = self.args, self.pr

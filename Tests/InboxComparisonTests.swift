@@ -45,6 +45,18 @@ func testInboxComparison() throws {
         try check(issues.contains(label))
     }
 
+    try check(a.counts == .init(total:1,closed:1,pending:0,conflicts:0,overlap:0))
+    try check(conflicts.counts.syncing == 1 && conflicts.counts.pending == 1 && conflicts.counts.conflicts == 1)
+    let mixedCounts = try read(.participant,[
+        id:row(sync:"conflict"), other:row(sync:"conflict"),
+        digest:row("incoming","claimed",sync:"pending",accepted:false,closed:false),
+        String(repeating:"0",count:64):row()
+    ],waiting:true,overlap:1)
+    try check(mixedCounts.counts == .init(total:4,closed:3,pending:2,conflicts:2,overlap:1))
+    try check(mixedCounts.counts.syncing == 3)
+    try check(try read(.participant,[:]).counts == .init(total:0,closed:0,pending:0,conflicts:0,overlap:0))
+    print("PASS offline inbox counts · waiting, closed, overlapping pending/conflicts and empty")
+
     let original = String(decoding:try b.encoded(),as:UTF8.self)
     let variants = [
         ("\"jobs\":","\"private\":\"secret\",\"jobs\":"), ("\"closed\":true","\"closed\":true,\"closed\":true"),
@@ -117,10 +129,14 @@ func testInboxComparison() throws {
             let report = try InboxReplyComparison(originals:chosen,replies:order.map { bFiles[$0] })
             try check(report.matched == (order.sorted() == chosen.map { $0.member-1 }))
             try check(report.foreign == order.filter { mask & (1 << $0) == 0 }.count)
+            try check(report.foreignFiles == order.filter { mask & (1 << $0) == 0 }.map { bFiles[$0] })
+            try check(!report.summary.contains("private-"))
             for source in chosen {
                 let count = order.filter { $0 == source.member-1 }.count
                 let entry = report.entries[source.member]
                 try check(entry?.matched == (count == 1))
+                let expected = count > 1 ? Array(repeating:bFiles[source.member-1],count:count) : []
+                try check(entry?.filesToInspect == expected && entry?.message.contains("private-") == false)
                 try check(entry?.message.contains(count == 0 ? "缺少" : count == 1 ? "一致" : "重复") == true)
             }
             if report.matched { passed += 1 } else { blocked += 1 }
@@ -129,9 +145,17 @@ func testInboxComparison() throws {
     try check(passed == 60 && blocked == 548)
     let pair = Array(originals.prefix(2))
     for (record,marker) in [(waiting,"等待"),(another,"主题不同"),(pending,"待回执"),(missing,"缺单")] {
-        let report = try InboxReplyComparison(originals:pair,replies:[bFiles[1],file(record,id)])
+        let affected = try file(record,id)
+        let report = try InboxReplyComparison(originals:pair,replies:[bFiles[1],affected])
+        try check(report.entries[1]?.filesToInspect == [affected] && report.entries[2]?.filesToInspect == [])
         try check(!report.matched && report.entries[1]?.message.contains(marker) == true && report.entries[2]?.matched == true)
     }
+    let secondCopy = try file(b,id)
+    let selected = try InboxReplyComparison(originals:pair,replies:[secondCopy,bFiles[2],bFiles[0],bFiles[1]])
+    try check(selected.foreignFiles == [bFiles[2]])
+    try check(selected.entries[1]?.filesToInspect == [secondCopy,bFiles[0]])
+    try check(selected.entries[2]?.filesToInspect == [])
+    print("PASS reply locations · duplicate copies, unrelated rounds, mismatches and private filenames")
     for invalid in [[],[link],[aFiles[0]],[folder],Array(repeating:bFiles[0],count:17)] {
         try check((try? InboxReplyComparison(originals:pair,replies:invalid)) == nil)
     }

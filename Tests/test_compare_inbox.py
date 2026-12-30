@@ -1,4 +1,5 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -174,6 +175,57 @@ class CompareInboxTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inbox.load(path)
 
+    def test_incomplete_export_is_not_published(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "A.json"
+
+            def truncate(fd):
+                self.assertFalse(path.exists())
+                os.ftruncate(fd, 1)
+
+            for failure, expected in [(OSError("disk full"), OSError), (truncate, ValueError)]:
+                with self.subTest(failure=failure), patch.object(os, "fsync", side_effect=failure):
+                    with self.assertRaises(expected):
+                        inbox.save(self.left, path)
+                    self.assertEqual(list(path.parent.iterdir()), [])
+            with patch.object(os, "link", side_effect=OSError("unsupported")):
+                with self.assertRaisesRegex(ValueError, "硬链接"):
+                    inbox.save(self.left, path)
+            self.assertEqual(list(path.parent.iterdir()), [])
+            inbox.save(self.left, path)
+            self.assertEqual(inbox.load(path), self.left)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_replaced_staging_file_is_not_published_or_removed(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "A.json"
+
+            def replace_stage(fd):
+                stage, = path.parent.iterdir()
+                stage.unlink()
+                stage.write_bytes(b"other")
+
+            with patch.object(os, "fsync", side_effect=replace_stage):
+                with self.assertRaisesRegex(ValueError, "临时文件已变化"):
+                    inbox.save(self.left, path)
+            self.assertFalse(path.exists())
+            replacement, = path.parent.iterdir()
+            self.assertEqual(replacement.read_bytes(), b"other")
+
+    def test_destination_appearing_during_export_is_preserved(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "B.json"
+
+            def create_competing_file(fd):
+                self.assertFalse(path.exists())
+                path.write_bytes(b"existing")
+
+            with patch.object(os, "fsync", side_effect=create_competing_file):
+                with self.assertRaises(FileExistsError):
+                    inbox.save(self.right, path)
+            self.assertEqual(path.read_bytes(), b"existing")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def batch_files(self, *records):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -214,6 +266,28 @@ class CompareInboxTests(unittest.TestCase):
         self.assertFalse(inbox.compare_many(files, 2)[0])
         self.assertTrue(inbox.compare_many(files, 3)[0])
 
+    def test_batch_positions_for_duplicate_and_missing_sides(self):
+        files = self.batch_files(self.right, dict(self.left, round="a" * 64), self.left)
+        matched, lines = inbox.compare_many([*files, files[0]], 2)
+        self.assertFalse(matched)
+        sources = [line.split("输入位置 · ")[1] for line in lines if "输入位置" in line]
+        self.assertCountEqual(sources, ["A 端第 3 份，B 端第 1、4 份", "A 端第 2 份"])
+        for private in ("private", self.left["round"], str(files[0]), self.task):
+            self.assertNotIn(private, " ".join(lines))
+
+    def test_batch_positions_with_colliding_round_prefixes(self):
+        run = self.left["round"]
+        other = run[:12] + ("0" if run[12] != "0" else "1") + run[13:]
+        files = self.batch_files(dict(self.right, round=other), self.left,
+                                 dict(self.left, round=other), self.right)
+        matched, lines = inbox.compare_many(files, 3)
+        self.assertFalse(matched)
+        report = " ".join(lines)
+        self.assertIn("A 端第 3 份，B 端第 1 份", report)
+        self.assertIn("A 端第 2 份，B 端第 4 份", report)
+        self.assertNotIn(other, report)
+        self.assertNotIn("输入位置", " ".join(inbox.compare_many(files, 2)[1]))
+
     def test_batch_preserves_pair_differences(self):
         files = self.batch_files(self.left, self.right)
         changed = deepcopy(self.right)
@@ -228,6 +302,8 @@ class CompareInboxTests(unittest.TestCase):
             self.assertFalse(matched)
             self.assertIn(label, " ".join(lines))
             self.assertIn("2 个轮次中 1 组一致", lines[0])
+            self.assertEqual(sum("输入位置" in line for line in lines), 1)
+            self.assertIn("A 端第 3 份，B 端第 4 份", " ".join(lines))
             self.assertIn("两份收件箱记录一致", " ".join(lines))
 
     def test_batch_delivery_and_review_mismatch(self):

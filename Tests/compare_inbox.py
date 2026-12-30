@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from uuid import UUID
+from uuid import UUID, uuid4
 
 if __package__:
     from . import check_inbox
@@ -124,8 +124,43 @@ def save(record, path):
     validate(record)
     raw = encoded(record)
     require(len(raw) <= LIMIT, "清单超过 1 MiB，请保留原单并人工核对")
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
-        output.write(raw)
+    # Keep incomplete writes out of the final JSON path. Both names use the
+    # same directory descriptor even if the parent is renamed during export.
+    folder, name = os.path.split(os.fsdecode(path))
+    require(name not in ("", ".", ".."), "请指定新的清单文件名")
+    parent = os.open(folder or ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        stage = ".CodexTeam-" + uuid4().hex + ".tmp"
+        fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=parent)
+        original = os.fstat(fd)
+
+        def staged_file_present():
+            try:
+                return os.path.samestat(original, os.stat(stage, dir_fd=parent, follow_symlinks=False))
+            except FileNotFoundError:
+                return False
+
+        try:
+            with os.fdopen(fd, "w+b") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(fd)
+                output.seek(0)
+                require(output.read(LIMIT + 1) == raw, "写入后内容不符，未导出清单")
+            require(staged_file_present(), "临时文件已变化，请重新导出")
+            # Creating a hard link fails if the destination appeared meanwhile.
+            # Never fall back to replace() or a second write at the final path.
+            try:
+                os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                raise
+            except OSError:
+                raise ValueError("无法保存完整清单，请换用支持硬链接的可写本机目录") from None
+        finally:
+            if staged_file_present():
+                os.unlink(stage, dir_fd=parent)
+    finally:
+        os.close(parent)
 
 
 def load(path):
@@ -200,7 +235,7 @@ def compare_many(paths, expected):
             record = load(path)
         except (OSError, ValueError, TypeError, RecursionError, KeyError):
             raise ValueError(f"第 {index} 份清单无法读取或格式无效，请检查原始文件") from None
-        groups.setdefault(record["round"], []).append(record)
+        groups.setdefault(record["round"], []).append((index, record))
     details = []
     valid = 0
     if len(groups) != expected:
@@ -208,20 +243,27 @@ def compare_many(paths, expected):
     for index, (run, group) in enumerate(sorted(groups.items()), 1):
         label = f"第 {index} 组 · 轮次 {run[:12]} · "
         problems = []
+        sources = []
         for side in ("A", "B"):
-            count = sum(item["side"] == side for item in group)
+            positions = [str(number) for number, item in group if item["side"] == side]
+            count = len(positions)
+            if positions:
+                sources.append(side + " 端第 " + "、".join(positions) + " 份")
             if not count:
                 problems.append(f"缺少 {side} 端清单")
             elif count > 1:
                 problems.append(f"轮次重复，{side} 端有 {count} 份清单")
         if not problems:
             try:
-                problems = differences(*group)
+                problems = differences(*(item for _, item in group))
             except ValueError as error:
                 problems = [str(error)]
-            if not problems:
-                valid += 1
-                details.append(label + pair_summary(group[0]))
+        # Report argument positions once per affected round, never local paths.
+        if problems or len(groups) != expected:
+            details.append(label + "输入位置 · " + "，".join(sources))
+        if not problems:
+            valid += 1
+            details.append(label + pair_summary(group[0][1]))
         details.extend(label + "待核对 · " + problem for problem in problems)
     matched = len(groups) == expected and valid == expected
     summary = (f"{expected} 组清单分别一致" if matched else f"待核对 · {len(groups)} 个轮次中 {valid} 组一致")
@@ -240,6 +282,8 @@ def main():
     compare = commands.add_parser("compare")
     compare.add_argument("first")
     compare.add_argument("second")
+    compare.add_argument("--expect-counts", nargs=2, type=int, metavar=("TOTAL", "CLOSED"),
+                         help="分别核对 A、B 两端恢复前记下的总单数和已关闭单数")
     batch = commands.add_parser("compare-many", help="按独立轮次核对 2–4 组连接的清单")
     batch.add_argument("expected", type=int, choices=(2, 3, 4), help="预期组数")
     batch.add_argument("files", nargs="+", help="各组的 A、B 清单，顺序不限")
@@ -257,8 +301,18 @@ def main():
             print(line)
         print("仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对")
         return 0 if matched else 1
+    if args.expect_counts is not None:
+        total, closed = args.expect_counts
+        require(0 <= closed <= total, "预期总数和关闭数不能为负，关闭数不能超过总数")
     first, second = load(args.first), load(args.second)
     issues = differences(first, second)
+    if args.expect_counts is not None:
+        for item in sorted((first, second), key=lambda entry: entry["side"]):
+            jobs = item["jobs"]
+            actual_closed = sum(row["closed"] for row in jobs.values())
+            if (len(jobs), actual_closed) != (total, closed):
+                issues.append(f"{item['side']} 端预期共 {total} 单、关闭 {closed} 单，"
+                              f"实际共 {len(jobs)} 单、关闭 {actual_closed} 单")
     if issues:
         for issue in issues:
             print("待核对 ·", issue)

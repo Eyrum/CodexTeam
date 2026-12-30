@@ -12,14 +12,32 @@ class TestInboxCheck(unittest.TestCase):
         self.status = dict(online=True, trusted=True, local={"build": "46"}, remote={})
         self.sync = dict(state="ready", revision=str(uuid4()), pending=0, conflicts=0, overlap=0)
 
-    def audit(self, before, after, rows=None, trusted=True):
+    def audit(self, before, after, rows=None, trusted=True, **options):
         status = dict(self.status, trusted=trusted)
         rows = rows or []
         values = (status, before, rows, [], rows, [], rows, after, status)
         out = StringIO()
         with patch.object(check_inbox, "read_lists", return_value=values), redirect_stdout(out):
-            check_inbox.check("fixture", "inbox")
+            check_inbox.check("fixture", "inbox", **options)
         return out.getvalue()
+
+    def test_require_ready(self):
+        self.assertIn("PASS", self.audit(self.sync, self.sync, require_ready=True))
+        for state in ("waiting", "unsupported", "invitation", None):
+            snapshot = dict(self.sync, state=state) if state else None
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "就绪"):
+                self.audit(snapshot, snapshot, trusted=state != "invitation", require_ready=True)
+
+    def test_expected_counts(self):
+        rows = [dict(taskId=str(uuid4()), direction="incoming", state="completed", closed="true")
+                for _ in range(6)]
+        values = (self.status, self.sync, rows, [], [], rows, rows, self.sync, self.status)
+        with patch.object(check_inbox, "read_lists", return_value=values), redirect_stdout(StringIO()) as out:
+            check_inbox.check("fixture", "inbox", require_ready=True, expect=[6, 0, 0, 6])
+            for counts in ([5, 0, 0, 6], [6, 1, 0, 6], [6, 0, 1, 6], [6, 0, 0, 5]):
+                with self.subTest(counts=counts), self.assertRaisesRegex(ValueError, "计数不符"):
+                    check_inbox.check("fixture", "inbox", expect=counts)
+        self.assertEqual(out.getvalue().count("PASS"), 1)
 
     def test_empty_list_rebind_and_changed_readiness(self):
         for changed in (dict(revision=str(uuid4())), dict(state="waiting"), dict(pending=1),
