@@ -28,7 +28,32 @@ def filled(value):
     return any(char.isalnum() for char in value) and value not in ("待填", "待验", "暂无", "无")
 
 
-def audit(text):
+def lan_issues(lines, roles):
+    # Mirror TeamReceipt.fieldChecklist. Roles include the coordinator.
+    members = roles - 1
+    interrupted = 1 if members == 2 else 3
+    responders = "、".join(str(i) for i in range(1, roles) if i != interrupted)
+    expected = [
+        f"多机局域网 · {roles} 份角色记录一致 · 启动会话 {roles} · 请当面核实设备与各端结果",
+        f"模拟单回执前后 {members-1}/{members} → {members}/{members} · 成员 {members} 退出后保留 {members-1} 条连接",
+        f"验收回执中断期间 · 成员 {responders} 的响应记录与协调者一致",
+    ]
+    headers = [index for index, line in enumerate(lines)
+               if line.startswith(("多机局域网", "本机回环", "同机 Bonjour", "未载入多人记录"))]
+    if len(headers) != 1 or not lines[headers[0]].startswith("多机局域网"):
+        return ["请提供唯一的多机局域网演练摘要"]
+    start = headers[0]
+    issues = []
+    prefixes = ("多机局域网", "模拟单回执前后", "验收回执中断期间")
+    for offset, label in enumerate(("角色数或启动会话", "回执数或成员退出", "响应成员")):
+        index = start + offset
+        if (index >= len(lines) or lines[index] != expected[offset]
+                or sum(line.startswith(prefixes[offset]) for line in lines) != 1):
+            issues.append("多机局域网演练 · " + label + "不符")
+    return issues
+
+
+def audit(text, *, lan_roles=None):
     lines = [line.strip() for line in text.splitlines()]
     if lines.count("# Codex Team 现场核对清单") != 1:
         raise ValueError
@@ -53,6 +78,8 @@ def audit(text):
             rows.append([cell.strip() for cell in line[1:-1].split("|")])
     if len(rows) < 2 or rows[0] != HEADER or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1]):
         raise ValueError
+    if lan_roles is not None:
+        issues.extend(lan_issues(lines[lines.index(metadata[0]) + 1:first_row], lan_roles))
     by_name = {}
     for name, requirement, result, reference in rows[2:]:
         if name not in ITEMS:
@@ -76,9 +103,11 @@ def audit(text):
 def main(args=None):
     parser = argparse.ArgumentParser(description="离线检查多人菜单 6 的 Markdown 填写情况，不读取证据原件")
     parser.add_argument("sheet", help="本机内部清单文件")
+    parser.add_argument("--expect-lan-roles", type=int, choices=(3, 4, 5),
+                        help="要求多机局域网演练摘要与预期角色数一致，含协调者")
     options = parser.parse_args(args)
     try:
-        issues = audit(read_sheet(options.sheet))
+        issues = audit(read_sheet(options.sheet), lan_roles=options.expect_lan_roles)
     except (OSError, ValueError):
         print("无法检查，请提供一份菜单 6 原格式的 UTF-8 清单，使用不超过 256 KiB 的常规文件。", file=sys.stderr)
         return 2
@@ -86,6 +115,8 @@ def main(args=None):
         print("需复核 ·", issue)
     if not issues:
         print("11 项均填写通过并附有记录号。")
+    if options.expect_lan_roles:
+        print("局域网摘要仅核对清单文字，未读取原始角色记录。")
     print("仅检查填写情况，未验证证据、人员身份或现场结果。")
     return int(bool(issues))
 
