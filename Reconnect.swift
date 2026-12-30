@@ -70,3 +70,28 @@ public struct Reconnect {
         return (attempt, nil)
     }
 }
+
+// Measure elapsed time across sleep without depending on calendar clock changes.
+// A successful handshake starts both timers for this connection.
+struct ConnectionHeartbeat {
+    enum Action { case wait, ping, timeout }
+
+    private var lastReceived: ContinuousClock.Instant
+    private var lastPing: ContinuousClock.Instant
+
+    init(now: ContinuousClock.Instant = .now) {
+        lastReceived = now
+        lastPing = now
+    }
+
+    mutating func received(at now: ContinuousClock.Instant = .now) {
+        lastReceived = now
+    }
+
+    mutating func poll(at now: ContinuousClock.Instant = .now) -> Action {
+        if lastReceived.duration(to:now) > .seconds(45) { return .timeout }
+        guard lastPing.duration(to:now) > .seconds(10) else { return .wait }
+        lastPing = now
+        return .ping
+    }
+}
