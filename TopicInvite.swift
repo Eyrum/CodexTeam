@@ -3,6 +3,8 @@ import Foundation
 /// One negotiation per encrypted connection. A reply never doubles as a task receipt.
 struct TopicInvites {
     static let capabilities = ["sharedHistoryV1", "topicInviteV1"]
+    // Older peers ignore the text of a rejection. Never display arbitrary peer text.
+    private enum Rejection: String { case expired, declined }
     let supported: Bool
     private(set) var incoming: Packet?
     private(set) var outgoing: Packet?
@@ -48,7 +50,11 @@ struct TopicInvites {
             guard let request = outgoing, request.id == id, request.topic == topic else { return nil }
             outgoing = nil
             guard packet.kind == "topic_accept" else {
-                status = "对方拒绝邀请或主题冲突，可重新邀请或手动绑定"
+                switch Rejection(rawValue: packet.text) {
+                case .expired: status = "对端邀请已超时，请确认对方在场后重新邀请"
+                case .declined: status = "对端已拒绝主题邀请"
+                case nil: status = "邀请未接受，请核对双方主题、忙碌状态或邀请是否超时"
+                }
                 return nil
             }
             do {
@@ -67,7 +73,6 @@ struct TopicInvites {
                           bind: (Topic) throws -> Void) -> Packet? {
         guard let request = incoming, request.id == id, let topic = request.topic else { return nil }
         var reply = Packet(id: id, kind: "topic_reject", text: "", topic: topic)
-        status = "已拒绝邀请"
         if accept {
             do {
                 guard bound == nil || bound == topic else { throw Problem("请先解除现有绑定") }
@@ -75,6 +80,9 @@ struct TopicInvites {
                 reply.kind = "topic_accept"
                 status = "已接受邀请"
             } catch { status = "未接受邀请 · " + error.localizedDescription }
+        } else {
+            reply.text = Rejection.declined.rawValue
+            status = "已拒绝邀请"
         }
         incoming = nil
         replies[id] = reply
@@ -85,8 +93,12 @@ struct TopicInvites {
         if outgoing?.id == id {
             outgoing = nil
             status = "邀请超时，请核对双方绑定状态"
-        } else if incoming?.id == id {
-            return respond(to: id, accept: false, bound: nil) { _ in }
+        } else if let request = incoming, request.id == id {
+            let reply = Packet(id: id, kind: "topic_reject", text: Rejection.expired.rawValue, topic: request.topic)
+            incoming = nil
+            replies[id] = reply
+            status = "收到的主题邀请已超时，请对方重新邀请"
+            return reply
         }
         return nil
     }
