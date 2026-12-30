@@ -133,9 +133,14 @@ extension InviteLoopback {
         let sentDraft = draft.fields
         try await mcp(a,"dev_submit",sentDraft,rejection:"taskId=\(taskID) · 对端未开启新开发单")
         guard a.jobs.map(\.id) == [taskID], a.jobs.first?.state == .sending, b.jobs.isEmpty,
-              draft.fields == sentDraft else { throw Problem("开发单草稿 · 拒收后原编号或草稿变化") }
+              a.refusedOffers == [taskID], draft.fields == sentDraft else { throw Problem("开发单草稿 · 拒收后原编号或草稿变化") }
+        try await mcp(a,"dev_status",task,rejection:"taskId=\(taskID) · 当前主题没有该开发单")
+        guard a.refusedOffers == [taskID], b.jobs.isEmpty, b.intake.isEmpty else {
+            throw Problem("刷新状态丢失拒收原因或意外发单")
+        }
         b.setIntake(.development,enabled:true,version:b.intakeVersion)
         try await mcp(a,"dev_submit",draft.fields)
+        guard a.refusedOffers.isEmpty else { throw Problem("原单重试成功后仍提示拒收") }
         draft.text = "edited before handling the receipt"
         guard !draft.acknowledge(sentDraft), draft.text == "edited before handling the receipt",
               draft.taskID != taskID else { throw Problem("开发单草稿 · 原回执清空了新草稿") }

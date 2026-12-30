@@ -475,7 +475,7 @@ python3 -B Tests/compare_inbox.py compare "$inbox_dir/A.json" "$inbox_dir/B.json
 | `respond_help` | 发单人决定是否协助，起草和发送均需本人操作 |
 | `review_advice`、`help_declined` | 接单人核实建议或在对方拒绝后决定如何继续 |
 | `review_cancellation` | 接单人核对仍有效的取消请求。即使会话在运行也会提示，确认取消前先停止执行 |
-| `check_delivery` | 发单人先查是否送达，需要时按原 ID 重试 |
+| `check_delivery` | 发单人先查是否送达，需要时按原 ID 重试。窗口中的「上次发单时对端未开启」仅反映上次回执，刷新查不到原单时仍保留，重试或重新绑定后清除 |
 | `respond_review`、`review_revision` | 接单人回应针对当前提交的评审，或发单人核对回应和最新交付 |
 | `review_delivery`、`close` | 发单人核实交付，或确认是否关闭。需双方支持验收且已确认同一可信主题 |
 | `restore_binding`、`conflict` | 核对双方版本、可信主题，或对照冲突的原单。冲突优先显示 |

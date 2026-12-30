@@ -210,7 +210,11 @@ struct RuntimeInfo: Encodable, Equatable {
     private(set) var bindingID = UUID()
     // Local read-only checks can detect a rebind without seeing either
     // device's protocol identifiers, including when the list stays empty.
-    private var inboxRevision = UUID()
+    private var inboxRevision = UUID() {
+        didSet { refusedOffers.removeAll() }
+    }
+    // Evidence about the last offer only, never a live view of remote permissions.
+    @Published private(set) var refusedOffers = Set<UUID>()
     @Published private var remoteBinding: UUID?
     private func updateRemoteBinding(_ value: UUID?) {
         guard value != remoteBinding else { return }
@@ -1427,6 +1431,7 @@ extension Peer {
             jobs = try db.jobs(in:scope)
             throw error
         }
+        if item.state != .sending && refusedOffers.contains(item.id) { refusedOffers.remove(item.id) }
         if prReminder?.task == item.id { prReminder = nil }
         // A clarification is not evidence that an interrupted session resumed.
         if old?.state != item.state || old?.progress != item.progress { needsReview.remove(item.id) }
@@ -1848,10 +1853,17 @@ extension Peer {
                                  reply: @escaping (Bool,String) -> Void) throws {
         let request = Packet(id:id,kind:offer ? "dev_offer":"dev_query",
                              text:offer ? try item.json() : item.id.uuidString,topic:topic)
+        let revision = inboxRevision
+        if offer { refusedOffers.remove(item.id) }
         // Only a fresh status check on the same trusted binding may reconcile.
         // A legacy peer might not echo the complete progress.
         let check = !offer && supportsProgress && inboundConflicts.contains(item.id) ? lifecycleBinding : nil
         pending[id] = { [weak self] ok, text in
+            if let self, offer, !ok, text == "对端未开启新开发单",
+               self.inboxRevision == revision, self.topic == topic,
+               self.jobs.contains(where: { $0.id == item.id && !$0.incoming && $0.state == .sending }) {
+                self.refusedOffers.insert(item.id)
+            }
             guard let self, ok, self.topic == topic else {
                 reply(false,"taskId=\(item.id) · \(text)")
                 return

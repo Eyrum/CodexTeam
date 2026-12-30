@@ -558,7 +558,11 @@ struct DevelopmentPanel: View {
                                     .foregroundStyle(Color.accentColor)
                             }
                             Text(job.id.uuidString).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            if let attention = item.attention {
+                            if item.attention == .checkDelivery && peer.refusedOffers.contains(job.id) {
+                                Label("上次发单时对端未开启「新开发单」。请先刷新状态，确认未送达并与对方核对接单意愿后，再按原 ID 重试。",
+                                      systemImage:"exclamationmark.triangle")
+                                    .font(.callout).foregroundStyle(Color.orange)
+                            } else if let attention = item.attention {
                                 Label(attention.hint,systemImage:attention == .conflict ? "exclamationmark.triangle" : "person.crop.circle")
                                     .font(.callout).foregroundStyle(attention == .conflict ? Color.orange : Color.accentColor)
                             }
