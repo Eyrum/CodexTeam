@@ -111,6 +111,14 @@ func testDevInbox() throws {
     let recovered = RecoveryOverview([item(closed,.conflict)])
     precondition(recovered.rows.count == 1 && recovered.closed == 1 && recovered.sync == 1 && recovered.attention == 1)
     precondition(recovered.rows.first?.sequence == review.progress?.seq && review.progress?.seq == 1)
+    let combined = RecoveryOverview([item(closed,.conflict),item(replied)])
+    precondition(combined.visible(.all).map(\.id) == [closed.id,replied.id])
+    for filter in [Item.Filter.closed,.sync,.attention] {
+        precondition(combined.visible(filter).map(\.id) == [closed.id])
+    }
+    precondition(combined.rows[0].status == "发单方 · 已关闭 · 待我处理 · 同步冲突")
+    precondition(combined.rows[1].reviews == 1 && combined.rows[1].replies == 1)
+    precondition(combined.rows[1].status == "接单方" && RecoveryOverview([]).visible(.all).isEmpty)
     let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"private question")
     let openRound = RecoveryOverview([item(question)])
     precondition(openRound.rows.first?.questions == 1 && openRound.rows.first?.answers == 0)
@@ -120,6 +128,8 @@ func testDevInbox() throws {
     ]
     for (sync, ready, expected) in replayCases {
         let restored = Item(job:approved,sync:sync,execution:nil,waking:false,lifecycleReady:ready,replaying:true)
+        let row = RecoveryOverview([restored]).visible(.sync).first!
+        precondition(row.status.contains(sync == .pending ? "补发待确认" : "同步冲突"))
         precondition(restored.attention == expected && restored.matches(.sync))
         precondition(restored.summary["replaying"] == (sync == .pending ? "true" : nil))
     }

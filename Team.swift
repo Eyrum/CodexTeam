@@ -200,12 +200,13 @@ struct IntakeHistoryButton: View {
 }
 
 private struct RecoveryButton: View {
+    @State private var filter = DevInboxItem.Filter.all
     @ObservedObject var peer: Peer
     let binding: UUID
     @State private var showing = false
 
     var body: some View {
-        Button("核对恢复") { showing = true }
+        Button("核对恢复") { filter = .all; showing = true }
             .popover(isPresented:$showing) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
@@ -230,18 +231,27 @@ private struct RecoveryButton: View {
                             if report.rows.isEmpty {
                                 Text("本机没有开发单，请核对设备和主题。")
                             } else {
+                                Picker("筛选原单",selection:$filter) {
+                                    ForEach(DevInboxItem.Filter.allCases,id:\.self) { group in
+                                        Text(group.label).tag(group)
+                                    }
+                                }.pickerStyle(.segmented).labelsHidden()
+                                let visible = report.visible(filter)
                                 ScrollView {
                                     LazyVStack(alignment:.leading,spacing:9) {
-                                        ForEach(report.rows) { row in
+                                        if visible.isEmpty { Text("当前筛选没有匹配的原单。").foregroundStyle(.secondary) }
+                                        ForEach(visible) { row in
                                             VStack(alignment:.leading,spacing:2) {
                                                 Text(row.id.uuidString).font(.caption.monospaced())
+                                                Text(row.status).foregroundStyle(row.groups.contains(.sync) ? Color.orange : Color.secondary)
                                                 Text("进度 " + (row.sequence.map { "#\($0)" } ?? "未上报")
-                                                     + " · 提问 \(row.questions) · 回复 \(row.answers)")
+                                                     + " · 提问 \(row.questions) · 回复 \(row.answers)"
+                                                     + " · 评审 \(row.reviews) · 回应 \(row.replies)")
                                                     .foregroundStyle(.secondary)
                                             }
                                         }
                                     }.frame(maxWidth:.infinity,alignment:.leading)
-                                }.frame(height:min(240,CGFloat(report.rows.count) * 56))
+                                }.frame(height:min(240,CGFloat(max(1,visible.count)) * 78))
                             }
                             Text("提问含求助，回复含建议和拒绝。请双方在开发单中核对正文和编号，计数一致不能证明内容一致。")
                                 .font(.caption).foregroundStyle(.secondary)
