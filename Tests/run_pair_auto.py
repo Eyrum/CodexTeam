@@ -257,19 +257,48 @@ def save_remote(records, raw):
         file.write(raw)
 
 
+def pair_report(records, peer, destination):
+    # Pin the expected verifier output to this run before launching Swift.
+    files = list(records.glob("pair-*-A.json"))
+    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+        raise Failed("缺少唯一的 A 端回执")
+    try:
+        with files[0].open("rb") as source:
+            raw = source.read(LIMIT + 1)
+        if len(raw) > LIMIT:
+            raise Failed("A 端回执过大")
+        record = json.loads(raw)
+        run = str(UUID(record["run"])).upper()
+        build = record["build"]
+        mode = "lan" if peer else "local"
+        if (record["role"] != "A" or record["mode"] != mode or record["run"] != run
+                or files[0].name != f"pair-{run}-A.json" or not re.fullmatch("[0-9]+", build)):
+            raise Failed("A 端回执的角色、模式、轮次或构建不符")
+        labels = ("01", "08a", "10a", "11a")
+        points = [point for point in record["points"] if point["label"] in labels]
+        ids = [point["prefix"] for point in points]
+        if (tuple(point["label"] for point in points) != labels or len(set(ids)) != 4
+                or not all(re.fullmatch("[0-9A-F]{8}", prefix) for prefix in ids)):
+            raise Failed("双端验收的四张模拟单编号异常")
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        raise Failed("A 端回执格式异常") from None
+    kind = "双机局域网记录一致 · 现场仍需人工核对" if peer else "本机回环记录一致 · 双机待验"
+    lines = ["已另存 2 份脱敏 JSON · 临时记录已保留"] if destination else []
+    return lines + [f"{kind} · 构建 {build} · 轮次 {run} · 14 步 · 26 个检查点",
+                    f"T1–T4 {' / '.join(ids)} · 重连和评审回执一致 · {FINAL}"]
+
+
 def verify(binary, records, peer, destination):
     # Swift checks canonical bytes, build, session counts, role-specific
     # expectations, all checkpoints, and agreement between the two receipts.
     env = local_env(records.parent, records.parent / "box", records)
+    expected = pair_report(records, peer, destination)
     command = [binary, "verify-pair", records]
     if destination:
         env["CODEXTEAM_RECEIPT_DESTINATION"] = str(destination)
         command.append("--save")
     result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-    text = result.stdout.decode("utf-8", errors="replace")
-    kind = "双机局域网记录一致" if peer else "本机回环记录一致"
-    if (result.returncode or kind not in text or "14 步 · 26 个检查点" not in text or
-            not text.rstrip().endswith(FINAL) or (destination and "已另存 2 份" not in text)):
+    if result.returncode or result.stdout.decode("utf-8", errors="replace").splitlines() != expected:
         raise Failed("双端回执未通过完整核对或另存失败")
     label = "双机局域网自动验收" if peer else "本机双进程自测（未执行跨机）"
     print(f"PASS {label} · 14 步 · 26 个检查点 · {FINAL}", flush=True)
