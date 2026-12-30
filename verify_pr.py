@@ -32,7 +32,7 @@ def canonical_task(value):
     return value.lower()
 
 
-def check_pr(pr, upstream, fork, author, base, sha, task, *, number=None, base_sha=None):
+def check_pr(pr, upstream, fork, author, base, sha, task, *, number=None, base_sha=None, source_branch=None):
     if not re.fullmatch(r"[0-9A-Fa-f]{40}", sha):
         raise Unverified("需要完整的 head SHA")
     task = canonical_task(task)
@@ -44,6 +44,7 @@ def check_pr(pr, upstream, fork, author, base, sha, task, *, number=None, base_s
         (pr["base"]["ref"] == base, "目标分支不符"),
         (head["repo"] and head["repo"]["fork"] is True and fork.lower() != upstream.lower()
          and head["repo"]["full_name"].lower() == fork.lower(), "来源 fork 不符"),
+        (source_branch is None or (source_branch and head.get("ref") == source_branch), "来源分支缺失或不符"),
         (pr["user"]["login"].lower() == author.lower(), "PR 作者不符"),
         (head["sha"].lower() == sha.lower(), "head SHA 已变化或不符"),
         (re.search(r"(?<![A-Za-z0-9_-])(?i:" + task + r")(?![A-Za-z0-9_-])", pr["body"] or ""),
@@ -69,10 +70,14 @@ def main(argv=None):
     for key in ("upstream", "fork", "author", "sha", "task", "url"):
         parser.add_argument("--"+key, required=True, action=StoreOnce)
     parser.add_argument("--base", action=StoreOnce, help="目标分支，默认 main")
+    parser.add_argument("--source-branch", action=StoreOnce, help="核对约定的来源分支名，区分大小写")
     parser.add_argument("--base-sha", action=StoreOnce, help="验收前填入首次核对时的完整基准提交 SHA")
     args = parser.parse_args(argv)
     if args.base is None:
         args.base = "main"
+    if args.source_branch is not None and (not args.source_branch or
+            re.search(r"[\x00-\x20\x7f]", args.source_branch)):
+        raise Unverified("来源分支为空或含空格、控制字符")
     args.task = canonical_task(args.task)
     if not re.fullmatch(r"[0-9a-fA-F]{40}", args.sha):
         raise Unverified("需要完整的 head SHA")
@@ -93,11 +98,13 @@ def main(argv=None):
         raise Unverified("无法读取 PR，请核对 gh 登录状态、仓库权限、链接和网络") from None
     pr = json.loads(raw, object_pairs_hook=unique_fields)
     check_pr(pr, args.upstream, args.fork, args.author, args.base, args.sha, args.task,
-             number=int(match[2]), base_sha=args.base_sha)
+             number=int(match[2]), base_sha=args.base_sha, source_branch=args.source_branch)
     baseline = pr["base"]["sha"]
     if not re.fullmatch(r"[0-9a-fA-F]{40}", baseline):
         raise Unverified("基准提交格式不符")
     print(f"PR 元数据匹配 · head {args.sha} · base {baseline}")
+    if args.source_branch is not None:
+        print("PR 来源分支名与约定一致")
     print("请独立审查差异、测试与 CI。验收和合并前请再次核对，并传入 --base-sha " + baseline)
 
 
