@@ -213,11 +213,17 @@ def check_legacy_snapshot(root, source):
     print("PASS build 15 snapshot · 旧库统计与还原一致", flush=True)
 
 
-def check_rollback_cli(root, before, after, before_sha256):
+def check_rollback_cli(root, before, after, before_sha256, after_sha256):
     report_script = Path(snapshot.__file__).with_name("rollback_diff.py")
     for side in ("a", "b"):
         old_copy, new_copy = before / side, after / side
-        report = subprocess.run([sys.executable, "-B", report_script, old_copy, new_copy],
+        cli = [sys.executable, "-B", report_script]
+        pins = ["--expect-sha256", before_sha256[side], after_sha256[side]]
+        reversed_pair = subprocess.run([*cli, new_copy, old_copy, *pins],
+                                       capture_output=True, text=True, timeout=20)
+        require(reversed_pair.returncode == 2 and not reversed_pair.stdout and "SHA-256" in reversed_pair.stderr,
+                f"{side} 端未拦截顺序颠倒的回退副本")
+        report = subprocess.run([*cli, old_copy, new_copy, *pins],
                                 capture_output=True, text=True, timeout=20)
         lines = report.stdout.splitlines()
         require(report.returncode == 1 and not report.stderr and lines
@@ -318,11 +324,12 @@ def rehearse(root, previous):
         require(extra != task, "新旧单号相同")
         check_orders(call, task, extra)
     check_saved_orders(live, task, revision, extra)
+    after_sha256 = {}
     for side in ("a", "b"):
-        snapshot.backup(database(live, side), after / side)
+        after_sha256[side] = snapshot.backup(database(live, side), after / side)["sha256"]
     print("PASS backup lock · 备份持锁时拒绝启动 · 应用运行时拒绝备份 · 独立副本可校验 · 退出后可备份", flush=True)
     print(f"PASS upgrade · 构建 {new} · 新单 {extra[:8]} · 原评审回执恢复 · 待同步版本保留", flush=True)
-    check_rollback_cli(root, before, after, before_sha256)
+    check_rollback_cli(root, before, after, before_sha256, after_sha256)
 
     # Simulate an incompatible migration after both builds have been saved.
     # Neither the old app nor the recovery tool may overwrite this database.
