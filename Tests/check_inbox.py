@@ -10,6 +10,44 @@ from uuid import UUID
 APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
 
 
+def parse_json(raw):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("重复字段")
+        return fields
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("MCP 回执格式异常或字段重复，请重新核对") from None
+
+
+def tool_result(name, result):
+    invalid = f"{name} 回执格式异常，请核对本机应用和 MCP 版本"
+    if name == "tools/list":
+        tools = result.get("tools")
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) and
+                isinstance(tool.get("name"), str) for tool in tools):
+            raise ValueError(invalid)
+        return {tool["name"] for tool in tools}
+    if result.get("isError") is not False:
+        raise ValueError(f"{name} 未成功，请核对运行版本、连接和当前主题后重试")
+    content = result.get("content")
+    if not (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+            and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
+        raise ValueError(invalid)
+    data = parse_json(content[0]["text"])
+    if name == "dev_list":
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise ValueError(invalid)
+    elif not isinstance(data, dict):
+        raise ValueError(invalid)
+    if name == "connection_status" and not all(type(data.get(k)) is bool for k in ("online", "trusted")):
+        raise ValueError(invalid)
+    return data
+
+
 def query(calls):
     requests = [dict(jsonrpc="2.0", id=0, method="initialize", params=dict(protocolVersion="2025-06-18"))]
     for index, (name, arguments) in enumerate(calls, 1):
@@ -19,18 +57,22 @@ def query(calls):
             requests.append(dict(jsonrpc="2.0", id=index, method="tools/call",
                                  params=dict(name=name, arguments=arguments)))
     data = "".join(json.dumps(req) + "\n" for req in requests)
-    output = subprocess.check_output([APP, "--mcp"], input=data, text=True, timeout=40)
-    replies = [json.loads(line) for line in output.splitlines()]
-    if [reply.get("id") for reply in replies] != list(range(len(requests))):
-        raise ValueError("MCP 回执缺失或顺序异常")
-    for (name, _), reply in zip(calls, replies[1:]):
-        result = reply["result"]
-        if name == "tools/list":
-            yield {tool["name"] for tool in result["tools"]}
-            continue
-        if result["isError"]:
-            raise ValueError(f"{name} 未成功，请核对运行版本、连接和当前主题后重试")
-        yield json.loads(result["content"][0]["text"])
+    try:
+        output = subprocess.check_output([APP, "--mcp"], input=data, text=True, timeout=40,
+                                         stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ValueError("MCP 核对超过 40 秒，请检查本机应用是否响应") from None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError("无法读取 MCP 回执，请检查本机应用和构建版本") from None
+    replies = [parse_json(line) for line in output.removesuffix("\n").split("\n")]
+    if len(replies) != len(requests):
+        raise ValueError("MCP 回执数量异常")
+    for index, reply in enumerate(replies):
+        if not (isinstance(reply, dict) and reply.get("jsonrpc") == "2.0" and
+                type(reply.get("id")) is int and reply["id"] == index and
+                "error" not in reply and isinstance(reply.get("result"), dict)):
+            raise ValueError(f"MCP 第 {index + 1} 份回执无效或顺序异常")
+    return [tool_result(name, reply["result"]) for (name, _), reply in zip(calls, replies[1:])]
 
 
 def read_lists(project, conversation, round_id=None):
