@@ -244,6 +244,12 @@ extension InviteLoopback {
         try await waitFor("stale acceptance") { worker.syncConflicts == [id] && owner.syncConflicts == [id] }
         try checkSyncStatus(owner,topic:topic,state:"ready",pending:1,conflicts:1,overlap:1)
         try checkSyncStatus(worker,topic:topic,state:"ready",conflicts:1)
+        guard let ownerReport = owner.recoveryOverview(for:owner.bindingID),
+              let workerReport = worker.recoveryOverview(for:worker.bindingID),
+              ownerReport.sync == 1, ownerReport.pending == 1, ownerReport.conflicts == 1, ownerReport.alsoPending == [id],
+              workerReport.sync == 1, workerReport.pending == 0, workerReport.conflicts == 1, workerReport.alsoPending.isEmpty
+        else { throw Problem("旧副本恢复后待发与冲突重叠统计不符") }
+        print("PASS recovery sync overlap · outgoing conflict counted once, inbound conflict separate")
         let staleRound = UUID().uuidString
         var staleFile: String?
         if audit {

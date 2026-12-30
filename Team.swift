@@ -227,6 +227,10 @@ private struct RecoveryButton: View {
                             Text("双方已就绪 · 本机当前主题").foregroundStyle(.secondary)
                             Text("全部 \(report.rows.count)    待我处理 \(report.attention)    待同步 \(report.sync)    已关闭 \(report.closed)")
                                 .font(.body.monospacedDigit())
+                            if report.sync > 0 {
+                                Text("待发 \(report.pending) · 冲突 \(report.conflicts) · 两项重叠 \(report.alsoPending.count) 单")
+                                    .font(.callout.monospacedDigit())
+                            }
                             Divider()
                             if report.rows.isEmpty {
                                 Text("本机没有开发单，请核对设备和主题。")
@@ -243,7 +247,8 @@ private struct RecoveryButton: View {
                                         ForEach(visible) { row in
                                             VStack(alignment:.leading,spacing:2) {
                                                 Text(row.id.uuidString).font(.caption.monospaced())
-                                                Text(row.status).foregroundStyle(row.groups.contains(.sync) ? Color.orange : Color.secondary)
+                                                Text(row.status + (report.alsoPending.contains(row.id) ? " · 同时待发" : ""))
+                                                    .foregroundStyle(row.groups.contains(.sync) ? Color.orange : Color.secondary)
                                                 Text("进度 " + (row.sequence.map { "#\($0)" } ?? "未上报")
                                                      + " · 提问 \(row.questions) · 回复 \(row.answers)"
                                                      + " · 评审 \(row.reviews) · 回应 \(row.replies)")
