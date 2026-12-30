@@ -257,6 +257,11 @@ extension InviteLoopback {
         _ = try review(owner,.request(second))
         try await settle()
         func checkCounts(_ replies: Int) throws {
+            let plan = try progress()
+            guard plan.revisionChains.map({ $0.current.id }) == (replies == 1 ? [id] : []),
+                  plan.reviewChains.map({ $0.current.id }) == (replies == 2 ? [id] : []) else {
+                throw Problem("评审回应后分工筛选未正确切换")
+            }
             for node in [owner,worker] {
                 guard let overview = node.recoveryOverview(for:node.bindingID),
                       let row = overview.visible(.all).first, row.id == id, row.reviews == 2,
@@ -269,6 +274,7 @@ extension InviteLoopback {
         let final = try review(worker,.respond(reply,reviewedSHA:fix.headSHA))
         try await settle()
         try checkCounts(2)
+        print("PASS plan review filters · response moves task back to acceptance")
         print("PASS E2E recovery review counts · two reviews, one then two replies on both peers")
         guard let current = owner.jobs.first, current.prURL == url, current.originalDelivery == original,
               current.prReviews == [first,second], current.prReplies == [response,reply],
@@ -279,6 +285,7 @@ extension InviteLoopback {
         try await restart(restoredOwner,stale)
         try await waitFor("conflict") { owner.syncConflicts == [id] && worker.syncConflicts == [id] }
         guard let blocked = owner.lifecycleBinding, owner.jobs == [current], worker.jobs == [result],
+              try progress().reviewChains.isEmpty, try progress().revisionChains.isEmpty,
               worker.pendingSync == [id:revision], try progress().exceptions == 1, try progress().accepted == 0,
               (try? owner.confirmLifecycle(.accept,job:current,binding:blocked)) == nil
         else { throw Problem("过期修复覆盖了当前提交或允许验收") }
