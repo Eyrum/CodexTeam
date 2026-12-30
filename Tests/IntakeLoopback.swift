@@ -531,6 +531,19 @@ extension InviteLoopback {
             precondition(rows.filter { $0.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.remote) }.count == 1)
         }
         let limit = IntakeHistory.Change.limit(from:8,to:0)
+        let remoteClosures = audit.filter {
+            IntakeHistory.Filter.permission(.text).matches($0.change,topic:"alpha",closedBy:.remote)
+        }
+        precondition(remoteClosures.map(\.change) == [.closed(Peer.Intake.allCases,topic:"alpha",reason:.remote)])
+        for reason in IntakeHistory.Reason.allCases {
+            let closed = IntakeHistory.Change.closed([.review],topic:"alpha",reason:reason)
+            precondition(IntakeHistory.Filter.all.matches(closed,topic:nil,closedBy:reason))
+            precondition(!IntakeHistory.Filter.all.matches(closed,topic:"beta",closedBy:reason))
+            precondition(!IntakeHistory.Filter.permission(.text).matches(closed,topic:nil,closedBy:reason))
+            precondition(!IntakeHistory.Filter.all.matches(limit,topic:nil,closedBy:reason))
+            precondition(!IntakeHistory.Filter.all.matches(.enabled(.review,topic:"alpha"),topic:nil,closedBy:reason))
+        }
+        print("PASS intake closure filter · reason, topic and grouped permissions")
         precondition(IntakeHistory.Filter.all.matches(limit,topic:"alpha"))
         precondition(IntakeHistory.Filter.limits.matches(limit,topic:"beta"))
         precondition(!IntakeHistory.Filter.permission(.text).matches(limit,topic:nil))
