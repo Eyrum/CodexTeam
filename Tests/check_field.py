@@ -55,18 +55,20 @@ def lan_issues(lines, roles, metadata_row, first_row):
     return issues
 
 
-def audit(text, *, lan_roles=None):
+def audit(text, *, lan_roles=None, expected_build=None):
     lines = [line.strip() for line in text.splitlines()]
     if lines.count("# Codex Team 现场核对清单") != 1:
         raise ValueError
     metadata = [line for line in lines if line.startswith("验收程序 ")]
     if len(metadata) != 1:
         raise ValueError
-    match = re.fullmatch(r"验收程序 .+（构建 [0-9]+） · 日期 (.*?) · 项目代号 (.*?) · 复核人代号 (.*)", metadata[0])
+    match = re.fullmatch(r"验收程序 [^（）]+（构建 ([1-9][0-9]*)） · 日期 (.*?) · 项目代号 (.*?) · 复核人代号 (.*)", metadata[0])
     if not match:
         raise ValueError
-    issues = [name + "待填写" for name, value in zip(("日期", "项目代号", "复核人代号"), match.groups())
+    issues = [name + "待填写" for name, value in zip(("日期", "项目代号", "复核人代号"), match.groups()[1:])
               if not filled(value.strip())]
+    if expected_build is not None and match[1] != expected_build:
+        issues.append("验收程序构建号与预期不符")
     rows = []
     first_row = None
     for index, line in enumerate(lines):
@@ -103,16 +105,20 @@ def audit(text, *, lan_roles=None):
 
 
 def main(args=None):
-    parser = argparse.ArgumentParser(description="离线检查多人菜单 6 的 Markdown 填写情况，不读取证据原件")
+    parser = argparse.ArgumentParser(description="离线检查多人菜单 6 的 Markdown 填写情况，不读取证据原件", allow_abbrev=False)
     parser.add_argument("sheet", help="本机内部清单文件")
     parser.add_argument("--expect-lan-roles", type=int, choices=(3, 4, 5), action="append",
                         help="要求多机局域网演练摘要与预期角色数一致，含协调者")
+    parser.add_argument("--expect-build", action="append", help="核对本次演练约定的验收程序构建号")
     options = parser.parse_args(args)
+    builds = options.expect_build
+    if builds and (len(builds) != 1 or not re.fullmatch(r"[1-9][0-9]*", builds[0])):
+        parser.error("--expect-build 只能指定一次，请填写无前导零的正整数")
     if options.expect_lan_roles and len(options.expect_lan_roles) != 1:
         parser.error("请只指定一次 --expect-lan-roles")
     roles = options.expect_lan_roles[0] if options.expect_lan_roles else None
     try:
-        issues = audit(read_sheet(options.sheet), lan_roles=roles)
+        issues = audit(read_sheet(options.sheet), lan_roles=roles, expected_build=builds[0] if builds else None)
     except (OSError, ValueError):
         print("无法检查，请提供一份菜单 6 原格式的 UTF-8 清单，使用不超过 256 KiB 的常规文件。", file=sys.stderr)
         return 2
