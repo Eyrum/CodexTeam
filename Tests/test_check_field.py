@@ -67,6 +67,23 @@ class FieldChecklistTests(unittest.TestCase):
             for part in ("启动会话", "退出后保留", "回执前后", "响应记录"):
                 self.assertTrue(check_field.audit(sheet.replace(part, "private"), lan_roles=roles))
 
+    def test_lan_summary_is_unique_in_entire_sheet(self):
+        sheet = self.lan_sheet(3, "2")
+        for extra in ("本机回环", "多机局域网", "同机 Bonjour", "模拟单回执前后", "验收回执中断期间"):
+            for mixed in (extra + "\n" + sheet, sheet + "\n" + extra):
+                with self.subTest(extra=extra):
+                    self.assertTrue(check_field.audit(mixed, lan_roles=3))
+        summary = sheet.splitlines()[2:5]
+        self.assertTrue(check_field.audit(self.complete + "\n" + "\n".join(summary), lan_roles=3))
+
+    def test_lan_roles_cannot_be_overridden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sheet.md"
+            path.write_text(self.lan_sheet(3, "2"))
+            with redirect_stderr(StringIO()), redirect_stdout(StringIO()), self.assertRaises(SystemExit) as error:
+                check_field.main([str(path), "--expect-lan-roles", "4", "--expect-lan-roles", "3"])
+            self.assertEqual(error.exception.code, 2)
+
     def test_lan_cli_rejects_local_or_mixed_summaries(self):
         sheet = self.lan_sheet(3, "2")
         with tempfile.TemporaryDirectory() as folder:

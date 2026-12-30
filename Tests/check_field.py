@@ -28,7 +28,7 @@ def filled(value):
     return any(char.isalnum() for char in value) and value not in ("待填", "待验", "暂无", "无")
 
 
-def lan_issues(lines, roles):
+def lan_issues(lines, roles, metadata_row, first_row):
     # Mirror TeamReceipt.fieldChecklist. Roles include the coordinator.
     members = roles - 1
     interrupted = 1 if members == 2 else 3
@@ -40,7 +40,9 @@ def lan_issues(lines, roles):
     ]
     headers = [index for index, line in enumerate(lines)
                if line.startswith(("多机局域网", "本机回环", "同机 Bonjour", "未载入多人记录"))]
-    if len(headers) != 1 or not lines[headers[0]].startswith("多机局域网"):
+    # Accept the block only above the table, but reject duplicates anywhere.
+    if (len(headers) != 1 or not lines[headers[0]].startswith("多机局域网")
+            or headers[0] <= metadata_row or headers[0] + len(expected) > first_row):
         return ["请提供唯一的多机局域网演练摘要"]
     start = headers[0]
     issues = []
@@ -79,7 +81,7 @@ def audit(text, *, lan_roles=None):
     if len(rows) < 2 or rows[0] != HEADER or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1]):
         raise ValueError
     if lan_roles is not None:
-        issues.extend(lan_issues(lines[lines.index(metadata[0]) + 1:first_row], lan_roles))
+        issues.extend(lan_issues(lines, lan_roles, lines.index(metadata[0]), first_row))
     by_name = {}
     for name, requirement, result, reference in rows[2:]:
         if name not in ITEMS:
@@ -103,11 +105,14 @@ def audit(text, *, lan_roles=None):
 def main(args=None):
     parser = argparse.ArgumentParser(description="离线检查多人菜单 6 的 Markdown 填写情况，不读取证据原件")
     parser.add_argument("sheet", help="本机内部清单文件")
-    parser.add_argument("--expect-lan-roles", type=int, choices=(3, 4, 5),
+    parser.add_argument("--expect-lan-roles", type=int, choices=(3, 4, 5), action="append",
                         help="要求多机局域网演练摘要与预期角色数一致，含协调者")
     options = parser.parse_args(args)
+    if options.expect_lan_roles and len(options.expect_lan_roles) != 1:
+        parser.error("请只指定一次 --expect-lan-roles")
+    roles = options.expect_lan_roles[0] if options.expect_lan_roles else None
     try:
-        issues = audit(read_sheet(options.sheet), lan_roles=options.expect_lan_roles)
+        issues = audit(read_sheet(options.sheet), lan_roles=roles)
     except (OSError, ValueError):
         print("无法检查，请提供一份菜单 6 原格式的 UTF-8 清单，使用不超过 256 KiB 的常规文件。", file=sys.stderr)
         return 2

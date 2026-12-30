@@ -909,7 +909,9 @@ private struct InboxComparisonPanel: View {
                 Label(report.summary,systemImage:report.matched ? "checkmark.circle" : "exclamationmark.triangle")
                     .font(.headline).foregroundStyle(report.matched ? Color.green : .orange)
                 if !report.matched {
-                    Text("用核对码查找各端保留的单号前缀，再核实原单。").foregroundStyle(.secondary)
+                    if self.report?.matched == false {
+                        Text("用核对码查找各端保留的单号前缀，再核实原单。").foregroundStyle(.secondary)
+                    }
                     ScrollView {
                         LazyVStack(alignment:.leading,spacing:8) {
                             ForEach(report.issues.indices,id:\.self) { index in
