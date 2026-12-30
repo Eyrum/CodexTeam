@@ -503,14 +503,17 @@ struct RuntimeInfo: Encodable, Equatable {
             let rows = try store.recent(in: key, limit: 30, pending: false)
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
             let loadedJobs: [DevJob]
-            do { loadedJobs = try store.jobs(in:key) }
-            catch let issue as HistoryStore.InvalidJob {
+            let pending: [UUID:UUID]
+            let conflicts: Set<UUID>
+            do {
+                loadedJobs = try store.jobs(in:key)
+                pending = try store.pendingJobs(in:key)
+                conflicts = try store.inboundConflicts(in:key)
+            } catch let issue as HistoryStore.InvalidJob {
                 clearBinding()
                 restoreNotice = issue.localizedDescription
                 throw issue
             }
-            let pending = try store.pendingJobs(in:key)
-            let conflicts = try store.inboundConflicts(in:key)
             let alias = trustedMode ? try store.alias(for:deviceID) : ""
             if trustedMode { try store.remember(selection, for: deviceID) }
             resetSync(.rebound)
