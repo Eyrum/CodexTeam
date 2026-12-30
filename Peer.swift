@@ -368,8 +368,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private var rx: UInt64 = 0
     private var pending: [UUID:(Bool, String) -> Void] = [:]
     private var seen = Set<UUID>()
-    private var lastReceived = Date()
-    private var lastPing = Date()
+    private var heartbeat = ConnectionHeartbeat()
 
     private var canNegotiate: Bool { online && !busy && waking == nil && pending.isEmpty }
 
@@ -1014,7 +1013,6 @@ struct RuntimeInfo: Encodable, Equatable {
                 let body = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: data), using: receiver,
                                                authenticating: Data(String(self.rx).utf8))
                 let msg = try JSONDecoder().decode(Packet.self, from: body)
-                self.lastReceived = Date()
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
                     let info = RuntimeInfo(hello: msg)
@@ -1049,6 +1047,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     }
                     self.invites = TopicInvites(remote: info.capabilities)
                     self.offline = nil
+                    self.heartbeat = ConnectionHeartbeat()
                     self.online = true
                     self.restoreBinding(msg)
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
@@ -1062,7 +1061,10 @@ struct RuntimeInfo: Encodable, Equatable {
                     }
                     self.status = self.trustedMode ? "可信设备已连接" : "已加密连接"
                     self.record("已配对")
-                } else { self.handle(msg) }
+                } else {
+                    self.heartbeat.received()
+                    self.handle(msg)
+                }
                 if self.link === c { self.readFrame(c) }
             }
         }
@@ -1084,10 +1086,10 @@ struct RuntimeInfo: Encodable, Equatable {
             }
         }
         guard online else { return }
-        if Date().timeIntervalSince(lastReceived) > 45 { connectionLost("对端超时，请重新连接"); return }
+        let action = heartbeat.poll()
+        if action == .timeout { connectionLost("对端超时，请重新连接"); return }
         flushSync()
-        if Date().timeIntervalSince(lastPing) > 10 {
-            lastPing = Date()
+        if action == .ping {
             send(Packet(id: UUID(), kind: "ping", text: ""))
         }
     }
