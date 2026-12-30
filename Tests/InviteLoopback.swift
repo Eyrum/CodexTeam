@@ -58,6 +58,70 @@ private actor DelayedTrustStore: DeviceKeyStore {
         throw Problem("Timeout: " + label)
     }
 
+    // Only the clock is advanced. Invitations, heartbeats and the second
+    // handshake still travel over the two peers' encrypted TCP connections.
+    static func checkConnectionTiming() async throws {
+        let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
+        let topic = try Topic("timing","invitation")
+        let a = Peer(store:TestKeyStore(key:key),historyURL:Bridge.folder.appendingPathComponent("clock-a.sqlite"))
+        let b = Peer(store:TestKeyStore(key:key),historyURL:Bridge.folder.appendingPathComponent("clock-b.sqlite"))
+        defer { b.stop(); a.stop() }
+        let start = ContinuousClock.Instant.now
+        func advance(_ seconds: Int) {
+            for peer in [a,b] { peer.testConnectionTime = start.advanced(by:.seconds(seconds)) }
+        }
+        a.testing = true
+        b.testing = true
+        advance(0)
+        try await a.hostTrusted("127.0.0.1")
+        try await wait("timing listener") { !a.trustedAddress.isEmpty }
+        try await b.joinTrusted(a.trustedAddress)
+        try await wait("timing handshake") { a.online && b.online }
+        try a.invite(topic)
+        try await wait("incoming timed invitation") { b.invites.incoming != nil }
+        guard let timed = b.invites.incoming else { throw Problem("未收到邀请") }
+        advance(60)
+        b.respond(to:timed.id,accept:true)
+        try await wait("expiry receipt") { !a.invites.pending }
+        guard a.invites.status.contains("已超时"), b.invites.status.contains("已超时"),
+              a.topic == nil, b.topic == nil else { throw Problem("迟到的确认绑定了主题或误报拒绝") }
+        try a.invite(topic)
+        try await wait("second invitation") { b.invites.incoming != nil }
+        b.respond(to:timed.id,accept:true)
+        guard let second = b.invites.incoming, second.id != timed.id else { throw Problem("旧确认影响新邀请") }
+        b.respond(to:second.id,accept:false)
+        try await wait("decline receipt") { !a.invites.pending }
+        guard a.invites.status.contains("已拒绝"), a.topic == nil, b.topic == nil,
+              a.intake.isEmpty, b.intake.isEmpty else { throw Problem("手动拒绝或接收授权状态错误") }
+        print("PASS E2E invitation timeout · late click, stale confirmation and explicit refusal")
+
+        advance(71)
+        a.tick()
+        try await wait("first heartbeat") { b.testPingsReceived == 1 }
+        // Last receive on B is now at 71. B's own ping must not extend its deadline.
+        advance(116)
+        b.tick()
+        try await wait("heartbeat at silence boundary") { a.testPingsReceived == 1 }
+        guard b.online else { throw Problem("心跳提前超时") }
+        advance(117)
+        b.tick()
+        guard !b.online else { throw Problem("静默超过 45 秒仍在线") }
+        try await wait("peer detects timeout") { !a.online }
+        advance(3600)
+        try await wait("fresh handshake", seconds:12) {
+            a.tick()
+            b.tick()
+            return a.online && b.online
+        }
+        advance(3611)
+        a.tick()
+        b.tick()
+        try await wait("post-reconnect heartbeats") { a.testPingsReceived == 2 && b.testPingsReceived == 2 }
+        guard a.online, b.online, a.trustedMode, b.trustedMode, a.topic == nil, b.topic == nil,
+              a.intake.isEmpty, b.intake.isEmpty else { throw Problem("重连未重置会话计时或权限") }
+        print("PASS E2E heartbeat reconnect · receive deadline, silent peer timeout, fresh handshake and ping")
+    }
+
     static func checkBonjour() async throws {
         let left = TestKeyStore(), right = TestKeyStore()
         let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
@@ -137,6 +201,7 @@ private actor DelayedTrustStore: DeviceKeyStore {
             do {
                 try await checkDecisionReplay(audit:audit)
                 if audit {
+                    try await checkConnectionTiming()
                     try await checkStoredReviews(audit:true)
                     try await checkTopicRoundTrip()
                 }

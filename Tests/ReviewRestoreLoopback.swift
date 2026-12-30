@@ -256,8 +256,20 @@ extension InviteLoopback {
         let reply = DevPRReply(reviewId:second.reviewId,text:"checked interruption",delivery:latest)
         _ = try review(owner,.request(second))
         try await settle()
+        func checkCounts(_ replies: Int) throws {
+            for node in [owner,worker] {
+                guard let overview = node.recoveryOverview(for:node.bindingID),
+                      let row = overview.visible(.all).first, row.id == id, row.reviews == 2,
+                      row.replies == replies, overview.sync == 0 else {
+                    throw Problem("恢复核对未保留双端的评审与回应轮数")
+                }
+            }
+        }
+        try checkCounts(1)
         let final = try review(worker,.respond(reply,reviewedSHA:fix.headSHA))
         try await settle()
+        try checkCounts(2)
+        print("PASS E2E recovery review counts · two reviews, one then two replies on both peers")
         guard let current = owner.jobs.first, current.prURL == url, current.originalDelivery == original,
               current.prReviews == [first,second], current.prReplies == [response,reply],
               current.headSHA == latest.headSHA, current.tests == latest.tests,
