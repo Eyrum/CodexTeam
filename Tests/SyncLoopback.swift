@@ -254,8 +254,8 @@ extension InviteLoopback {
         precondition(sent?.contains(rival.text) == false && sent?.contains(rival.id.uuidString) == false)
         print("PASS sync diagnostics · waiting, recovered, incoming, rejected and missing counterpart")
         // A conflict may also have a pending revision. Count its task only once.
-        precondition(a.removalImpact == .init(open:2,unsynced:1))
-        precondition(b.removalImpact == .init(open:3,unsynced:2))
+        precondition(a.removalImpact == .init(open:2,unsynced:1,affected:2))
+        precondition(b.removalImpact == .init(open:3,unsynced:2,affected:3))
         print("PASS trust removal: conflict and pending counts deduplicated")
         try a.bind(topic)
         try b.bind(topic)

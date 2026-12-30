@@ -646,12 +646,14 @@ struct RuntimeInfo: Encodable, Equatable {
     struct RemovalImpact: Equatable {
         let open: Int
         let unsynced: Int
+        let affected: Int
     }
 
     var removalImpact: RemovalImpact? {
         guard online, trustedMode, topic != nil, scope != nil else { return nil }
-        return RemovalImpact(open:jobs.filter { $0.closed != true }.count,
-                             unsynced:Set(pendingSync.keys).union(syncConflicts).count)
+        let open = Set(jobs.lazy.filter { $0.closed != true }.map(\.id))
+        let unsynced = Set(pendingSync.keys).union(syncConflicts)
+        return RemovalImpact(open:open.count,unsynced:unsynced.count,affected:open.union(unsynced).count)
     }
 
     struct RemovalConfirmation: Equatable {

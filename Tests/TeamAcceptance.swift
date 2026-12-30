@@ -293,7 +293,7 @@ import Foundation
         let remaining = peers.dropLast()
         let bindings = remaining.compactMap(\.planTarget)
         guard bindings.count == count-1, let old = leaving.planTarget,
-              leaving.removalImpact == .init(open:0,unsynced:0) else { throw Problem("退出前仍有待处理的开发单") }
+              leaving.removalImpact == .init(open:0,unsynced:0,affected:0) else { throw Problem("退出前仍有待处理的开发单") }
         try await leaving.revokeTrust(confirming:leaving.removalConfirmation)
         guard (try? await store.load()) == nil, !leaving.online, !leaving.trustedMode, leaving.planTarget == nil,
               leaving.jobs.isEmpty, leaving.memberAlias.isEmpty else { throw Problem("退出后原连接或信任残留") }
