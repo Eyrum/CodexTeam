@@ -95,10 +95,20 @@ struct TeamReceipt: AcceptanceReceipt {
         guard let summary = host.summary else { throw Problem("待验 · 协调者记录缺少汇总") }
         guard records.dropFirst().flatMap(\.ackResponders) == host.ackResponders
         else { throw Problem("待验 · 响应成员与协调者记录不一致") }
+        var differences = [String]()
         for member in records.dropFirst() {
-            guard member.jobs == host.jobs.filter({ $0.member == member.slot })
-            else { throw Problem("待验 · 成员 \(member.slot) 与协调者记录不一致") }
+            let steps = host.jobs.indices.filter { host.jobs[$0].member == member.slot }
+            guard steps.count == member.jobs.count else { throw Problem("待验 · 成员单据数量与协调者不符") }
+            // The first count jobs are initial assignments, followed by two handoffs.
+            let phases = zip(steps,member.jobs).compactMap { index, job -> String? in
+                guard host.jobs[index] != job else { return nil }
+                return index < host.count ? "初次分派" : "第 \(index - host.count + 1) 次交接"
+            }
+            if !phases.isEmpty {
+                differences.append("成员 \(member.slot) 与协调者记录不一致（" + phases.joined(separator:"、") + "）")
+            }
         }
+        if !differences.isEmpty { throw Problem("待验 · " + differences.joined(separator:" · ")) }
         return (records,summary)
     }
 
