@@ -49,3 +49,52 @@ class FieldChecklistTests(unittest.TestCase):
                 self.assertNotIn("private", out.getvalue() + err.getvalue())
                 self.assertEqual(path.read_bytes(), data)
                 self.assertEqual(path.stat().st_mtime_ns, stamp)
+
+    def lan_sheet(self, roles, responders):
+        n = roles - 1
+        summary = (f"多机局域网 · {roles} 份角色记录一致 · 启动会话 {roles} · 请当面核实设备与各端结果\n"
+                   f"模拟单回执前后 {n-1}/{n} → {n}/{n} · 成员 {n} 退出后保留 {n-1} 条连接\n"
+                   f"验收回执中断期间 · 成员 {responders} 的响应记录与协调者一致\n")
+        return self.complete.replace("| 现场项目", summary + "| 现场项目")
+
+    def test_lan_roles_and_recovery(self):
+        for roles, responders in [(3, "2"), (4, "1、2"), (5, "1、2、4")]:
+            sheet = self.lan_sheet(roles, responders)
+            self.assertEqual(check_field.audit(sheet, lan_roles=roles), [])
+            self.assertTrue(check_field.audit(sheet, lan_roles=4 if roles == 3 else 3))
+            mixed = sheet.replace("| 现场项目", "模拟单回执前后 private\n| 现场项目")
+            self.assertTrue(check_field.audit(mixed, lan_roles=roles))
+            for part in ("启动会话", "退出后保留", "回执前后", "响应记录"):
+                self.assertTrue(check_field.audit(sheet.replace(part, "private"), lan_roles=roles))
+
+    def test_lan_summary_is_unique_in_entire_sheet(self):
+        sheet = self.lan_sheet(3, "2")
+        for extra in ("本机回环", "多机局域网", "同机 Bonjour", "模拟单回执前后", "验收回执中断期间"):
+            for mixed in (extra + "\n" + sheet, sheet + "\n" + extra):
+                with self.subTest(extra=extra):
+                    self.assertTrue(check_field.audit(mixed, lan_roles=3))
+        summary = sheet.splitlines()[2:5]
+        self.assertTrue(check_field.audit(self.complete + "\n" + "\n".join(summary), lan_roles=3))
+
+    def test_lan_roles_cannot_be_overridden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sheet.md"
+            path.write_text(self.lan_sheet(3, "2"))
+            with redirect_stderr(StringIO()), redirect_stdout(StringIO()), self.assertRaises(SystemExit) as error:
+                check_field.main([str(path), "--expect-lan-roles", "4", "--expect-lan-roles", "3"])
+            self.assertEqual(error.exception.code, 2)
+
+    def test_lan_cli_rejects_local_or_mixed_summaries(self):
+        sheet = self.lan_sheet(3, "2")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "private.md"
+            for text, expected in [(sheet, 0), (self.complete, 1),
+                                   (sheet.replace("多机局域网", "本机回环"), 1),
+                                   (sheet.replace("多机局域网", "同机 Bonjour"), 1),
+                                   (sheet.replace("多机局域网", "未载入多人记录\n多机局域网"), 1)]:
+                path.write_text(text)
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(check_field.main([str(path), "--expect-lan-roles", "3"]), expected)
+                self.assertNotIn("private", out.getvalue())
+                self.assertIn("未读取原始角色记录", out.getvalue())
+                self.assertEqual("11 项均填写通过" in out.getvalue(), expected == 0)
