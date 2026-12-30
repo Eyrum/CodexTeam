@@ -93,8 +93,8 @@ def checked_lists(project, conversation, round_id=None):
     return start, before, rows, attention, sync, closed, summary
 
 
-def check(project, conversation):
-    start, _, rows, attention, sync, closed, summary = checked_lists(project, conversation)
+def check(project, conversation, *, require_ready=False, expect=None):
+    start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start[side]
         print(label, info.get("version", "未知"), info.get("build", "未知"))
@@ -109,6 +109,11 @@ def check(project, conversation):
     for row in rows:
         flags = " / ".join(row.get(key, "-") for key in ("attention", "sync", "execution", "accepted", "closed"))
         print(row["taskId"][:8], row["direction"], row["state"], flags)
+    if require_ready and (snapshot is None or snapshot["state"] != "ready"):
+        raise ValueError("无法确认双方已就绪，请核对可信连接、版本和主题绑定")
+    counts = [len(rows), len(attention), len(sync), len(closed)]
+    if expect is not None and counts != list(expect):
+        raise ValueError(f"清单计数不符，预期 {list(expect)}，实际 {counts}")
     print("PASS 本机筛选与全量摘要一致 · 双机仍需独立核对")
 
 
@@ -116,8 +121,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="只读核对当前绑定主题的开发单筛选")
     parser.add_argument("projectId")
     parser.add_argument("conversationId")
+    parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
+    parser.add_argument("--expect", nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
+                        help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
     args = parser.parse_args()
     try:
-        check(args.projectId, args.conversationId)
+        check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect)
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError) as exc:
         sys.exit(f"未通过 · {exc}")
