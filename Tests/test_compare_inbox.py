@@ -214,6 +214,28 @@ class CompareInboxTests(unittest.TestCase):
         self.assertFalse(inbox.compare_many(files, 2)[0])
         self.assertTrue(inbox.compare_many(files, 3)[0])
 
+    def test_batch_positions_for_duplicate_and_missing_sides(self):
+        files = self.batch_files(self.right, dict(self.left, round="a" * 64), self.left)
+        matched, lines = inbox.compare_many([*files, files[0]], 2)
+        self.assertFalse(matched)
+        sources = [line.split("输入位置 · ")[1] for line in lines if "输入位置" in line]
+        self.assertCountEqual(sources, ["A 端第 3 份，B 端第 1、4 份", "A 端第 2 份"])
+        for private in ("private", self.left["round"], str(files[0]), self.task):
+            self.assertNotIn(private, " ".join(lines))
+
+    def test_batch_positions_with_colliding_round_prefixes(self):
+        run = self.left["round"]
+        other = run[:12] + ("0" if run[12] != "0" else "1") + run[13:]
+        files = self.batch_files(dict(self.right, round=other), self.left,
+                                 dict(self.left, round=other), self.right)
+        matched, lines = inbox.compare_many(files, 3)
+        self.assertFalse(matched)
+        report = " ".join(lines)
+        self.assertIn("A 端第 3 份，B 端第 1 份", report)
+        self.assertIn("A 端第 2 份，B 端第 4 份", report)
+        self.assertNotIn(other, report)
+        self.assertNotIn("输入位置", " ".join(inbox.compare_many(files, 2)[1]))
+
     def test_batch_preserves_pair_differences(self):
         files = self.batch_files(self.left, self.right)
         changed = deepcopy(self.right)
@@ -228,6 +250,8 @@ class CompareInboxTests(unittest.TestCase):
             self.assertFalse(matched)
             self.assertIn(label, " ".join(lines))
             self.assertIn("2 个轮次中 1 组一致", lines[0])
+            self.assertEqual(sum("输入位置" in line for line in lines), 1)
+            self.assertIn("A 端第 3 份，B 端第 4 份", " ".join(lines))
             self.assertIn("两份收件箱记录一致", " ".join(lines))
 
     def test_batch_delivery_and_review_mismatch(self):

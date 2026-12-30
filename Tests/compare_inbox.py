@@ -200,7 +200,7 @@ def compare_many(paths, expected):
             record = load(path)
         except (OSError, ValueError, TypeError, RecursionError, KeyError):
             raise ValueError(f"第 {index} 份清单无法读取或格式无效，请检查原始文件") from None
-        groups.setdefault(record["round"], []).append(record)
+        groups.setdefault(record["round"], []).append((index, record))
     details = []
     valid = 0
     if len(groups) != expected:
@@ -208,20 +208,27 @@ def compare_many(paths, expected):
     for index, (run, group) in enumerate(sorted(groups.items()), 1):
         label = f"第 {index} 组 · 轮次 {run[:12]} · "
         problems = []
+        sources = []
         for side in ("A", "B"):
-            count = sum(item["side"] == side for item in group)
+            positions = [str(number) for number, item in group if item["side"] == side]
+            count = len(positions)
+            if positions:
+                sources.append(side + " 端第 " + "、".join(positions) + " 份")
             if not count:
                 problems.append(f"缺少 {side} 端清单")
             elif count > 1:
                 problems.append(f"轮次重复，{side} 端有 {count} 份清单")
         if not problems:
             try:
-                problems = differences(*group)
+                problems = differences(*(item for _, item in group))
             except ValueError as error:
                 problems = [str(error)]
-            if not problems:
-                valid += 1
-                details.append(label + pair_summary(group[0]))
+        # Report argument positions once per affected round, never local paths.
+        if problems or len(groups) != expected:
+            details.append(label + "输入位置 · " + "，".join(sources))
+        if not problems:
+            valid += 1
+            details.append(label + pair_summary(group[0][1]))
         details.extend(label + "待核对 · " + problem for problem in problems)
     matched = len(groups) == expected and valid == expected
     summary = (f"{expected} 组清单分别一致" if matched else f"待核对 · {len(groups)} 个轮次中 {valid} 组一致")
