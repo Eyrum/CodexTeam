@@ -188,15 +188,18 @@ struct InboxReplyComparison: Sendable {
     struct Entry: Sendable {
         let matched: Bool
         let message: String
+        // Local Finder selection only. Never include paths in messages or exports.
+        let filesToInspect: [URL]
     }
 
     let entries: [Int:Entry]
-    let foreign: Int
+    let foreignFiles: [URL]
+    var foreign: Int { foreignFiles.count }
     var matched: Bool { foreign == 0 && entries.values.allSatisfy(\.matched) }
     var summary: String {
         if matched { return "本批 \(entries.count) 组导出记录一致" }
         let waiting = entries.values.filter { !$0.matched }.count
-        let extra = foreign > 0 ? " · 另有 \(foreign) 份不属于本批，请移除" : ""
+        let extra = foreign > 0 ? " · 另有 \(foreign) 份不属于本批，请重新选择" : ""
         return "待核对 · \(entries.count - waiting)/\(entries.count) 组一致" + extra
     }
 
@@ -216,30 +219,31 @@ struct InboxReplyComparison: Sendable {
             byRound[a.round] = original.member
             records[original.member] = a
         }
-        var responses = [Int:[InboxRecord]]()
-        var unrelated = 0
+        var responses = [Int:[(record:InboxRecord,file:URL)]]()
+        var unrelated = [URL]()
         for (index,file) in replies.enumerated() {
             guard let b = try? InboxRecord.loadSelection(file), b.side == .participant else {
                 throw Problem("第 \(index+1) 份不是可读取的 B 端原始清单，请重新选择")
             }
-            guard let member = byRound[b.round] else { unrelated += 1; continue }
-            responses[member,default:[]].append(b)
+            guard let member = byRound[b.round] else { unrelated.append(file); continue }
+            responses[member,default:[]].append((b,file))
         }
-        foreign = unrelated
+        foreignFiles = unrelated
         var result = [Int:Entry]()
         for (member,a) in records {
             let files = responses[member] ?? []
             guard files.count == 1, let b = files.first else {
                 let message = files.isEmpty ? "缺少 B 端清单" : "B 端清单重复，共 \(files.count) 份"
-                result[member] = Entry(matched:false,message:message)
+                result[member] = Entry(matched:false,message:message,filesToInspect:files.map(\.file))
                 continue
             }
             do {
-                let report = try InboxComparison(a,b)
+                let report = try InboxComparison(a,b.record)
                 result[member] = Entry(matched:report.matched,
-                                       message:report.matched ? report.summary : report.issues.joined(separator:"\n"))
+                                       message:report.matched ? report.summary : report.issues.joined(separator:"\n"),
+                                       filesToInspect:report.matched ? [] : [b.file])
             } catch let problem as Problem {
-                result[member] = Entry(matched:false,message:problem.localizedDescription)
+                result[member] = Entry(matched:false,message:problem.localizedDescription,filesToInspect:[b.file])
             }
         }
         entries = result
