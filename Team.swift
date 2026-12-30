@@ -377,7 +377,7 @@ struct Dashboard: View {
     @State private var showJobs = false
     @State private var recheck: Peer.PRRecheck?
     @State private var showTrust = false
-    @State private var showImport = false
+    @State private var importSelection: Peer.ImportTarget?
     @State private var address = Dashboard.localIP()
 
     static func localIP() -> String {
@@ -492,8 +492,8 @@ struct Dashboard: View {
                             catch { tip = error.localizedDescription }
                         }.disabled(peer.invites.pending)
                     }
-                    if !memberSettings && peer.canImport {
-                        Button("迁移旧历史…") { showImport = true }.disabled(peer.invites.pending)
+                    if !memberSettings, let target = peer.importTarget {
+                        Button("迁移旧历史…") { importSelection = target }.disabled(peer.invites.pending)
                     }
                     Button("解除绑定") {
                         do { try peer.bind(nil); tip = ""; mode = "ask"; parent = ""; review = ""; message = "" }
@@ -731,8 +731,8 @@ struct Dashboard: View {
         }
         .sheet(isPresented:$showPlans) { PlanPanel(members:[peer] + additional) }
         .sheet(isPresented:$showComparison) { InboxComparisonPanel() }
-        .sheet(isPresented: $showImport) {
-            if let topic = peer.topic { HistoryImportPanel(peer: peer, topic: topic) }
+        .sheet(item:$importSelection) { target in
+            HistoryImportPanel(peer:peer, target:target)
         }
         .sheet(isPresented: $showTrust) {
             DeviceTrustPanel(peer: peer, address: $address)
@@ -750,7 +750,8 @@ struct Dashboard: View {
             if recheck?.binding != binding { recheck = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in peer.stopWake() }
-        .onChange(of: peer.topic) { _,_ in showJobs = false; showImport = false }
+        .onChange(of: peer.topic) { _,_ in showJobs = false }
+        .onChange(of:peer.importTarget) { _,_ in importSelection = nil }
         .onChange(of: peer.online) { _, online in
             tip = ""
             if !online { parent = ""; review = ""; mode = "ask"; message = "" }
@@ -931,7 +932,7 @@ private struct InboxComparisonPanel: View {
 
 private struct HistoryImportPanel: View {
     @ObservedObject var peer: Peer
-    let topic: Topic
+    let target: Peer.ImportTarget
     @Environment(\.dismiss) private var dismiss
     @State private var invitation = ""
     @State private var problem = ""
@@ -939,7 +940,7 @@ private struct HistoryImportPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("迁移旧历史").font(.title2.bold())
-            Text(topic.projectId + " / " + topic.conversationId).font(.headline)
+            Text(target.topic.projectId + " / " + target.topic.conversationId).font(.headline)
             Text("仅使用与当前同事配对的原邀请。双方须在两分钟内分别确认。邀请和记录留在本机，双方只交换本次验证所需的证明。")
             Text("复制本主题已确认的消息、评审和已结束的开发单，保留原记录。导入内容可用于后续模型请求。未结束的任务不会迁移。")
             SecureField("本机粘贴原邀请", text: $invitation)
@@ -949,8 +950,7 @@ private struct HistoryImportPanel: View {
                 Button("取消") { dismiss() }
                 Button("确认迁移") {
                     do {
-                        guard peer.topic == topic else { throw Problem("主题已变化，请重新核对") }
-                        try peer.confirmImport(invitation)
+                        try peer.confirmImport(invitation,for:target)
                         invitation = ""
                         dismiss()
                     } catch { problem = error.localizedDescription }
@@ -986,7 +986,7 @@ private struct DeviceTrustPanel: View {
             }
             if peer.online, peer.trustedMode {
                 Label("已使用保存的设备密钥验证对方", systemImage: "checkmark.shield")
-                if peer.remoteInfo?.capabilities.contains("discoveryV1") == true {
+                if !peer.discoveryStopped, peer.remoteInfo?.capabilities.contains("discoveryV1") == true {
                     Text("已启用局域网发现，重连时优先验证新发现的地址。")
                 }
                 if peer.canRetry {
@@ -1038,6 +1038,11 @@ private struct DeviceTrustPanel: View {
                 }
                 Text(peer.status).foregroundStyle(.secondary)
             }
+            if peer.discoveryStopped {
+                Label("局域网发现已停止。请检查本地网络权限后重新查找。",systemImage:"exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                Button("重新查找可信设备") { peer.restartDiscovery() }
+            }
             Divider()
             Text("每个成员位置仅保存一台可信 Mac。撤销只影响当前位置。双方上次绑定一致时可恢复主题，接单和项目执行仍需本人授权。")
                 .foregroundStyle(.secondary)
@@ -1049,8 +1054,8 @@ private struct DeviceTrustPanel: View {
                                     isPresented: $confirmRemoval, titleVisibility: .visible, presenting: removalSnapshot) { snapshot in
                     Button("断开并撤销", role: .destructive) { perform { try await peer.revokeTrust(confirming:snapshot) } }
                     Button("取消", role: .cancel) {}
-                } message: { _ in
-                    Text(removalWarning)
+                } message: { snapshot in
+                    Text(removalWarning(snapshot))
                 }
             if !problem.isEmpty { Text(problem).foregroundStyle(.orange) }
         }
@@ -1058,12 +1063,14 @@ private struct DeviceTrustPanel: View {
         .disabled(peer.accessingKeychain).interactiveDismissDisabled(peer.accessingKeychain)
     }
 
-    private var removalWarning: String {
+    private func removalWarning(_ snapshot: Peer.RemovalConfirmation) -> String {
         let scope: String
-        if let impact = peer.removalImpact, let topic = peer.topic {
-            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。其他主题未检查。"
+        if let impact = snapshot.impact, let topic = snapshot.topic {
+            let events = snapshot.unconfirmedCount.map { "未确认共享事件 \($0) 条。" } ?? "无法核对未确认共享事件。"
+            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。"
+                + events + "其他主题未检查。"
         } else {
-            scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单和待同步记录。"
+            scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单、待同步记录和未确认共享事件。"
         }
         return scope + "\n将请求停止已唤醒的会话。历史和对端副本会保留，但删除密钥后本机无法再通过原连接补发记录。其他成员的连接不受影响。"
     }

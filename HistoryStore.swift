@@ -5,9 +5,11 @@ final class HistoryStore {
     enum InvalidJob: LocalizedError {
         case record
         case review(UUID)
+        case syncMarker
 
         var errorDescription: String? {
             switch self {
+            case .syncMarker: return "同步记录缺少对应原单或编号异常。请保留原库，核对原设备和备份后再绑定。"
             case .record: return "开发单编号或记录格式异常。请保留原库，核对原设备和备份后再试。"
             case .review(let id): return "开发单 \(id.uuidString.prefix(8)) 的评审记录不一致。请保留原库，核对原设备的提交、回应和测试摘要。"
             }
@@ -348,7 +350,12 @@ final class HistoryStore {
     }
 
     func inboundConflicts(in scope: String) throws -> Set<UUID> {
-        Set(try rows("SELECT json_quote(i) FROM development_inbound_conflict WHERE s=?", [scope], UUID.self))
+        let ids = try rows("""
+            SELECT CASE WHEN c.i=upper(c.i) AND typeof(c.i)='text' THEN json_quote(d.i) END
+            FROM development_inbound_conflict c LEFT JOIN development d ON d.s=c.s AND d.i=c.i
+            WHERE c.s=?
+            """, [scope], UUID.self, decodingError:InvalidJob.syncMarker)
+        return Set(ids)
     }
 
     // Recheck the original even for an identical replay, then commit the
@@ -363,8 +370,15 @@ final class HistoryStore {
 
     func pendingJobs(in scope: String) throws -> [UUID:UUID] {
         struct Entry: Decodable { let task: UUID; let revision: UUID }
-        let entries = try rows("SELECT json_object('task',i,'revision',r) FROM development_pending WHERE s=? ORDER BY rowid",
-                               [scope], Entry.self)
+        // ACK deletes by exact UUID strings. Reject noncanonical keys instead
+        // of decoding them to a UUID that cannot clear the stored revision.
+        let entries = try rows("""
+            SELECT CASE WHEN typeof(p.i)='text' AND typeof(p.r)='text'
+                         AND p.i=upper(p.i) AND p.r=upper(p.r)
+                        THEN json_object('task',d.i,'revision',p.r) END
+            FROM development_pending p LEFT JOIN development d ON d.s=p.s AND d.i=p.i
+            WHERE p.s=? ORDER BY p.rowid
+            """, [scope], Entry.self, decodingError:InvalidJob.syncMarker)
         var result = [UUID:UUID]()
         for entry in entries { result[entry.task] = entry.revision }
         return result
@@ -476,6 +490,11 @@ final class HistoryStore {
 
     func confirm(_ id: String, in scope: String) throws {
         _ = try run("UPDATE e SET p=0 WHERE s=? AND i=?", [scope,id])
+    }
+
+    // Compare the entire pending set, not just the latest 30 displayed events.
+    func unconfirmedIDs(in scope: String) throws -> [String] {
+        try rows("SELECT json_quote(i) FROM e WHERE s=? AND p=1 ORDER BY i", [scope], String.self)
     }
 
     func unconfirmed(_ id: String, in scope: String) throws -> SharedEvent? {

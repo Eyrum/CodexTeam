@@ -18,10 +18,16 @@ func runReconnectTests() {
         let due = time + delay
         send(.lost(id), time, retry: due)
         precondition(policy.state == .backoff)
+        precondition(policy.waitingStatus(now:time,hasTarget:true) == "约 \(Int(delay)) 秒后重连")
+        precondition(policy.waitingStatus(now:due-0.25,hasTarget:true) == "约 1 秒后重连")
+        precondition(policy.waitingStatus(now:due,hasTarget:false) == "正在寻找可信设备…")
+        precondition(policy.waitingStatus(now:due,hasTarget:true) == nil)
+        precondition(policy.waitingStatus(now:.nan,hasTarget:true) == nil)
         send(.lost(id), time, 1, retry: due)
         send(.timer(id), due - 0.1, retry: due)
         send(.timer(id - 1), due, retry: due)
         send(.timer(id), due, connect: id + 1)
+        precondition(policy.waitingStatus(now:due,hasTarget:false) == nil)
         send(.timer(id), due)
         time = due
     }
@@ -38,6 +44,7 @@ func runReconnectTests() {
     send(.connected(10), time + 20)
     time += 30
     send(.lost(10), time, 1, retry: time + 1.2)
+    precondition(policy.waitingStatus(now:time,hasTarget:true) == "约 2 秒后重连")
     time += 1.2
     send(.timer(10), time, connect: 11)
     send(.lost(11), time, -1, retry: time + 1.6)
@@ -51,6 +58,7 @@ func runReconnectTests() {
         send(.lost(id), time)
         send(.start, time)
         precondition(policy.state == .paused)
+        precondition(policy.waitingStatus(now:time,hasTarget:true) == nil)
         send(.restart, time, connect: id + 1)
         send(.restart, time)
     }

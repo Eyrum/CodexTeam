@@ -2,7 +2,54 @@ import Foundation
 import CryptoKit
 import Network
 
+// Simulate a keychain prompt that returns a valid key even after cancellation.
+private actor DelayedTrustStore: DeviceKeyStore {
+    private var released = false
+    private var waiting: CheckedContinuation<Void,Never>?
+
+    func load() async throws -> Data {
+        if !released { await withCheckedContinuation { waiting = $0 } }
+        return Data(repeating:7,count:32)
+    }
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
+    }
+    func save(_ key: Data) throws { throw Problem("unexpected save") }
+    func remove() throws { throw Problem("unexpected removal") }
+}
+
 @main @MainActor enum InviteLoopback {
+    static func checkCancelledTrustLoad() async throws {
+        for action in ["host","join","find","cancel"] {
+            let store = DelayedTrustStore()
+            let peer = Peer(store:store)
+            peer.testing = true
+            defer { peer.stop() }
+            let request = Task { @MainActor in
+                switch action {
+                case "host": try await peer.hostTrusted("127.0.0.1")
+                case "join": try await peer.joinTrusted("127.0.0.1:12345")
+                default: try await peer.findTrusted()
+                }
+            }
+            try await wait("delayed trust load") { peer.accessingKeychain }
+            if action == "cancel" { request.cancel() } else { peer.stop() }
+            let binding = peer.bindingID
+            await store.release()
+            do {
+                try await request.value
+                throw Problem("cancelled trust request started")
+            } catch let error as Problem where error.localizedDescription.contains("请求已取消") {}
+            guard !peer.accessingKeychain, !peer.trustedMode, !peer.online, peer.bindingID == binding,
+                  peer.intake.isEmpty, peer.topic == nil else { throw Problem("stale trust load changed peer") }
+            try await peer.findTrusted()
+            guard peer.trustedMode else { throw Problem("fresh trust request blocked") }
+        }
+        print("PASS delayed trust load · stop host/join/find, cancel task and retry explicitly")
+    }
+
     static func wait(_ label: String, seconds: Int = 5, until ready: () -> Bool) async throws {
         for _ in 0..<(seconds * 50) {
             if ready() { return }
@@ -139,6 +186,7 @@ import Network
             }
             return
         }
+        try await checkCancelledTrustLoad()
         try await testGitHubCI()
         try await checkGitHub(TestKeyStore(), TestKeyStore())
         try await checkPlans()
@@ -341,14 +389,33 @@ import Network
             try db.put(note, in:topic.scope(key:oldKey), pending:false)
             try db.saveJob(job,in:topic.scope(key:l))
         }
-        try c.confirmImport(oldInvite)
+        try await wait("import ready") { c.importTarget != nil && d.importTarget != nil }
+        let originalC = c.importTarget!, originalD = d.importTarget!
+        try c.confirmImport(oldInvite,for:originalC)
+        try await wait("pending import before rebind") { d.hasRemoteImport }
+        try d.bind(topic)
+        precondition(!d.hasRemoteImport && d.importTarget == nil)
+        try await wait("rebound import ready") {
+            c.importTarget != nil && c.importTarget != originalC && d.importTarget != nil
+        }
+        for (peer,stale) in [(c,originalC),(d,originalD)] {
+            precondition((try? peer.confirmImport(oldInvite,for:stale)) == nil)
+            precondition(peer.importNote.contains("重新确认") && peer.intake.isEmpty)
+        }
+        try d.confirmImport(oldInvite,for:d.importTarget!)
+        try await wait("fresh consent only") { c.hasRemoteImport }
+        precondition(!c.history.contains { $0.contains(note.text) })
+        try c.bind(topic)
+        try await wait("reset migration") { c.importTarget != nil && d.importTarget != nil && !d.hasRemoteImport }
+        print("PASS import consent · same-topic rebind invalidates local and remote confirmation")
+        try c.confirmImport(oldInvite,for:c.importTarget!)
         try await wait("first consent") { d.hasRemoteImport }
         precondition(!d.history.contains { $0.contains(note.text) })
-        try d.confirmImport("127.0.0.1:12345#" + Data(repeating: 58, count:32).base64EncodedString())
+        try d.confirmImport("127.0.0.1:12345#" + Data(repeating: 58, count:32).base64EncodedString(),for:d.importTarget!)
         try await wait("mismatch") { c.importNote.contains("不匹配") && d.importNote.contains("不匹配") }
         precondition(!c.history.contains { $0.contains(note.text) })
-        try c.confirmImport(oldInvite)
-        try d.confirmImport(oldInvite)
+        try c.confirmImport(oldInvite,for:c.importTarget!)
+        try d.confirmImport(oldInvite,for:d.importTarget!)
         try await wait("verified import") {
             [c,d].allSatisfy { $0.history.contains { $0.contains(note.text) } }
         }
@@ -402,6 +469,11 @@ import Network
         precondition(!d.trustedMode)
         try await right.save(l)
         try await d.findTrusted()
+        d.discoveryDidStop()
+        d.tick()
+        precondition(d.discoveryStopped && d.trustedMode && d.status.contains("发现已停止"))
+        d.restartDiscovery()
+        precondition(!d.discoveryStopped && d.status.contains("正在寻找"))
         func target(_ address: String, _ host: NWEndpoint.Host) -> NWEndpoint {
             let port = UInt16(address.split(separator: ":").last!)!
             return .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!)
@@ -421,12 +493,17 @@ import Network
         precondition(changed != firstTarget)
         d.updateCandidate(changed)
         precondition(c.online && d.online && !replacementHost.online)
+        let originalBinding = d.bindingID
+        d.discoveryDidStop()
+        precondition(d.discoveryStopped && d.online && d.bindingID == originalBinding && d.topic == topic)
         c.connectionLost("network switch")
         try await wait("new endpoint backoff") { !d.online && d.trustedMode }
         d.updateCandidate(nil)
         try await Task.sleep(for: .seconds(1.3))
         d.tick()
         precondition(!c.online && !d.online && !replacementHost.online)
+        precondition(d.status.contains("发现已停止"))
+        d.restartDiscovery()
         precondition(d.status.contains("正在寻找"))
         d.updateCandidate(changed)
         try await wait("new address and topic recovered") {
@@ -440,6 +517,9 @@ import Network
         d.updateCandidate(changed)
         d.tick()
         precondition(!d.online && !d.trustedMode)
+        d.restartDiscovery()
+        precondition(!d.discoveryStopped && !d.trustedMode)
+        print("PASS discovery restart · initial failure, connected binding, backoff and explicit stop")
         print("Encrypted recovery, migration and endpoint switch passed")
     }
 }

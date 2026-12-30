@@ -32,6 +32,16 @@ struct DevSync {
         waiting.append((taskID, 3))
     }
 
+    // Attempts target one remote binding. Retain the revisions, but retire
+    // their receipt IDs and retry delays when that binding goes away.
+    mutating func remoteBindingEnded() {
+        for index in waiting.indices { waiting[index].timeout = 3 }
+        for flight in flights {
+            waiting.append((flight.attempt.taskID, 3))
+        }
+        flights.removeAll()
+    }
+
     mutating func poll(now: Double) -> [Attempt] {
         // Expired attempts rejoin behind all waiting tasks in dispatch order.
         for flight in flights where flight.deadline <= now {

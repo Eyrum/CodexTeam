@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import SQLite3
 
 extension InviteLoopback {
     static func checkSync(_ left: any DeviceKeyStore, _ right: any DeviceKeyStore) async throws {
@@ -62,6 +63,32 @@ extension InviteLoopback {
                 return
             }
             throw Problem("旧确认被接受")
+        }
+        do {
+            let history = try b.historyStore()
+            let active = topic.scope(key:key)
+            let unrelated = other.scope(key:key)
+            let initial = b.removalConfirmation
+            precondition(initial.unconfirmedCount == 0 && initial.topic == topic)
+            func insert(_ id: String, in partition: String) throws {
+                try history.put(SharedEvent(id:id,kind:"review",text:"private",parent:nil),
+                                in:partition,pending:true)
+            }
+            try insert("other",in:unrelated)
+            precondition(initial == b.removalConfirmation)
+            for n in 0..<31 { try insert("event-\(n)",in:active) }
+            let pending = b.removalConfirmation
+            precondition(pending.unconfirmedCount == 31 && pending.impact == initial.impact)
+            try await rejectStale(initial)
+            try history.confirm("event-0",in:active)
+            try insert("replacement",in:active)
+            precondition(b.removalConfirmation.unconfirmedCount == 31)
+            try await rejectStale(pending)
+            let replaced = b.removalConfirmation
+            for id in try history.unconfirmedIDs(in:active) { try history.confirm(id,in:active) }
+            try await rejectStale(replaced)
+            precondition(b.removalConfirmation.unconfirmedCount == 0 && b.online && a.online)
+            print("PASS removal events · full scope, equal-count replacement, receipt and stale confirmation")
         }
         for id in [task, second] {
             let before = b.removalConfirmation
@@ -134,6 +161,10 @@ extension InviteLoopback {
         a.tick(); b.tick()
         try await Task.sleep(for:.milliseconds(150))
         precondition(b.pendingSync[second] != nil && a.jobs.isEmpty)
+        let held = b.jobs.first { $0.id == second }!
+        let waiting = b.syncDiagnosis(for:held)
+        precondition(waiting?.contains("等待对端绑定同一主题") == true)
+        precondition(waiting?.contains("暂停更新") == true)
         let previousBinding = b.removalConfirmation
         try a.bind(nil)
         precondition(a.removalImpact == nil)
@@ -143,6 +174,41 @@ extension InviteLoopback {
         precondition(b.online && a.online)
         precondition(a.jobs.first { $0.id == second }?.state == .blocked && a.jobs.count == 2)
         precondition(a.jobs.first { $0.id == task } == result)
+        precondition(b.syncDiagnosis(for:held) == nil)
+        // Corrupt only the disposable receiver. A job in another scope cannot
+        // satisfy a marker, and malformed rows must invalidate the old binding.
+        do {
+            var handle: OpaquePointer?
+            guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("open sync fixture") }
+            defer { sqlite3_close(handle) }
+            func execute(_ sql: String) throws {
+                guard sqlite3_exec(handle,sql,nil,nil,nil) == SQLITE_OK else { throw Problem("sync fixture") }
+            }
+            let scope = topic.scope(key:key)
+            let isolated = try DevJob(request:["repository":repo,"text":"isolated"]).received()
+            try db.saveJob(isolated,in:"other")
+            let missing = isolated.id.uuidString
+            for (table,values) in [
+                ("development_pending","'\(missing)','\(UUID().uuidString)'"),
+                ("development_inbound_conflict","'\(missing)'"),
+                ("development_pending","'\(task.uuidString)','private-invalid'"),
+                ("development_pending","'\(task.uuidString)','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'")
+            ] {
+                b.setIntake(.development,enabled:true,version:b.intakeVersion)
+                try execute("INSERT INTO \(table) VALUES('\(scope)',\(values))")
+                for _ in 0..<2 {
+                    do { try b.bind(topic); throw Problem("invalid sync marker accepted") }
+                    catch HistoryStore.InvalidJob.syncMarker {}
+                    precondition(b.online && b.trustedMode && b.topic == nil && b.jobs.isEmpty && b.intake.isEmpty)
+                    precondition(b.resumeNote.contains("同步记录") && !b.resumeNote.contains("private-invalid"))
+                }
+                try execute("DELETE FROM \(table) WHERE s='\(scope)'")
+                try b.bind(topic)
+                try await wait("clean sync markers") { b.lifecycleBinding != nil && a.lifecycleBinding != nil }
+                precondition(b.jobs.count == 2 && b.intake.isEmpty)
+            }
+            print("PASS sync markers · orphan, scope, malformed revision, stale binding and recovery")
+        }
         // Simulate a crash after the receiver commits but before the sender deletes its outbox entry.
         let scope = topic.scope(key:key)
         let stored = b.jobs.first { $0.id == task }!
@@ -179,6 +245,14 @@ extension InviteLoopback {
             precondition(row?.attention == .conflict && row?.sync == .conflict)
         }
         precondition(b.inbox.first { $0.id == unknown.id }?.attention == .conflict)
+        let received = a.syncDiagnosis(for:result)
+        let sent = b.syncDiagnosis(for:rival)
+        precondition(received?.contains("接收冲突") == true && received?.contains("发送冲突") == false)
+        precondition(sent?.contains("发送冲突") == true && sent?.contains("接收冲突") == false)
+        precondition(b.syncDiagnosis(for:unknown)?.contains("对应原单") == true)
+        precondition(a.syncDiagnosis(for:unknown) == nil)
+        precondition(sent?.contains(rival.text) == false && sent?.contains(rival.id.uuidString) == false)
+        print("PASS sync diagnostics · waiting, recovered, incoming, rejected and missing counterpart")
         // A conflict may also have a pending revision. Count its task only once.
         precondition(a.removalImpact == .init(open:2,unsynced:1))
         precondition(b.removalImpact == .init(open:3,unsynced:2))

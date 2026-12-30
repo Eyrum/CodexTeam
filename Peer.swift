@@ -171,6 +171,31 @@ struct RuntimeInfo: Encodable, Equatable {
         inboundConflicts.contains(id) || rejectedSync.contains(id) || replaying.contains(id)
     }
 
+    // Local diagnostics only. Incoming conflicts and outgoing receipts are
+    // independent even when the inbox shows a single conflict row.
+    func syncDiagnosis(for job: DevJob) -> String? {
+        let id = job.id
+        var notes = [String]()
+        if inboundConflicts.contains(id) {
+            notes.append("接收冲突：本机无法合并对端记录，请核对双方原单和历史版本。")
+        }
+        if rejectedSync.contains(id) {
+            notes.append("发送冲突：对端未接受本机版本。请先确认对端有对应原单，再核对状态。")
+        } else if pendingSync[id] != nil {
+            if !supportsSync || !supports(job) || (!job.incoming && !supportsLifecycle) {
+                notes.append("本机有待发记录，当前连接不支持此单的补发。请核对可信连接和双方版本。")
+            } else if remoteBinding == nil {
+                notes.append("本机有待发记录，正在等待对端绑定同一主题。")
+            } else {
+                notes.append("本机版本待对端确认。")
+            }
+        }
+        if replaying.contains(id) && !inboundConflicts.contains(id) && !rejectedSync.contains(id) {
+            notes.append("收到回执前暂停更新此单。")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator:"\n")
+    }
+
     private func checkEdits(_ id: UUID) throws {
         if syncConflicts.contains(id) { throw Problem("开发单同步冲突，请保留双方记录并核对原单") }
         if replaying.contains(id) { throw Problem("正在补发已保存的记录，请等待对端确认后再更新") }
@@ -189,9 +214,11 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private var remoteBinding: UUID?
     private func updateRemoteBinding(_ value: UUID?) {
         guard value != remoteBinding else { return }
+        if remoteBinding != nil { syncQueue.remoteBindingEnded() }
         inboxRevision = UUID()
         if remoteBinding != nil { clearIntake(.remote) }
         else { intakeVersion = UUID() } // Discard actions from the waiting state.
+        invalidateImportConsent()
         remoteBinding = value
         lifecycleBinding = value != nil && supportsLifecycle ? UUID() : nil
     }
@@ -213,6 +240,8 @@ struct RuntimeInfo: Encodable, Equatable {
     private var link: NWConnection?
     private var retryTarget: NWEndpoint?
     private var discovery: TrustedDiscovery?
+    @Published private(set) var discoveryStopped = false
+    private let discoveryFailure = "局域网发现已停止，请在设备信任中重新查找"
     private var candidateEndpoint: NWEndpoint?
     private var reconnect = Reconnect()
     private var uptime: Double { ProcessInfo.processInfo.systemUptime }
@@ -257,8 +286,16 @@ struct RuntimeInfo: Encodable, Equatable {
     private var remoteImport: String?
     private var importUntil = 0.0
     var hasRemoteImport: Bool { remoteImport != nil }
-    var canImport: Bool {
-        online && trustedMode && topic != nil && remoteInfo?.capabilities.contains("legacyImportV1") == true
+    struct ImportTarget: Equatable, Identifiable {
+        let id: UUID
+        let remote: UUID?
+        let topic: Topic
+    }
+
+    var importTarget: ImportTarget? {
+        guard online, trustedMode, let topic, !waitingForTopic,
+              remoteInfo?.capabilities.contains("legacyImportV1") == true else { return nil }
+        return ImportTarget(id:bindingID,remote:remoteBinding,topic:topic)
     }
 
     let member: Int
@@ -361,6 +398,7 @@ struct RuntimeInfo: Encodable, Equatable {
         guard !invites.pending else { throw Problem("请先处理主题邀请") }
         guard topic == nil || selection == nil || selection == topic else { throw Problem("请先解除现有绑定") }
         try applyBinding(selection)
+        invalidateImportConsent()
         invites.clearStatus()
     }
 
@@ -401,8 +439,15 @@ struct RuntimeInfo: Encodable, Equatable {
         importNote = note
     }
 
-    func confirmImport(_ invitation: String) throws {
-        guard canImport, canNegotiate, !invites.pending, let topic, let scope, sessionSalt.count == 64 else {
+    private func invalidateImportConsent() {
+        if localImport != nil || remoteImport != nil {
+            clearImport("绑定已变化，旧历史迁移需双方重新确认。")
+        }
+    }
+
+    func confirmImport(_ invitation: String, for target: ImportTarget) throws {
+        guard target == importTarget else { throw Problem("绑定已变化，请重新核对迁移对象") }
+        guard canNegotiate, !invites.pending, let topic, let scope, sessionSalt.count == 64 else {
             throw Problem("请在空闲的可信连接中绑定同一主题")
         }
         let (_, _, key) = try Self.parseInvitation(invitation)
@@ -416,7 +461,7 @@ struct RuntimeInfo: Encodable, Equatable {
         localImport = (old, proof(host: listener == nil))
         importUntil = uptime + 120
         importNote = "已确认本机迁移，等待对端确认原邀请。"
-        send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic))
+        send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic, syncBinding:target.remote))
         finishImport()
     }
 
@@ -460,14 +505,17 @@ struct RuntimeInfo: Encodable, Equatable {
             let rows = try store.recent(in: key, limit: 30, pending: false)
             let uncertain = try store.recent(in: key, limit: 30, pending: true)
             let loadedJobs: [DevJob]
-            do { loadedJobs = try store.jobs(in:key) }
-            catch let issue as HistoryStore.InvalidJob {
+            let pending: [UUID:UUID]
+            let conflicts: Set<UUID>
+            do {
+                loadedJobs = try store.jobs(in:key)
+                pending = try store.pendingJobs(in:key)
+                conflicts = try store.inboundConflicts(in:key)
+            } catch let issue as HistoryStore.InvalidJob {
                 clearBinding()
                 restoreNotice = issue.localizedDescription
                 throw issue
             }
-            let pending = try store.pendingJobs(in:key)
-            let conflicts = try store.inboundConflicts(in:key)
             let alias = trustedMode ? try store.alias(for:deviceID) : ""
             if trustedMode { try store.remember(selection, for: deviceID) }
             resetSync(.rebound)
@@ -599,18 +647,29 @@ struct RuntimeInfo: Encodable, Equatable {
         let revisions: [UUID:UUID]
         let conflicts: Set<UUID>
         let offlineRevision: UUID
+        let topic: Topic?
+        let impact: RemovalImpact?
+        fileprivate let eventIDs: [String]?
+        var unconfirmedCount: Int? { eventIDs?.count }
     }
 
     private var offlineRevision = UUID()
     var removalConfirmation: RemovalConfirmation {
-        RemovalConfirmation(binding:bindingID,inbox:inboxRevision,online:online,trusted:trustedMode,
-                            saved:savedLocally,jobs:jobs,revisions:pendingSync,conflicts:syncConflicts,
-                            offlineRevision:offlineRevision)
+        let impact = removalImpact
+        // Unknown is distinct from an empty list. Keep revocation available
+        // even when the history store is unreadable or the device is offline.
+        var eventIDs: [String]?
+        if impact != nil, let db, let scope {
+            eventIDs = try? db.unconfirmedIDs(in:scope)
+        }
+        return RemovalConfirmation(binding:bindingID,inbox:inboxRevision,online:online,trusted:trustedMode,
+                                   saved:savedLocally,jobs:jobs,revisions:pendingSync,conflicts:syncConflicts,
+                                   offlineRevision:offlineRevision,topic:topic,impact:impact,eventIDs:eventIDs)
     }
 
     func revokeTrust(confirming snapshot: RemovalConfirmation) async throws {
         guard !accessingKeychain else { throw Problem("钥匙串正在使用") }
-        guard snapshot == removalConfirmation else { throw Problem("设备绑定、开发单或待同步记录已变化，请重新核对并确认撤销") }
+        guard snapshot == removalConfirmation else { throw Problem("设备绑定、开发单、待同步记录或未确认事件已变化，请重新核对并确认撤销") }
         accessingKeychain = true
         defer { accessingKeychain = false }
         stop("已断开",reason:.revoking)
@@ -622,7 +681,13 @@ struct RuntimeInfo: Encodable, Equatable {
         guard !accessingKeychain, !trustedMode, listener == nil, link == nil else { throw Problem("请先断开或取消原邀请") }
         accessingKeychain = true
         defer { accessingKeychain = false }
+        // A menu disconnect can finish while Keychain is waiting for the user.
+        // The idle endpoints then look unchanged, but stop() rotated bindingID.
+        let requestBinding = bindingID
         let key = try await store.load()
+        guard requestBinding == bindingID, !Task.isCancelled else {
+            throw Problem("可信连接请求已取消，请按需重新发起")
+        }
         guard listener == nil, link == nil, key.count == 32 else { throw Problem("连接已变化或密钥无效") }
         return key
     }
@@ -646,10 +711,27 @@ struct RuntimeInfo: Encodable, Equatable {
         guard discovery == nil, !testing else { return }
         let browser = TrustedDiscovery()
         discovery = browser
-        browser.startBrowsing(key: secret) { [weak self, weak browser] endpoint in
+        browser.startBrowsing(key:secret, stopped:{ [weak self, weak browser] in
+            guard let self, let browser, self.discovery === browser else { return }
+            self.discoveryDidStop()
+        }) { [weak self, weak browser] endpoint in
             guard let self, let browser, self.discovery === browser else { return }
             self.updateCandidate(endpoint)
         }
+    }
+
+    func discoveryDidStop() {
+        guard trustedMode, listener == nil else { return }
+        stopDiscovery()
+        discoveryStopped = true
+        if link == nil && retryTarget == nil { status = discoveryFailure }
+    }
+
+    func restartDiscovery() {
+        guard discoveryStopped, trustedMode, listener == nil, discovery == nil else { return }
+        discoveryStopped = false
+        if link == nil && retryTarget == nil { status = "正在寻找可信设备…" }
+        browseTrusted()
     }
 
     func updateCandidate(_ endpoint: NWEndpoint?) {
@@ -661,6 +743,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     private func stopDiscovery() {
+        discoveryStopped = false
         let previous = discovery
         discovery = nil
         candidateEndpoint = nil
@@ -754,11 +837,7 @@ struct RuntimeInfo: Encodable, Equatable {
         db = nil
         scope = nil
         history.removeAll()
-        if let retryAt {
-            status = "约 \(Int(ceil(retryAt - now))) 秒后重连"
-        } else {
-            status = message
-        }
+        status = reconnect.waitingStatus(now:now,hasTarget:candidateEndpoint != nil || retryTarget != nil) ?? message
         let waiting = pending
         pending.removeAll()
         for cb in waiting.values { cb(false, "连接中断，执行结果未知") }
@@ -986,15 +1065,17 @@ struct RuntimeInfo: Encodable, Equatable {
 
     func tick() {
         if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
+        if discoveryStopped, link == nil, retryTarget == nil {
+            if status != discoveryFailure { status = discoveryFailure }
+            return
+        }
         if trustedMode, link == nil, listener == nil, reconnect.state == .backoff {
-            guard let target = candidateEndpoint ?? retryTarget else {
-                if status != "正在寻找可信设备…" { status = "正在寻找可信设备…" }
-                return
-            }
-            if reconnect.handle(.timer(reconnect.attempt), now: uptime).connect != nil {
-                connect(NWConnection(to: target, using: .tcp), host: false)
-            } else if status == "正在寻找可信设备…" {
-                status = "已发现候选设备，等待重试"
+            let now = uptime
+            let target = candidateEndpoint ?? retryTarget
+            if let target, reconnect.handle(.timer(reconnect.attempt), now:now).connect != nil {
+                connect(NWConnection(to:target,using:.tcp),host:false)
+            } else if let waiting = reconnect.waitingStatus(now:now,hasTarget:target != nil), status != waiting {
+                status = waiting
             }
         }
         guard online else { return }
@@ -1099,7 +1180,9 @@ struct RuntimeInfo: Encodable, Equatable {
             invites = state
             if let reply { send(reply) }
         case "history_import":
-            guard canImport, msg.topic == topic, msg.text.utf8.count == 44 else { return }
+            // Older legacyImportV1 senders omit the destination binding.
+            guard importTarget != nil, msg.topic == topic, msg.text.utf8.count == 44,
+                  msg.syncBinding == nil || msg.syncBinding == bindingID else { return }
             if uptime >= importUntil { clearImport() }
             remoteImport = msg.text
             if localImport == nil {

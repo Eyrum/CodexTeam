@@ -70,7 +70,7 @@ enum DiscoveryLabel {
                                                type: DiscoveryLabel.type, domain: DiscoveryLabel.domain)
     }
 
-    func startBrowsing(key: Data, update: @escaping @MainActor (NWEndpoint?) -> Void) {
+    func startBrowsing(key: Data, stopped: @escaping @MainActor () -> Void, update: @escaping @MainActor (NWEndpoint?) -> Void) {
         let id = begin(key: key, update: update)
         guard id == session, !key.isEmpty else { return }
         let browser = NWBrowser(for: .bonjour(type: DiscoveryLabel.type, domain: DiscoveryLabel.domain),
@@ -90,9 +90,7 @@ enum DiscoveryLabel {
                 case .waiting:
                     self.receive([], session: id, at: Self.now)
                 case .failed, .cancelled:
-                    let callback = self.update
-                    self.stop()
-                    callback?(nil)
+                    self.finishBrowsing(session:id, stopped:stopped)
                 default: break
                 }
             }
@@ -105,6 +103,14 @@ enum DiscoveryLabel {
             }
         }
         browser.start(queue: .main)
+    }
+
+    // Empty results can recover on this browser. A terminal state requires
+    // a new browser, and must not invalidate a later session.
+    func finishBrowsing(session id: UUID, stopped: @MainActor () -> Void) {
+        guard session == id, update != nil else { return }
+        stop()
+        stopped()
     }
 
     // Separate snapshot processing from Bonjour so it can also run offline.
