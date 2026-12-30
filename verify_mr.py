@@ -3,6 +3,7 @@ import argparse
 import getpass
 import http.client
 import json
+import math
 import re
 import sys
 import warnings
@@ -88,6 +89,21 @@ def arguments(argv):
     return args
 
 
+def unique_fields(pairs):
+    # A later success must never overwrite a conflicting status in the same object.
+    fields = {}
+    for name, value in pairs:
+        require(name not in fields, "Codeup 响应含重复字段，无法确认核对结果")
+        fields[name] = value
+    return fields
+
+
+def finite_number(raw):
+    value = float(raw)
+    require(math.isfinite(value), "Codeup 响应含无效数值，无法确认核对结果")
+    return value
+
+
 def read_json(path, token, *, paged=False):
     # A direct TLS connection never follows API redirects or URLs from a report.
     conn = http.client.HTTPSConnection("openapi-rdc.aliyuncs.com", timeout=15)
@@ -102,7 +118,8 @@ def read_json(path, token, *, paged=False):
         limit = 4 * 1024 * 1024
         data = response.read(limit + 1)
         require(len(data) <= limit, "响应超过 4 MiB，无法完整核对")
-        body = json.loads(data)
+        body = json.loads(data, object_pairs_hook=unique_fields,
+                          parse_constant=finite_number, parse_float=finite_number)
         if paged:
             keys = ("x-page", "x-per-page", "x-total", "x-total-pages", "x-prev-page", "x-next-page")
             return body, {key: response.getheader(key) for key in keys}
