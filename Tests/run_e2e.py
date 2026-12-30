@@ -6,6 +6,22 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+
+
+def stop_stage(process):
+    # The SSH controller owns separate process groups. Give it time to reap
+    # its children and remove its temporary data before forcing the stage out.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            process.poll()
+            os.killpg(process.pid, 0)
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def run_stage(label, command, runner, env, markers=()):
@@ -24,10 +40,7 @@ def run_stage(label, command, runner, env, markers=()):
                     raise RuntimeError(f"{label}超时（300 秒）") from None
                 finally:
                     if process.returncode != 0:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+                        stop_stage(process)
             if markers:
                 log.seek(0)
                 missing = set(markers)
@@ -80,8 +93,12 @@ def main():
         ("Swift 规则、搜索、唤醒前检查与设备隔离", [runner / "rules"], rules),
         ("Python 备份、清单、交付与打包回归", [*python, "-m", "unittest", "discover", "-s", "Tests"], ["OK"]),
         ("系统 Python 历史库兼容", ["/usr/bin/python3", "-B", "-m", "unittest", "Tests.test_history_snapshot"], ["OK"]),
-        ("GitHub PR 与 Codeup MR 离线命令", [*python, scripts / "platform_cli_e2e.py"], ["PASS platform CLI loopback"]),
-        ("离线项目唤醒、分支与进度", [runner / "wake"], ["PASS E2E wake branch collision", "PASS E2E offline project wake"]),
+        ("GitHub PR 与 Codeup MR 离线命令", [*python, scripts / "platform_cli_e2e.py"],
+         ["PASS platform CLI loopback", "PASS platform CLI · GitHub recheck",
+          "PASS platform CLI · Codeup Check Run pagination", "PASS platform CLI · Codeup CI recheck"]),
+        ("离线项目唤醒、分支与进度", [runner / "wake"],
+         ["PASS E2E wake branch collision", "PASS E2E wake launch failure", "PASS E2E wake interruption",
+          "PASS E2E wake MCP scope", "PASS E2E offline project wake"]),
         ("解压应用 MCP、收件箱接管与并发领取", verify, checks),
         ("双向文本、收件箱、权限与主题切换", [runner / "loopback", "--test-inbox-sync"],
          ["PASS E2E bidirectional text", "PASS E2E draft retry", "PASS E2E recovery overview", "PASS E2E topic roundtrip",
@@ -90,9 +107,11 @@ def main():
          ["PASS member inbox isolation", "PASS batch inbox positions", "PASS batch selection", "PASS offline inbox baseline"]),
         ("分派、交接与归档拒绝", [runner / "loopback", "--test-plan-blocks"], ["PASS plan controls · enforce"]),
         ("权限、同步、备份恢复及模拟交付", [runner / "loopback", "--test"], restore),
-        ("双端菜单与记录核对", [*python, scripts / "run_receipt_e2e.py", binary, "pair"], ["PASS E2E pair receipts"]),
+        ("双端菜单与记录核对", [*python, scripts / "run_receipt_e2e.py", binary, "pair"],
+         ["PASS E2E pair receipts", "PASS E2E pair transport", "PASS E2E pair auto"]),
         ("2 至 4 名成员的交接、记录及现场清单", [*python, scripts / "run_receipt_e2e.py", binary, "team"],
-         ["PASS E2E team receipts", *(f"PASS E2E field CLI · {n} 名成员" for n in (2, 3, 4))]),
+         ["PASS E2E team receipts", *(f"PASS E2E field CLI · {n} 名成员" for n in (2, 3, 4)),
+          *(f"PASS E2E team auto · {n} 名成员" for n in (2, 3, 4))]),
     ]
     if legacy.is_dir():
         stages.extend([

@@ -447,7 +447,8 @@ import Foundation
                 }
                 let others = peers.dropFirst().map(\.planTarget)
                 first.holdTestReconnect = true
-                first.connectionLost("单成员验收中断")
+                try first.interruptAcceptanceTransport()
+                try await wait("单成员连接中断") { !first.online && first.planTarget == nil }
                 for peer in peers.dropFirst() { peer.checkpoint("deliver",value:"ok") }
                 try await finish(batch.filter { !$0.interrupt },round:round)
                 let partial = try progress()

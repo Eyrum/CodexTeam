@@ -1,0 +1,196 @@
+"""Offline checks for the automated LAN controller. Never connects to SSH."""
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from Tests import run_pair_auto as auto
+
+
+class PairAutoTests(unittest.TestCase):
+    def setUp(self):
+        private = tempfile.TemporaryDirectory()
+        self.addCleanup(private.cleanup)
+        self.folder = Path(private.name)
+        self.run = str(uuid4()).upper()
+        self.a = dict(run=self.run, role="A", mode="lan", distinctBoots=[2, 2])
+        self.b = dict(self.a, role="B")
+
+    def test_transport_is_noninteractive(self):
+        for value in ("-v", "host -p 77", "host\n", "a;b", "", "a:b", "a@-v"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                auto.ssh_command(value)
+        args = auto.ssh_command("test@example.local")
+        self.assertEqual(args[-3:-1], ["--", "test@example.local"])
+        for flag in ("-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no",
+                     "-oPermitLocalCommand=no"):
+            self.assertIn(flag, args)
+
+    def test_helper_rejects_missing_or_damaged_payload_without_logging_it(self):
+        # Parse the actual SSH command locally. No valid binary is ever executed.
+        command = shlex.split(auto.ssh_command("fixture")[-1])
+        self.assertEqual(command[:2], ["/bin/bash", "-c"])
+        key = base64.b64encode(os.urandom(32))
+        frame = b"0"*64 + b"\n" + key + b"\n32768\n"
+        result = subprocess.run(command, input=b"", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 21)
+        self.assertEqual(result.stdout, b"")
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as helper:
+            try:
+                helper.stdin.write(frame + bytes(range(256)) * 128)
+                helper.stdin.flush()
+                self.assertEqual(helper.wait(timeout=10), 22)
+                self.assertEqual(helper.stdout.read(), b"")
+                self.assertNotIn(key, helper.stderr.read())
+            finally:
+                if helper.poll() is None:
+                    helper.kill()
+
+    def test_saved_bytes_and_round_gate(self):
+        (self.folder / "first.json").write_text(json.dumps(self.a))
+        for record in (self.a, dict(self.b, run=str(uuid4())), dict(self.b, mode="local"),
+                       dict(self.b, mode="bonjour"), dict(self.b, distinctBoots=[2, 1])):
+            with self.assertRaises(auto.Failed):
+                auto.save_remote(self.folder, json.dumps(record).encode())
+        for raw in (b"", b"{", b"[]", b" "*(auto.LIMIT+1)):
+            with self.assertRaises(auto.Failed):
+                auto.save_remote(self.folder, raw)
+        payload = json.dumps(self.b).encode()
+        auto.save_remote(self.folder, payload)
+        self.assertEqual((self.folder / f"pair-{self.run}-B.json").read_bytes(), payload)
+        with self.assertRaises(auto.Failed):
+            auto.save_remote(self.folder, payload)
+
+    def test_output_limit_error_and_timeout(self):
+        async def run():
+            async def child(code):
+                return await auto.launch([sys.executable, "-I", "-c", code], b"", remote=True)
+            with self.assertRaisesRegex(auto.Failed, "超出限制"):
+                await asyncio.wait_for(child("import sys; sys.stdout.buffer.write(b'x'*10000000)"), 5)
+            with self.assertRaisesRegex(auto.Failed, "SSH"):
+                await child("raise SystemExit(255)")
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(child("import time; time.sleep(20)"), 0.25)
+        asyncio.run(run())
+
+    def test_timeout_when_group_leader_exits_before_inherited_stdout_closes(self):
+        code = "import os, time; os.fork() or time.sleep(12)"
+
+        async def run():
+            with self.assertRaises(asyncio.TimeoutError):
+                child = auto.launch([sys.executable, "-I", "-c", code], b"")
+                await asyncio.wait_for(child, 0.4)
+
+        start = time.monotonic()
+        asyncio.run(run())
+        self.assertLess(time.monotonic() - start, 4)
+
+    def test_scheduler_cancellation_reaps_both_roles(self):
+        # Use isolated sleeping stand-ins. SIGTERM goes only to our controller.
+        binary = self.folder / "mock"
+        binary.write_text('#!/bin/sh\necho $$ > "$TEAM_BOX/$1.pid"\nexec /bin/sleep 12\n')
+        binary.chmod(0o700)
+        probe = """
+from Tests import run_pair_auto as auto
+from pathlib import Path
+import asyncio, sys
+root = Path(sys.argv[1])
+try:
+    asyncio.run(auto.run_roles(root/'mock', None, root, root))
+except asyncio.CancelledError:
+    sys.exit(7)
+"""
+        with subprocess.Popen([sys.executable, "-B", "-c", probe, self.folder],
+                              cwd=auto.HERE.parent, stdin=subprocess.DEVNULL) as controller:
+            try:
+                paths = [self.folder / "box" / (role + ".pid") for role in ("host", "join")]
+                deadline = time.monotonic() + 5
+                while not all(p.exists() and p.stat().st_size for p in paths):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                children = [int(p.read_text()) for p in paths]
+                controller.terminate()
+                self.assertEqual(controller.wait(timeout=4), 7)
+                for pid in children:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+            finally:
+                if controller.poll() is None:
+                    controller.kill()
+
+    def test_payload_and_success_require_both_roles(self):
+        program = self.folder / "program"
+        program.write_bytes(os.urandom(128))
+        records = self.folder / "receipts"
+        records.mkdir()
+        sent = {}
+
+        async def fake(command, payload, *, env=None, remote=False):
+            sent[remote] = payload
+            self.assertNotIn(payload[:44].decode("ascii"), str(command))
+            if remote:
+                return json.dumps(self.b).encode()
+            self.assertEqual(command[1:3], ["host", "lan"])
+            self.assertNotIn("CODEXTEAM_RECEIPT_DESTINATION", env)
+            (records / "first.json").write_text(json.dumps(self.a))
+            return ("[A] PASS 双机局域网协议 · lan · 14 步 · " + auto.FINAL + " · 9s\n").encode()
+
+        with patch.object(auto, "launch", fake):
+            asyncio.run(auto.run_roles(program, "test-mac", self.folder, records))
+        digest, key, length, body = sent[True].split(b"\n", 3)
+        self.assertEqual(body, program.read_bytes())
+        self.assertEqual(int(length), len(body))
+        self.assertEqual(digest, hashlib.sha256(body).hexdigest().encode())
+        self.assertEqual(len(base64.b64decode(key, validate=True)), 32)
+        self.assertEqual(key + b"\n", sent[False])
+
+    def test_scheduler_cancellation_during_verification_cleans_workspace(self):
+        probe = """
+import os, signal, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+from Tests import run_pair_auto as auto
+root = Path(sys.argv[1])
+tempfile.tempdir = str(root)
+auto.HERE = root
+binary = root / 'CodexTeamPair'
+binary.write_text('fixture')
+async def role(*args, **kwargs):
+    role = args[0][1]
+    side = 'A' if role == 'host' else 'B'
+    return f'[{side}] PASS 本机双进程（非双机） · local · 14 步 · {auto.FINAL} · 1s'.encode()
+def stop(*args):
+    assert list(root.glob('pair-auto-*'))
+    os.kill(os.getpid(), signal.SIGTERM)
+auto.launch = role
+auto.verify = stop
+sys.argv = ['run_pair_auto.py', '--self-test']
+with patch.object(auto.subprocess, 'run'), patch.object(auto.subprocess, 'check_output', return_value=b'CodexTeamPair 1 1'):
+    auto.main()
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", probe, self.folder],
+                                cwd=auto.HERE.parent, capture_output=True, timeout=6)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("已停止", result.stderr.decode())
+        self.assertFalse(list(self.folder.glob("pair-auto-*")))
+
+    def test_verifier_fails_closed(self):
+        for code, output in ((1, b""), (0, b"PASS"), (0, "本机回环记录一致 · 14 步 · 26 个检查点".encode())):
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, output)):
+                with self.assertRaises(auto.Failed):
+                    auto.verify(Path("unused"), self.folder, "test-mac", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

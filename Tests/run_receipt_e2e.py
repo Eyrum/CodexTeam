@@ -279,6 +279,11 @@ def check_local_round(exercise, binary, kind, count, previous_member):
             if line.startswith("FAIL "):
                 print(line, flush=True)
     report = success(exercise_result, "本机演练")
+    if kind == "pair":
+        for role in ("A", "B"):
+            require(f"[{role}] 传输中断后自动恢复 · 三项接收因连接中断关闭" in report.splitlines(),
+                    "缺少两端的传输中断与授权记录")
+        print("PASS E2E pair transport · 两端连接中断、三项授权关闭与自动重连", flush=True)
     sources = list(exercise.glob("CodexTeam-Records.*" if kind == "team" else "CodexTeam-PairRecords.*"))
     require(len(sources) == 1, "本机演练未留下唯一原件目录")
     source = sources[0]
@@ -352,6 +357,61 @@ def check_local_round(exercise, binary, kind, count, previous_member):
     return names[1].read_bytes()
 
 
+def run_controller(command, kit, timeout):
+    with subprocess.Popen(command, cwd=kit, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, encoding="utf-8") as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def check_automatic(workspace, binary, kind, count):
+    # Exercise the same controller and Swift verifier as LAN runs. A local
+    # result must never be labelled as a successful two-machine run.
+    kit = workspace / f"auto-{count}"
+    kit.mkdir(mode=0o700)
+    shutil.copy2(binary, kit / "CodexTeamPair")
+    for name in ("run_pair_auto.py", "pair_auto_join.sh"):
+        shutil.copy2(Path(__file__).with_name(name), kit / name)
+    saved = workspace / f"自动验收 副本 {count}"
+    command = [sys.executable, "-I", "-B", kit / "run_pair_auto.py", "--self-test", "--save", saved]
+    if kind == "team":
+        command.extend(["--members", str(count)])
+    result = run_controller(command, kit, 150)
+    report = success(result, "自动验收脚本本机自测")
+    require("PASS 双机" not in report and "PASS 多机" not in report, "回环误报为跨机通过")
+    records = [json.loads(f.read_bytes()) for f in saved.iterdir()]
+    require(len(records) == count + 1 and len({row["run"] for row in records}) == 1 and
+            all(row["mode"] == "local" for row in records), "自动验收回执缺失或模式不符")
+    if kind == "team":
+        require(f"PASS 本机多人自测 · {count} 名成员 · 启动会话 1" in report and
+                sorted(row["slot"] for row in records) == list(range(count + 1)) and
+                all(row["count"] == count and row["pending"] == 0 for row in records),
+                "多人角色或待同步数量不符")
+        coordinator = next(row for row in records if row["slot"] == 0)
+        summary = coordinator["summary"]
+        require(summary["distinctBoots"] == 1 and summary["beforeACK"] == count - 1 and
+                summary["afterACK"] == count and summary["archived"] is True and
+                summary["retained"] == list(range(1, count)) and len(coordinator["jobs"]) == count + 2,
+                "多人交接、回执或退出结果不符")
+    else:
+        require("PASS 本机双进程自测" in report and sorted(row["role"] for row in records) == ["A", "B"] and
+                all(row["distinctBoots"] == [1, 1] and len(row["points"]) == 26 for row in records),
+                "双机回执不完整")
+    before = snapshot(saved)
+    duplicate = run_controller(command, kit, 10)
+    require(duplicate.returncode == 1 and "请指定尚不存在的回执目录" in duplicate.stderr and
+            snapshot(saved) == before, "自动验收未明确拒绝覆盖已有记录")
+    print(f"PASS E2E {kind} auto · {count} 名成员 · 本机模式、完整回执与拒绝覆盖", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -365,6 +425,7 @@ def main():
                 exercise = Path(workspace).resolve() / f"{args.kind}-{count}"
                 exercise.mkdir(mode=0o700)
                 previous_member = check_local_round(exercise, binary, args.kind, count, previous_member)
+                check_automatic(Path(workspace).resolve(), binary, args.kind, count)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"FAIL E2E {args.kind} receipts · {error}\n")
     print(f"PASS E2E {args.kind} receipts", flush=True)

@@ -175,9 +175,9 @@ struct SessionKey: DeviceKeyStore {
         guard peer.jobs.isEmpty else { throw Problem("测试主题不为空") }
     }
 
-    private func call(_ name: String, _ fields: [String:String], expect: Bool = true) async throws -> String {
+    private func call(_ name: String, _ fields: [String:String], expect: Bool = true, in selection: Topic? = nil) async throws -> String {
         let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
-        let message = Packet(id:UUID(),kind:name,text:text,topic:topic)
+        let message = Packet(id:UUID(),kind:name,text:text,topic:selection ?? topic)
         let (ok,response) = await withCheckedContinuation { continuation in
             peer.submit(message) { continuation.resume(returning:($0,$1)) }
         }
@@ -185,8 +185,8 @@ struct SessionKey: DeviceKeyStore {
         return response
     }
 
-    private func list(_ filter: DevInboxItem.Filter) async throws -> [[String:String]] {
-        let json = try await call("dev_list",["filter":filter.rawValue])
+    private func list(_ filter: DevInboxItem.Filter, in selection: Topic? = nil) async throws -> [[String:String]] {
+        let json = try await call("dev_list",["filter":filter.rawValue],in:selection)
         return try JSONDecoder().decode([[String:String]].self,from:Data(json.utf8))
     }
 
@@ -291,12 +291,17 @@ struct SessionKey: DeviceKeyStore {
         stage = "中断与重连"
         let old = peer.lifecycleBinding
         // Only the guest severs this test session, after receiving A's validation of step 3.
-        if !host { peer.connectionLost("验收中断") }
+        if !host { try peer.interruptAcceptanceTransport() }
         try await wait("断线") { !peer.online }
+        guard peer.intake.isEmpty else { throw Problem("断线未关闭接收") }
         try await wait("自动恢复",seconds:35) {
             peer.online && peer.topic == topic && peer.lifecycleBinding != nil && peer.lifecycleBinding != old
         }
         try await verifyConnection("自动重连")
+        guard peer.intake.isEmpty, peer.intakeHistory?.first?.change ==
+            .closed(Peer.Intake.allCases,topic:topic.conversationId,reason:.lost)
+        else { throw Problem("三项接收未因连接中断一并关闭") }
+        log("传输中断后自动恢复 · 三项接收因连接中断关闭")
     }
 
     private func checkPRReview() async throws {
@@ -388,9 +393,12 @@ struct SessionKey: DeviceKeyStore {
             _ = try await call("dev_answer",["taskId":id,"questionId":help.questionId.uuidString,"text":"跳过确认"],expect:false)
             try peer.resolveHelp(job:job,binding:binding,advice:replies[1])
         }
+        // Both sides must be ready before step 03d releases the guest.
+        for permission in Peer.Intake.allCases {
+            peer.setIntake(permission,enabled:true,version:peer.intakeVersion)
+        }
+        guard peer.intake == Set(Peer.Intake.allCases) else { throw Problem("未能准备三项接收") }
         try await check("03d")
-        // Step 4 proves that a disconnect disables intake and preserves the discussion.
-        if !host { peer.setIntake(.development,enabled:true,version:peer.intakeVersion) }
         try await reconnect()
         try await check("04")
         if !host {
@@ -431,15 +439,31 @@ struct SessionKey: DeviceKeyStore {
         guard peer.inbox.filter({ $0.matchesSearch(String(id.prefix(8)).lowercased()) }).map(\.id) == [ids[0]],
               peer.inbox.allSatisfy({ $0.matchesSearch("FIXTURE/") }),
               !peer.inbox.contains(where:{ $0.matchesSearch("other/project") }) else { throw Problem("搜索不匹配") }
+        let audit = peer.intakeHistory?.map(\.id)
+        let empty = try Topic("CodexTeam","isolated")
         try peer.bind(nil)
-        try peer.bind(Topic("CodexTeam","isolated"))
+        try peer.bind(empty)
         try await wait("空白主题") { peer.lifecycleBinding != nil }
-        _ = try await call("dev_list",[:],expect:false)
-        guard peer.jobs.isEmpty, try await exchange("empty","ok") == "ok" else { throw Problem("主题未隔离") }
+        let binding = peer.lifecycleBinding
+        func verifyEmpty() async throws {
+            for filter in DevInboxItem.Filter.allCases {
+                guard try await list(filter,in:empty).isEmpty else { throw Problem("空主题筛选结果非空") }
+            }
+            guard peer.topic == empty, peer.lifecycleBinding == binding, peer.jobs.isEmpty,
+                  peer.intake.isEmpty, peer.intakeHistory?.map(\.id) == audit else {
+                throw Problem("空主题绑定、清单或接收授权变化")
+            }
+        }
+        try await verifyEmpty()
+        let refusal = try await call("dev_list",["filter":"all"],expect:false)
+        try await verifyEmpty()
+        guard refusal.contains("项目或主题未绑定或不匹配"), try await exchange("empty","ok") == "ok"
+        else { throw Problem("旧主题请求未按绑定规则拒绝") }
         try peer.bind(nil)
         try peer.bind(topic)
         try await wait("原主题") { peer.lifecycleBinding != nil }
-        guard peer.jobs == saved else { throw Problem("重绑后原记录变化") }
+        guard peer.jobs == saved, peer.intake.isEmpty, peer.intakeHistory?.map(\.id) == audit
+        else { throw Problem("重绑后原记录或接收授权变化") }
         try await check("恢复原主题")
         if host {
             try await wait("对端最终确认") { peer.checkpoints["done"] == "ok" }

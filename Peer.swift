@@ -1142,6 +1142,15 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
 #if PAIR_ACCEPTANCE
+    // Cancel only this acceptance connection. Let the production callbacks
+    // detect the loss on both ends and schedule the normal reconnect.
+    func interruptAcceptanceTransport() throws {
+        guard trustedMode, online, canRetry, let link, case .ready = link.state else {
+            throw Problem("验收连接尚未就绪")
+        }
+        link.forceCancel()
+    }
+
     // Keep just this test listener unavailable until the other members finish.
     var holdTestReconnect = false
     // Only the standalone test executable exchanges checkpoints. They carry no commands.

@@ -2,6 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 app="Codex Team.app"
+if [[ "${1:-}" == "--test-pair-auto" && ( $# == 1 || "${2:-}" == "--help" || "${2:-}" == "-h" ) ]]; then
+    exec python3 -I -B Tests/run_pair_auto.py "${@:2}"
+fi
 if [[ "${1:-}" == "--test-e2e" && $# != 1 ]]; then
     echo "端到端测试不接受额外参数" >&2
     exit 2
@@ -25,7 +28,7 @@ if grep -qs "module SwiftBridging" "$maps/module.modulemap" && grep -qs "module 
     printf '{"version":0,"roots":[{"name":"%s/bridging.modulemap","type":"file","external-contents":"%s/blank"}]}' "$maps" "$temp" > "$temp/overlay.json"
     flags+=(-vfsoverlay "$temp/overlay.json")
 fi
-if [[ "${1:-}" == "--test-e2e" ]]; then
+if [[ "${1:-}" == "--test-e2e" || "${1:-}" == "--test-pair-auto" ]]; then
     flags+=(-module-cache-path "$temp/inbox/modules" -j 4)
     legacy_flags=("${flags[@]}" -target "$(uname -m)-apple-macos14.0")
 else
@@ -94,6 +97,20 @@ check_app_archive() {
     ditto -c -k --norsrc --keepParent "$1" "$2"
     python3 -I -B Tests/check_app_kit.py "$2" "$version$suffix" "$build" "$3"
 }
+if [[ "${1:-}" == "--test-pair-auto" ]]; then
+    base="$temp/inbox"
+    name="CodexTeam-Pair-$build"
+    mkdir -m 700 "$base" "$base/auto"
+    build_pair_kit "$base" "$name"
+    install -m 755 "$base/unpacked/$name/CodexTeamPair" "$base/auto/CodexTeamPair"
+    cp Tests/run_pair_auto.py Tests/pair_auto_join.sh "$base/auto/"
+    python3 -I -B "$base/auto/run_pair_auto.py" "${@:2}" &
+    controller=$!
+    trap 'kill -TERM "$controller" 2>/dev/null || true; wait "$controller" || true; exit 1' HUP INT TERM
+    wait "$controller"
+    trap - HUP INT TERM
+    exit 0
+fi
 if [[ "${1:-}" == "--test-e2e" ]]; then
     base="$temp/inbox"
     runner="$base/unpacked"
@@ -107,7 +124,7 @@ if [[ "${1:-}" == "--test-e2e" ]]; then
     build_pair_kit "$base/pair" "$name"
     # Scripts look up the MCP executable relative to their own location.
     mkdir "$runner/Tests" "$runner/tmp"
-    cp Tests/*.py Tests/TeamReceipt.swift Tests/run_pair.sh Tests/run_team.sh "$runner/Tests/"
+    cp Tests/*.py Tests/TeamReceipt.swift Tests/run_pair.sh Tests/run_team.sh Tests/pair_auto_join.sh "$runner/Tests/"
     cp history_snapshot.py rollback_diff.py verify.py verify_upgrade.py verify_pr.py verify_mr.py "$runner/"
     echo "E2E · 构建规则与本机回环测试"
     flags+=(-target "$(uname -m)-apple-macos14.0")

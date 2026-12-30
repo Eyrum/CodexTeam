@@ -12,13 +12,8 @@ import CryptoKit
 #endif
 
 @main @MainActor enum WakeLoopback {
-    static func main() async throws {
-        guard let folder = ProcessInfo.processInfo.environment["TEAM_BOX"] else { throw Problem("Missing TEAM_BOX") }
-        let base = URL(fileURLWithPath:folder).deletingLastPathComponent()
-        let repo = base.appendingPathComponent("demo")
+    private static func prepareRepository(_ repo: URL) throws {
         try FileManager.default.createDirectory(at:repo,withIntermediateDirectories:false)
-        let app = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("Codex Team.app/Contents/MacOS/CodexTeam")
         func git(_ args: String...) throws { _ = try ProjectWake.git(repo,args) }
         try git("init","-q","-b","main")
         try git("remote","add","origin","git@github.com:fixture-bob/demo.git")
@@ -28,6 +23,33 @@ import CryptoKit
         try "def normalize(name):\n    return name\n".write(to:repo.appendingPathComponent("labels.py"),atomically:true,encoding:.utf8)
         try git("add","labels.py","test_labels.py")
         try git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgSign=false","commit","-qm","initial")
+    }
+
+    private static func submit(_ goal: String, topic: Topic, senderBox: URL, receiver: Peer) async throws -> DevJob {
+        let id = UUID()
+        let fields = ["taskId":id.uuidString,"text":goal,"repository":"fixture-org/demo","projectId":topic.projectId,"conversationId":topic.conversationId]
+        let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+        let packet = Packet(id:UUID(),kind:"dev_submit",text:text,topic:topic)
+        let file = senderBox.appendingPathComponent(packet.id.uuidString + ".scoped")
+        try FileManager.default.createDirectory(at:senderBox,withIntermediateDirectories:true)
+        try JSONEncoder().encode(packet).write(to:file,options:.atomic)
+        for _ in 0..<150 where !receiver.jobs.contains(where: { $0.id == id }) {
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        guard let job = receiver.jobs.first(where: { $0.id == id }), job.text == goal, job.state == .pending else {
+            throw Problem("Fixture not delivered")
+        }
+        return job
+    }
+
+    static func main() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["TEAM_BOX"] else { throw Problem("Missing TEAM_BOX") }
+        let base = URL(fileURLWithPath:folder).deletingLastPathComponent()
+        let repo = base.appendingPathComponent("demo")
+        let app = URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Codex Team.app/Contents/MacOS/CodexTeam")
+        try prepareRepository(repo)
+        func git(_ args: String...) throws { _ = try ProjectWake.git(repo,args) }
         let b = Peer()
         b.testing = true
         let key = SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) }
@@ -59,16 +81,9 @@ import CryptoKit
         let topic = try Topic("fixture","wake")
         try b.bind(topic)
         b.setIntake(.development,enabled:true,version:b.intakeVersion)
-        let id = UUID()
         let goal = "仅修复 labels.py 中 normalize 函数的首尾空白处理，保持内部空格。只改 labels.py。运行 python3 -B test_labels.py。不要提交或发布。"
-        let fields = ["taskId":id.uuidString,"text":goal,"repository":"fixture-org/demo","projectId":"fixture","conversationId":"wake"]
-        let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
-        let packet = Packet(id:UUID(),kind:"dev_submit",text:text,topic:topic)
-        let file = senderBox.appendingPathComponent(packet.id.uuidString + ".scoped")
-        try FileManager.default.createDirectory(at:senderBox,withIntermediateDirectories:true)
-        try JSONEncoder().encode(packet).write(to:file,options:.atomic)
-        for _ in 0..<150 where b.jobs.isEmpty { try await Task.sleep(for:.milliseconds(50)) }
-        guard let job = b.jobs.first, job.text == goal, job.id == id else { throw Problem("Fixture not delivered") }
+        let job = try await submit(goal,topic:topic,senderBox:senderBox,receiver:b)
+        let id = job.id
         guard let binding = b.wakeBinding else { throw Problem("Missing wake binding") }
         let plan = try ProjectWake(directory:repo,job:job,topic:topic)
         guard b.supportsProgress else { throw Problem("Progress capability missing") }
@@ -162,9 +177,108 @@ import CryptoKit
               try ProjectWake.git(repo,["diff","--cached","--name-only"]).isEmpty else {
             throw Problem("Offline wake changed unexpected project state or lost the approved job")
         }
+        let scopeProof = base.appendingPathComponent("wake-scope-verified")
+        guard try String(contentsOf:scopeProof,encoding:.utf8) == id.uuidString else {
+            throw Problem("Missing MCP scope checks for the launched task")
+        }
+        print("PASS E2E wake MCP scope")
+        try await checkFailedWakes(base:base,app:app,senderBox:senderBox,receiver:b,mirror:mirror,
+                                   scope:scope,topic:topic,binding:binding,goal:goal)
         print("PASS E2E offline project wake")
 #else
         print("Project wake loopback passed")
 #endif
     }
+
+#if OFFLINE_WAKE
+    private static func checkFailedWakes(base: URL, app: URL, senderBox: URL, receiver: Peer,
+                                         mirror: HistoryStore, scope: String, topic: Topic, binding: UUID,
+                                         goal: String) async throws {
+        func local(_ id: UUID) -> DevJob? { receiver.jobs.first { $0.id == id } }
+        func remote(_ id: UUID) throws -> DevJob? { try mirror.jobs(in:scope).first { $0.id == id } }
+
+        func verifyStopped(_ plan: ProjectWake, state: DevJob.State, changes: String) async throws {
+            let id = plan.job.id
+            for _ in 0..<100 where try remote(id)?.state != state {
+                try await Task.sleep(for:.milliseconds(50))
+            }
+            let session = receiver.sessionURL(plan.job)
+            do {
+                try await receiver.approveAndWake(plan,binding:binding,executable:app.path)
+                throw Problem("Stopped wake restarted")
+            } catch let issue as Problem where issue.localizedDescription.contains("请核对当前连接、开发单和正在运行的会话") {}
+            guard local(id)?.state == state, try remote(id)?.state == state,
+                  receiver.waking == nil, receiver.runningJob == nil,
+                  receiver.sessionURL(plan.job) == session,
+                  try ProjectWake.git(plan.directory,["branch","--show-current"]) == plan.branch,
+                  try ProjectWake.git(plan.directory,["rev-parse","refs/heads/" + plan.branch]) == plan.head,
+                  try ProjectWake.git(plan.directory,["status","--porcelain","--untracked-files=all"]) == changes else {
+                throw Problem("Failed wake changed either order, task branch, working copy or session on retry")
+            }
+        }
+
+        let failedRepo = base.appendingPathComponent("spawn-failure")
+        try prepareRepository(failedRepo)
+        let failed = try await submit(goal,topic:topic,senderBox:senderBox,receiver:receiver)
+        let failedPlan = try ProjectWake(directory:failedRepo,job:failed,topic:topic)
+        guard let cli = Codex.path else { throw Problem("Missing fixture CLI") }
+        let fixture = URL(fileURLWithPath:cli)
+        let denyRequest = fixture.deletingLastPathComponent().appendingPathComponent(".wake-deny-exec")
+        do {
+            let permissions = try FileManager.default.attributesOfItem(atPath:cli)[.posixPermissions]
+            guard let permissions else { throw Problem("Missing fixture CLI permissions") }
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions:permissions],ofItemAtPath:cli)
+                try? FileManager.default.removeItem(at:denyRequest)
+            }
+            try Data().write(to:denyRequest,options:.atomic)
+            do {
+                try await receiver.approveAndWake(failedPlan,binding:binding,executable:app.path)
+                throw Problem("Non-executable fixture started")
+            } catch where !(error is Problem) && !FileManager.default.isExecutableFile(atPath:cli) {}
+            guard receiver.sessionURL(failed) == nil, local(failed.id)?.progress == nil,
+                  receiver.wakeNotes[failed.id] == "唤醒中断，请检查任务分支和本机会话" else {
+                throw Problem("CLI launch failure created a session or lost its diagnostic")
+            }
+            try await verifyStopped(failedPlan,state:.approved,changes:"")
+        }
+        guard FileManager.default.isExecutableFile(atPath:cli) else { throw Problem("Fixture CLI permissions were not restored") }
+        print("PASS E2E wake launch failure")
+
+        let stoppedRepo = base.appendingPathComponent("interrupted")
+        try prepareRepository(stoppedRepo)
+        let stopped = try await submit(goal,topic:topic,senderBox:senderBox,receiver:receiver)
+        let stoppedPlan = try ProjectWake(directory:stoppedRepo,job:stopped,topic:topic)
+        let ready = stoppedRepo.appendingPathComponent(".git/wake-ready")
+        let launch = Task { try await receiver.approveAndWake(stoppedPlan,binding:binding,executable:app.path) }
+        defer { receiver.stopWake() }
+        for _ in 0..<150 {
+            if FileManager.default.fileExists(atPath:ready.path),
+               receiver.runningJob == stopped.id, receiver.sessionURL(stopped) != nil { break }
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        guard try String(contentsOf:ready,encoding:.utf8) == stopped.id.uuidString,
+              receiver.runningJob == stopped.id, receiver.sessionURL(stopped) != nil else {
+            throw Problem("Fixture did not start an interruptible project session")
+        }
+        receiver.stopWake()
+        do {
+            try await launch.value
+            throw Problem("Interrupted wake completed successfully")
+        } catch let issue as Problem where issue.localizedDescription.contains("会话已停止") {}
+        try await verifyStopped(stoppedPlan,state:.claimed,changes:"M labels.py")
+        for _ in 0..<100 where try remote(stopped.id)?.progress != local(stopped.id)?.progress {
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        let terminated = stoppedRepo.appendingPathComponent(".git/wake-terminated")
+        guard let progress = local(stopped.id)?.progress, progress.phase == "developing", progress.seq == 1,
+              try remote(stopped.id)?.progress == progress, receiver.sessionURL(stopped) != nil,
+              try String(contentsOf:terminated,encoding:.utf8) == stopped.id.uuidString,
+              try String(contentsOf:stoppedRepo.appendingPathComponent("labels.py"),encoding:.utf8)
+                == "def normalize(name):\n    return name.strip()\n" else {
+            throw Problem("Interrupt did not preserve the working copy and last progress on both nodes")
+        }
+        print("PASS E2E wake interruption")
+    }
+#endif
 }

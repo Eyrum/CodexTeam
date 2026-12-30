@@ -23,6 +23,11 @@ GH_REQUEST = ["api", "--hostname", "github.com", "repos/fixture/upstream/pulls/7
 CODEUP_ROOT = "/oapi/v1/codeup/organizations/fixture/repositories"
 MR_PATH = CODEUP_ROOT + "/73/changeRequests/12"
 MR_URL = "https://codeup.aliyun.com/fixture/group/project/change/12"
+CODEUP_COMMAND = [str(SCRIPT), "--fixture-codeup"]
+CODEUP_ARGS = ["--organization", "fixture", "--upstream", "codeup:fixture/group/project",
+               "--url", MR_URL, "--source-id", "42", "--target-id", "73",
+               "--source-branch", "feature/review", "--base", "main",
+               "--author-id", "fixture-dev", "--task", TASK, "--sha", HEAD]
 
 
 def block_network(event, _args):
@@ -30,38 +35,55 @@ def block_network(event, _args):
         raise AssertionError("network use is forbidden in platform fixtures")
 
 
+def run_verifier(script, args):
+    target = str(ROOT / script)
+    sys.argv = [target, *args]
+    runpy.run_path(target, run_name="__main__")
+
+
 def serve_fixture(mode, args):
     sys.addaudithook(block_network)
+    if mode == "--fixture-github":
+        run_verifier("verify_pr.py", args)
+        return
+
     exchanges = json.loads(Path(os.environ["PLATFORM_FIXTURE"]).read_text(encoding="utf-8"))
     trace = Path(os.environ["PLATFORM_TRACE"])
 
-    def next_body(request):
+    def next_response(request):
         with trace.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(request) + "\n")
         if not exchanges:
             raise AssertionError(f"unexpected extra fixture request {request!r}")
-        expected, body = exchanges.pop(0)
+        expected, body, *options = exchanges.pop(0)
         if request != expected:
             raise AssertionError(f"expected fixture request {expected!r}, got {request!r}")
-        if mode == "--fixture-gh" and isinstance(body, str):
+        return body, options[0] if options else {}
+
+    if mode == "--fixture-gh":
+        body, options = next_response(args)
+        if options:
+            raise AssertionError("unexpected response options for gh")
+        if isinstance(body, str):
             if body == "gh-error":
                 print(TOKEN, file=sys.stderr)
                 sys.exit(1)
-            return body.encode()
-        return json.dumps(body).encode()
-
-    if mode == "--fixture-gh":
-        sys.stdout.buffer.write(next_body(args))
+        else:
+            body = json.dumps(body)
+        sys.stdout.write(body)
         return
 
     class Response:
-        status = 200
-
-        def __init__(self, body):
-            self.body = body
+        def __init__(self, body, *, headers=None, status=200):
+            self.body = json.dumps(body).encode()
+            self.headers = headers or {}
+            self.status = status
 
         def read(self, limit):
             return self.body[:limit]
+
+        def getheader(self, name):
+            return self.headers.get(name)
 
     class CodeupConnection:
         def __init__(self, host, *, timeout):
@@ -71,7 +93,8 @@ def serve_fixture(mode, args):
         def request(self, method, path, *, headers):
             if method != "GET" or headers != {"x-yunxiao-token": TOKEN, "Accept": "application/json"}:
                 raise AssertionError("expected a read-only request carrying the fixture token")
-            self.response = Response(next_body(path))
+            body, options = next_response(path)
+            self.response = Response(body, **options)
 
         def getresponse(self):
             return self.response
@@ -84,11 +107,9 @@ def serve_fixture(mode, args):
             stream.write('"prompt"\n')
         return TOKEN
 
-    target = str(ROOT / "verify_mr.py")
-    sys.argv = [target, *args]
     with patch("getpass.getpass", side_effect=prompt), patch.object(
             http.client, "HTTPSConnection", CodeupConnection):
-        runpy.run_path(target, run_name="__main__")
+        run_verifier("verify_mr.py", args)
 
 
 def github_pr(*, head=HEAD, base=BASE):
@@ -100,7 +121,7 @@ def github_pr(*, head=HEAD, base=BASE):
     }]]
 
 
-def codeup_snapshot(*, head=HEAD, base=BASE):
+def codeup_snapshot(*, head=HEAD, base=BASE, patch="current"):
     return [
         [MR_PATH, {
             "localId": 12, "detailUrl": MR_URL, "status": "UNDER_REVIEW",
@@ -111,22 +132,52 @@ def codeup_snapshot(*, head=HEAD, base=BASE):
         [CODEUP_ROOT + "/42/branches/feature%2Freview", {"name": "feature/review", "commit": {"id": head}}],
         [CODEUP_ROOT + "/73/branches/main", {"name": "main", "commit": {"id": base}}],
         [MR_PATH + "/diffs/patches", [
-            {"relatedMergeItemType": "MERGE_SOURCE", "patchSetBizId": "current",
+            {"relatedMergeItemType": "MERGE_SOURCE", "patchSetBizId": patch,
              "versionNo": 3, "commitId": head},
+            {"relatedMergeItemType": "MERGE_TARGET", "patchSetBizId": "target",
+             "versionNo": 8, "commitId": base},
+            {"relatedMergeItemType": "MERGE_SOURCE", "patchSetBizId": "old",
+             "versionNo": 2, "commitId": MOVED},
         ]],
     ]
 
 
-def codeup_ci(*, passed=True, run_id=17):
+def codeup_ci(*, status="PASS", run_id=17, runs=()):
+    count = 2 + len(runs)
     return [[MR_PATH + "/ciCheckList?patchSetBizId=current", {
-        "latest": True, "status": "PASS" if passed else "FAIL", "itemCount": 1,
-        "checkStatInfo": {"errorCount": 0, "failureCount": int(not passed), "runningCount": 0,
-                          "inProgressCount": 0, "successCount": int(passed)},
+        "latest": True, "status": status, "itemCount": count,
+        "checkStatInfo": {"errorCount": 0, "failureCount": int(status == "FAIL"),
+                          "runningCount": int(status == "RUNNING"), "inProgressCount": 0,
+                          "successCount": count - int(status != "PASS")},
+        "checkList": [{"ciTestCheckType": "FLOW", "taskName": "build", "runId": run_id,
+                       "state": status, "invalid": False}],
         "commitStatuses": [
-            {"ciTestCheckType": "COMMIT_STATUS", "context": "fixture-test", "id": run_id,
-             "projectId": 73, "sha": HEAD, "state": "success" if passed else "failed"},
+            {"ciTestCheckType": "COMMIT_STATUS", "context": "fixture-test", "id": 17,
+             "projectId": 73, "sha": HEAD, "state": "success"},
         ],
+        "checkRuns": {"groupedCheckRuns": [], "tiledCheckRuns": list(runs)},
     }]]
+
+
+def codeup_run(index, project):
+    return {"id": index, "repositoryId": project, "name": f"fixture-{index}",
+            "checkSuite": {"id": 71}, "writer": {"id": "fixture-ci", "type": "Bot"},
+            "updatedAt": "2026-01-01T00:00:00Z", "headSha": HEAD,
+            "status": "completed", "conclusion": "success"}
+
+
+def codeup_pages(project, rows):
+    size = 100
+    total = len(rows)
+    pages = (total + size - 1) // size
+    return [
+        [f"{CODEUP_ROOT}/{project}/checkRuns?ref={HEAD}&page={page}&perPage={size}",
+         rows[(page - 1) * size:page * size],
+         {"headers": {"x-total": str(total), "x-total-pages": str(pages), "x-page": str(page),
+                      "x-per-page": str(size), "x-prev-page": str(page - 1) if page > 1 else "",
+                      "x-next-page": str(page + 1) if page < pages else ""}}]
+        for page in range(1, pages + 1)
+    ]
 
 
 class PlatformCLI(unittest.TestCase):
@@ -157,18 +208,18 @@ class PlatformCLI(unittest.TestCase):
             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=10,
         )
         requested = [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines()]
-        expected = [request for request, _ in exchanges]
+        expected = [exchange[0] for exchange in exchanges]
         if expected and "--fixture-codeup" in command:
             expected.insert(0, "prompt")
         self.assertEqual(requested, expected, result.stderr)
         self.assertNotIn(TOKEN, result.stdout + result.stderr)
         return result
 
-    def checked_base(self, result, message):
+    def checked_base(self, result, message, *, head=HEAD):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertIn(message, result.stdout)
-        self.assertIn(f"head {HEAD} · base {BASE}", result.stdout)
+        self.assertIn(f"head {head} · base {BASE}", result.stdout)
         match = re.search(r"--base-sha ([a-f0-9]{40})$", result.stdout, re.MULTILINE)
         self.assertIsNotNone(match, result.stdout)
         self.assertEqual(match[1], BASE)
@@ -181,30 +232,34 @@ class PlatformCLI(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def test_github_delivery_and_recheck(self):
-        command = [str(ROOT / "verify_pr.py")]
+        command = [str(SCRIPT), "--fixture-github"]
         args = ["--upstream", "fixture/upstream", "--fork", "fixture-dev/upstream",
                 "--author", "fixture-dev", "--sha", HEAD, "--task", TASK,
                 "--url", "https://github.com/fixture/upstream/pull/7"]
         initial = self.invoke(command, args, github_pr())
-        recheck = args + self.checked_base(initial, "PR 元数据匹配")
+        baseline = self.checked_base(initial, "PR 元数据匹配")
+        recheck = args + baseline
         self.checked_base(self.invoke(command, recheck, github_pr()), "PR 元数据匹配")
         self.rejected(self.invoke(command, recheck, github_pr(head=MOVED)), "head SHA 已变化或不符")
         self.rejected(self.invoke(command, recheck, github_pr(base=MOVED)), "基准提交已变化")
+        revised = [MOVED if item == HEAD else item for item in args] + baseline
+        self.checked_base(self.invoke(command, revised, github_pr(head=MOVED)), "PR 元数据匹配", head=MOVED)
+        response = github_pr(head=MOVED)[0][1]
+        self.rejected(self.invoke(command, revised, [[GH_REQUEST, dict(response, body=f"prefix-{TASK}")]]),
+                      "请在 PR 正文中单独列出本单的完整 UUID")
         invalid = self.invoke(command, args + ["--url", TOKEN], [])
         self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(invalid.stdout, "")
         self.assertIn("--url 重复", invalid.stderr)
         response = github_pr()[0][1]
         self.rejected(self.invoke(command, args, [[GH_REQUEST, dict(response, number=7.0)]]), "PR 编号不符")
         duplicate = '{"number": 8, ' + json.dumps(response)[1:]
         self.rejected(self.invoke(command, args, [[GH_REQUEST, duplicate]]), "重复字段")
         self.rejected(self.invoke(command, args, [[GH_REQUEST, "gh-error"]]), "无法读取 PR")
+        print("PASS platform CLI · GitHub recheck")
 
     def test_codeup_delivery_ci_and_recheck(self):
-        command = [str(SCRIPT), "--fixture-codeup"]
-        args = ["--organization", "fixture", "--upstream", "codeup:fixture/group/project",
-                "--url", MR_URL, "--source-id", "42", "--target-id", "73",
-                "--source-branch", "feature/review", "--base", "main",
-                "--author-id", "fixture-dev", "--task", TASK, "--sha", HEAD]
+        command, args = CODEUP_COMMAND, CODEUP_ARGS
         snapshot, ci = codeup_snapshot(), codeup_ci()
         self.rejected(self.invoke(command, args + ["--sha", TOKEN], []), "--sha 重复")
         self.rejected(self.invoke(command, args + ["--checks-in", TOKEN], []), "参数缺失或格式不符")
@@ -212,17 +267,80 @@ class PlatformCLI(unittest.TestCase):
         self.rejected(self.invoke(command, invalid_id, []), "仓库 ID")
         initial = self.invoke(command, args, (snapshot + ci) * 2)
         recheck = args + self.checked_base(initial, "MR 元数据匹配 · 源版本 3")
-        self.assertIn("1 项 CI 两次读取一致，均已通过", initial.stdout)
+        self.assertIn("2 项 CI 两次读取一致，均已通过", initial.stdout)
         self.checked_base(self.invoke(command, recheck, (snapshot + ci) * 2), "MR 元数据匹配")
         self.rejected(self.invoke(command, args, codeup_snapshot(head=MOVED)[:2]), "来源分支的最新提交已变化")
         self.rejected(self.invoke(command, recheck, codeup_snapshot(base=MOVED)[:3]), "目标分支基准已变化")
-        self.rejected(self.invoke(command, args, snapshot + codeup_ci(passed=False)), "失败")
-        self.rejected(self.invoke(command, recheck, snapshot + ci + snapshot + codeup_ci(run_id=18)),
-                      "两次读取的 MR 检查明细已变化")
+        self.rejected(self.invoke(command, args, snapshot + codeup_ci(status="FAIL")), "CI 失败")
+        second_read = snapshot + ci + snapshot
+        for updated, reason in [
+            (codeup_ci(status="RUNNING"), "CI 尚未完成"),
+            (codeup_ci(status="FAIL"), "CI 失败"),
+            (codeup_ci(run_id=18), "两次读取的 MR 检查明细已变化"),
+            ([[ci[0][0], {"message": TOKEN}, {"status": 403}]], "只读权限不足"),
+        ]:
+            with self.subTest(reason=reason):
+                self.rejected(self.invoke(command, recheck, second_read + updated), reason)
+
+    def test_codeup_target_check_runs_paginated(self):
+        args = CODEUP_ARGS + ["--checks-in", "target"]
+        rows = [codeup_run(index, 73) for index in range(1, 102)]
+        snapshot = codeup_snapshot()
+        initial = snapshot + codeup_ci(runs=rows)
+        pages = codeup_pages(73, rows)
+        reordered = rows[::-1]
+        steady = initial + pages + codeup_pages(73, reordered) + snapshot + codeup_ci(runs=reordered)
+        result = self.invoke(CODEUP_COMMAND, args, steady)
+        self.checked_base(result, "MR 元数据匹配 · 源版本 3")
+        self.assertIn("目标库该提交可见的 101 项 Check Run 均成功，两次读取一致", result.stdout)
+        self.assertIn("103 项 CI 两次读取一致，均已通过", result.stdout)
+
+        path, last_rows, options = pages[-1]
+        varied_total = {"headers": {**options["headers"], "x-total": "102"}}
+        for last_page, reason in [
+            ([path, last_rows, varied_total], "Check Run 分页信息不完整或已变化"),
+            ([path, rows[:1], options], "Check Run 编号重复"),
+            ([path, [dict(last_rows[0], repositoryId=42)], options], "Check Run 仓库不符"),
+        ]:
+            with self.subTest(reason=reason):
+                self.rejected(self.invoke(CODEUP_COMMAND, args, initial + pages[:1] + [last_page]), reason)
+
+        self.rejected(self.invoke(CODEUP_COMMAND, CODEUP_ARGS, initial), "请用 --checks-in 指定")
+        print("PASS platform CLI · Codeup Check Run pagination")
+
+    def test_codeup_source_check_runs_and_same_patch_ci_recheck(self):
+        args = CODEUP_ARGS + ["--checks-in", "source", "--base-sha", BASE]
+        rows = [codeup_run(index, 42) for index in (1, 2)]
+        snapshot = codeup_snapshot()
+        initial = snapshot + codeup_ci(runs=rows)
+        pages = codeup_pages(42, rows)
+        second_read = initial + pages + codeup_pages(42, rows[::-1]) + snapshot
+        result = self.invoke(CODEUP_COMMAND, args, second_read + codeup_ci(runs=rows[::-1]))
+        self.checked_base(result, "MR 元数据匹配 · 源版本 3")
+        self.assertIn("来源库该提交可见的 2 项 Check Run 均成功，两次读取一致", result.stdout)
+        self.assertIn("4 项 CI 两次读取一致，均已通过", result.stdout)
+
+        for updated, reason in [
+            (codeup_ci(status="RUNNING", runs=rows), "CI 尚未完成"),
+            (codeup_ci(status="FAIL", runs=rows), "CI 失败"),
+            (codeup_ci(run_id=18, runs=rows), "两次读取的 MR 检查明细已变化"),
+            (codeup_ci(runs=[rows[0], codeup_run(3, 42)]), "MR 与指定仓库的 Check Run 明细不一致"),
+        ]:
+            with self.subTest(reason=reason):
+                self.rejected(self.invoke(CODEUP_COMMAND, args, second_read + updated), reason)
+
+        changed = [rows[0], dict(rows[1], updatedAt="2026-01-02T00:00:00Z")]
+        self.rejected(self.invoke(CODEUP_COMMAND, args, initial + pages + codeup_pages(42, changed)),
+                      "两次读取的 Check Run 已变化")
+        new_patch = codeup_snapshot(patch="replacement")
+        self.rejected(self.invoke(CODEUP_COMMAND, args, initial + pages * 2 + new_patch),
+                      "核对期间 MR、版本或基准已变化")
+        self.rejected(self.invoke(CODEUP_COMMAND, args, snapshot + codeup_ci(status="FAIL", runs=rows)), "CI 失败")
+        print("PASS platform CLI · Codeup CI recheck")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["--fixture-gh"], ["--fixture-codeup"]):
+    if sys.argv[1:2] in (["--fixture-gh"], ["--fixture-github"], ["--fixture-codeup"]):
         serve_fixture(sys.argv[1], sys.argv[2:])
     else:
         result = unittest.main(exit=False).result
