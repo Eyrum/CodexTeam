@@ -75,7 +75,7 @@ func testTopicInvites() throws {
     for bound in [other, nil] {
         let offer = try a.propose(topic)
         let rejected = deliver(&b, offer, bound, available: bound != nil)!
-        require(rejected.kind == "topic_reject", "conflict or busy")
+        require(rejected.kind == "topic_reject" && rejected.text.isEmpty, "conflict or busy")
         _ = deliver(&a, rejected)
     }
     let invite = try a.propose(topic)
@@ -106,7 +106,29 @@ func testTopicInvites() throws {
     let r1 = deliver(&b, first)!, r2 = deliver(&a, second)!
     _ = deliver(&a, r1)
     _ = deliver(&b, r2)
-    require(!a.pending && !b.pending, "crossed invitations")
+    require(!a.pending && !b.pending && a.status.contains("同时邀请") && b.status.contains("同时邀请"),
+            "crossed invitations")
+    require(deliver(&b,first)?.text == "crossed" && deliver(&a,second)?.text == "crossed",
+            "crossed replay changed result")
+    var full = fresh(), sender = fresh()
+    let declined = try sender.propose(topic)
+    _ = deliver(&full,declined)
+    let refusal = full.respond(to:declined.id,accept:false,bound:nil,bind:never)!
+    _ = deliver(&sender,refusal)
+    for _ in 1..<512 {
+        let attempt = try sender.propose(topic)
+        let busy = deliver(&full,attempt,available:false)!
+        require(busy.text.isEmpty,"premature capacity")
+        _ = deliver(&sender,busy)
+    }
+    let overflow = try sender.propose(topic)
+    let limit = deliver(&full,overflow)!
+    _ = deliver(&sender,limit)
+    require(!sender.pending && !full.pending && sender.status.contains("手动绑定") && limit.text == "capacity",
+            "capacity recovery hint")
+    require(deliver(&full,declined)?.text == "declined" && deliver(&full,overflow)?.text == "capacity",
+            "capacity must not evict prior decisions")
+    print("PASS invitation recovery · crossed requests, capacity and preserved decisions")
     let late = try a.propose(topic)
     _ = deliver(&b, late)
     _ = a.expire(late.id)

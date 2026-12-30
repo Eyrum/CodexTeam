@@ -4,7 +4,7 @@ import Foundation
 struct TopicInvites {
     static let capabilities = ["sharedHistoryV1", "topicInviteV1"]
     // Older peers ignore the text of a rejection. Never display arbitrary peer text.
-    private enum Rejection: String { case expired, declined }
+    private enum Rejection: String { case expired, declined, crossed, capacity }
     let supported: Bool
     private(set) var incoming: Packet?
     private(set) var outgoing: Packet?
@@ -35,7 +35,7 @@ struct TopicInvites {
         let id = packet.id
         switch packet.kind {
         case "topic_invite":
-            let refusal = Packet(id: id, kind: "topic_reject", text: "", topic: topic)
+            var refusal = Packet(id: id, kind: "topic_reject", text: "", topic: topic)
             if let prior = replies[id] {
                 guard prior.topic == topic, prior.kind != "topic_accept" || bound == topic else { return refusal }
                 return prior
@@ -46,8 +46,14 @@ struct TopicInvites {
                 return nil
             }
             // Never evict an ID and treat a replay as a fresh request on the same connection.
-            guard replies.count < 512 else { return refusal }
+            guard replies.count < 512 else {
+                refusal.text = Rejection.capacity.rawValue
+                return refusal
+            }
             guard available, !pending, bound == nil || bound == topic else {
+                // A crossed invitation is already visible to the same peer.
+                // Keep other local activity and any existing binding private.
+                if outgoing != nil { refusal.text = Rejection.crossed.rawValue }
                 replies[id] = refusal
                 return refusal
             }
@@ -64,6 +70,8 @@ struct TopicInvites {
                 switch Rejection(rawValue: packet.text) {
                 case .expired: status = "对端邀请已超时，请确认对方在场后重新邀请"
                 case .declined: status = "对端已拒绝主题邀请"
+                case .crossed: status = "双方同时邀请，请等本轮结束后只由一端重新邀请"
+                case .capacity: status = "对端本次连接的邀请记录已满，请双方核对后手动绑定同一主题"
                 case nil: status = "邀请未接受，请核对双方主题、忙碌状态或邀请是否超时"
                 }
                 return nil
