@@ -112,16 +112,32 @@ def check_orders(call, original, extra=None):
         rows = call(side, "dev_list")
         require(len(rows) == len(expected) and {row["taskId"] for row in rows} == expected
                 and all(row["state"] == "pending" for row in rows), "开发单丢失、重复或状态改变")
-    # Build 14 exposes sync on each row but has no sync filter.
-    pending = [row for row in rows if row.get("sync") is not None]
-    require(len(pending) == 1 and pending[0]["taskId"] == original
-            and pending[0]["sync"] == "pending", "待同步原单不一致")
+        # Build 14 exposes sync on each row but has no sync filter.
+        pending = [(row["taskId"], row["sync"]) for row in rows if row.get("sync") is not None]
+        require(pending == ([(original, "pending")] if side == "b" else []),
+                f"{side} 端待同步原单不一致")
 
 
-def check_revision(root, task, revision):
-    with closing(sqlite3.connect(database(root, "b").as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT i,r FROM development_pending").fetchall()
-        require(rows == [(task, revision)], "待同步版本丢失或改变")
+def check_saved_orders(root, task, revision, extra=None):
+    # Read stopped databases directly. Sender-side dev_status can refresh the
+    # local copy from the recipient and mask a damaged or stale sender record.
+    expected = {task: "升级前原单"}
+    if extra is not None:
+        expected[extra] = "升级后新增"
+    for side in ("a", "b"):
+        with closing(sqlite3.connect(database(root, side).as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT s,i,j FROM development").fetchall()
+            require(len(rows) == len(expected) and {row[1] for row in rows} == set(expected)
+                    and len({row[0] for row in rows}) == 1, f"{side} 端本机开发单或分区不符")
+            for _, identifier, payload in rows:
+                job = json.loads(payload)
+                require(isinstance(job, dict) and job.get("taskId") == identifier
+                        and job.get("incoming") is (side == "b") and job.get("state") == "pending"
+                        and job.get("repository") == "fixture/demo" and job.get("text") == expected[identifier],
+                        f"{side} 端本机单号、方向、状态或内容不符")
+            pending = db.execute("SELECT s,i,r FROM development_pending").fetchall()
+            require(pending == ([(rows[0][0], task, revision)] if side == "b" else []),
+                    f"{side} 端待同步分区、单号或版本不符")
 
 
 def check_legacy_snapshot(root, source):
@@ -167,6 +183,7 @@ def rehearse(root, previous):
             counts = snapshot.backup(database(live, side), before / side)["counts"]
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
+    check_saved_orders(live, task, revision)
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
     if old == 15:
         check_legacy_snapshot(root, database(live, "b"))
@@ -201,7 +218,7 @@ def rehearse(root, previous):
         extra = call("a", "dev_submit", repository=repo, text="升级后新增")["taskId"]
         require(extra != task, "新旧单号相同")
         check_orders(call, task, extra)
-    check_revision(live, task, revision)
+    check_saved_orders(live, task, revision, extra)
     for side in ("a", "b"):
         snapshot.backup(database(live, side), after / side)
     print("PASS backup lock · 备份持锁时拒绝启动 · 应用运行时拒绝备份 · 独立副本可校验 · 退出后可备份", flush=True)
@@ -242,7 +259,7 @@ def rehearse(root, previous):
             require(len(rows) == 1 and rows[0]["text"] == "升级前评审", "原评审丢失或重复")
             state = call("b", "dev_status", taskId=task)
             require(state["syncPending"] and state["text"] == "升级前原单", "原单内容或同步标记变化")
-        check_revision(restored, task, revision)
+        check_saved_orders(restored, task, revision, added)
         with closing(sqlite3.connect(database(restored, "a").as_uri() + "?mode=ro", uri=True)) as db:
             require(db.execute("SELECT p FROM e WHERE i=?", (review,)).fetchall() == [(int(added is None),)],
                     "未确认评审状态与对应版本不符")
