@@ -1,4 +1,21 @@
 func runReconnectTests() {
+    let start = ContinuousClock.now
+    var heartbeat = ConnectionHeartbeat(now:start)
+    func at(_ seconds: Int) -> ContinuousClock.Instant { start.advanced(by:.seconds(seconds)) }
+    precondition(heartbeat.poll(at:at(10)) == .wait)
+    precondition(heartbeat.poll(at:at(11)) == .ping)
+    precondition(heartbeat.poll(at:at(11)) == .wait)
+    heartbeat.received(at:at(20))
+    precondition(heartbeat.poll(at:at(22)) == .ping)
+    precondition(heartbeat.poll(at:at(65)) == .ping)
+    precondition(heartbeat.poll(at:at(66)) == .timeout)
+    // An overdue ping must never delay a timeout after long sleep.
+    precondition(heartbeat.poll(at:at(3600)) == .timeout)
+    heartbeat = ConnectionHeartbeat(now:at(3600))
+    precondition(heartbeat.poll(at:at(3601)) == .wait)
+    precondition(heartbeat.poll(at:at(3611)) == .ping)
+    print("PASS connection heartbeat · ping cadence, receive timeout, sleep and fresh handshake")
+
     var policy = Reconnect()
     func send(_ event: Reconnect.Event, _ time: Double, _ jitter: Double = 0,
               connect: UInt64? = nil, retry: Double? = nil) {

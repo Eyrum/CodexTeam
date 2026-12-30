@@ -133,9 +133,26 @@ extension InviteLoopback {
         let sentDraft = draft.fields
         try await mcp(a,"dev_submit",sentDraft,rejection:"taskId=\(taskID) · 对端未开启新开发单")
         guard a.jobs.map(\.id) == [taskID], a.jobs.first?.state == .sending, b.jobs.isEmpty,
-              draft.fields == sentDraft else { throw Problem("开发单草稿 · 拒收后原编号或草稿变化") }
+              a.refusedOffers == [taskID], draft.fields == sentDraft else { throw Problem("开发单草稿 · 拒收后原编号或草稿变化") }
+        try await mcp(a,"dev_status",task,rejection:"taskId=\(taskID) · 当前主题没有该开发单")
+        guard a.refusedOffers == [taskID], a.inbox.first?.attention == .checkDelivery,
+              b.refusedOffers.isEmpty, b.jobs.isEmpty, b.intake.isEmpty else {
+            throw Problem("刷新状态丢失拒收原因或意外发单")
+        }
+        let senderBinding = a.bindingID
+        try b.bind(nil)
+        try await wait("refusal scope remote unbind") { a.waitingForTopic }
+        try b.bind(original)
+        try await wait("refusal scope remote rebind") { ready(original) }
+        guard a.bindingID == senderBinding, a.refusedOffers.isEmpty, b.refusedOffers.isEmpty,
+              a.jobs.map(\.id) == [taskID], a.jobs.first?.state == .sending, b.jobs.isEmpty, b.intake.isEmpty else {
+            throw Problem("对端重绑同一主题后仍保留旧拒收提示，或丢失发单原单")
+        }
+        try await mcp(a,"dev_submit",sentDraft,rejection:"taskId=\(taskID) · 对端未开启新开发单")
+        guard a.refusedOffers == [taskID], b.jobs.isEmpty else { throw Problem("重绑后的新拒收没有记在发单原单") }
         b.setIntake(.development,enabled:true,version:b.intakeVersion)
         try await mcp(a,"dev_submit",draft.fields)
+        guard a.refusedOffers.isEmpty else { throw Problem("原单重试成功后仍提示拒收") }
         draft.text = "edited before handling the receipt"
         guard !draft.acknowledge(sentDraft), draft.text == "edited before handling the receipt",
               draft.taskID != taskID else { throw Problem("开发单草稿 · 原回执清空了新草稿") }
@@ -144,9 +161,29 @@ extension InviteLoopback {
             throw Problem("开发单草稿 · 按原编号重试产生重复单")
         }
         print("PASS E2E draft retry · same order ID on both peers after refusal and old receipt")
+        print("PASS E2E refusal scope · failed refresh preserves evidence, remote rebind clears it, same ID retries")
+        func checkOverviewFilters(_ overview: RecoveryOverview, groups: Set<DevInboxItem.Filter>,
+                                  status: String?, phase: String) throws {
+            for group in DevInboxItem.Filter.allCases {
+                let expected = groups.contains(group) ? [taskID] : []
+                guard overview.visible(group).map(\.id) == expected else {
+                    throw Problem("恢复核对 · \(phase) · \(group.label) 原单编号不符")
+                }
+            }
+            guard overview.rows.map(\.id) == (groups.contains(.all) ? [taskID] : []),
+                  overview.attention == (groups.contains(.attention) ? 1 : 0),
+                  overview.sync == (groups.contains(.sync) ? 1 : 0),
+                  overview.closed == (groups.contains(.closed) ? 1 : 0),
+                  overview.rows.first?.status == status else {
+                throw Problem("恢复核对 · \(phase) · 总数、角色或同步原因不符")
+            }
+        }
         let incoming = try current(b).job
         guard incoming.incoming && incoming.state == .pending else { throw Problem("主题往返 · 原单方向或状态不符") }
         try b.decide(incoming,approve:true)
+        guard let approval = b.recoveryOverview(for:b.bindingID) else { throw Problem("恢复核对 · 接单方批准后缺少摘要") }
+        try checkOverviewFilters(approval,groups:[.all,.attention,.sync],
+                                 status:"接单方 · 待我处理 · 等待回执",phase:"批准待回执")
         try await wait("topic roundtrip approval") { ready(original) && a.jobs.first?.state == .approved }
         try await mcp(b,"dev_claim",task.merging(["repository":repository]) { old,_ in old })
         try await progress(1,"testing","核对原单")
@@ -160,15 +197,18 @@ extension InviteLoopback {
                 let version = peer.intakeVersion
                 guard peer.canRecoverReceipt, peer.recoveryOverview(for:stale) == nil,
                       let overview = peer.recoveryOverview(for:peer.bindingID),
-                      overview.attention == 0, overview.sync == 0,
-                      overview.closed == (expectOrder ? 1 : 0), overview.rows.count == overview.closed,
                       peer.intake.isEmpty, peer.intakeVersion == version else {
-                    throw Problem("恢复核对 · 绑定、接单权限或分组计数不符")
+                    throw Problem("恢复核对 · 绑定或接单权限不符")
                 }
+                let role = peer === a ? "发单方" : "接单方"
+                try checkOverviewFilters(overview,groups:expectOrder ? [.all,.closed] : [],
+                                         status:expectOrder ? "\(role) · 已关闭" : nil,
+                                         phase:expectOrder ? "\(role)恢复原单" : "切换至空主题")
                 if expectOrder {
                     guard let row = overview.rows.first, row.id == taskID,
-                          row.sequence == 2, row.questions == 2, row.answers == 2 else {
-                        throw Problem("恢复核对 · 原单编号、进度或问答数量不符")
+                          row.sequence == 2, row.questions == 2, row.answers == 2,
+                          row.reviews == 0, row.replies == 0 else {
+                        throw Problem("恢复核对 · 原单编号、进度、问答或评审数量不符")
                     }
                 }
                 for round in [question,help] {
@@ -200,6 +240,9 @@ extension InviteLoopback {
         try confirm(a,.accept)
         try await wait("topic roundtrip acceptance") { ready(original) && b.jobs.first?.accepted == true }
         try confirm(a,.close)
+        guard let closing = a.recoveryOverview(for:a.bindingID) else { throw Problem("恢复核对 · 发单方关闭后缺少摘要") }
+        try checkOverviewFilters(closing,groups:[.all,.sync,.closed],
+                                 status:"发单方 · 已关闭 · 等待回执",phase:"关闭待回执")
         try await wait("topic roundtrip close") { ready(original) && b.jobs.first?.closed == true }
         for peer in peers {
             let job = try current(peer).job
@@ -284,6 +327,7 @@ extension InviteLoopback {
         try checkOverview(expectOrder:true,staleBindings:emptyBindings)
         guard peers.map(\.jobs) == saved else { throw Problem("主题往返 · 原单恢复不符") }
         print("PASS E2E recovery overview · both peers, waiting gate, scoped search and restored order counts")
+        print("PASS E2E recovery filters · both roles, overlapping groups, pending receipts and recovered original counts")
         print("PASS E2E topic roundtrip · stale intake, empty inbox, scoped refusal, reconnect and restored order")
     }
 

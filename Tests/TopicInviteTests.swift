@@ -19,6 +19,28 @@ func testTopicInvites() throws {
     var invalid = request
     invalid.topic = try JSONDecoder().decode(Topic.self, from: Data(#"{"projectId":"a/b","conversationId":"c"}"#.utf8))
     func never(_ value: Topic) throws { fatalError("unexpected binding") }
+    // Deliver the click or the reply before the scheduled timeout handler runs.
+    let start = ContinuousClock.Instant.now
+    for delay in [60, 3600] {
+        var sender = fresh(), receiver = fresh()
+        let request = try sender.propose(topic,now:start)
+        _ = receiver.receive(request,bound:nil,available:true,now:start,bind:never)
+        let late = start.advanced(by:.seconds(delay))
+        let reply = receiver.respond(to:request.id,accept:true,bound:nil,now:late,bind:never)
+        require(reply?.text == "expired" && receiver.deadline == nil, "late approval")
+        let replay = receiver.receive(request,bound:nil,available:true,now:late,bind:never)
+        require(replay?.text == "expired" && !receiver.pending, "expired invitation replay")
+    }
+    for delay in [74, 75, 3600] {
+        var sender = fresh(), receiver = fresh()
+        let request = try sender.propose(topic,now:start)
+        _ = receiver.receive(request,bound:nil,available:true,now:start,bind:never)
+        let reply = receiver.respond(to:request.id,accept:true,bound:nil,now:start.advanced(by:.seconds(59))) { _ in }!
+        var selected: Topic?
+        _ = sender.receive(reply,bound:nil,available:true,now:start.advanced(by:.seconds(delay))) { selected = $0 }
+        require((selected == topic) == (delay < 75) && !sender.pending && sender.deadline == nil, "sender deadline")
+    }
+    print("PASS invitation deadlines · delayed acceptance, receiver timeout and replay")
     for caps in [[], ["sharedHistoryV1"], ["topicInviteV1"]] {
         var old = TopicInvites(remote: caps)
         require((try? old.propose(topic)) == nil, "old peer")
@@ -61,6 +83,25 @@ func testTopicInvites() throws {
     let no = b.respond(to: invite.id, accept: false, bound: nil, bind: never)!
     _ = deliver(&a, no)
     require(!a.pending && deliver(&b, invite)?.kind == "topic_reject", "decline")
+    require(a.status.contains("已拒绝") && no.text == "declined", "explicit decline")
+    let timed = try a.propose(topic)
+    _ = deliver(&b, timed)
+    let expired = b.expire(timed.id)!
+    require(expired.kind == "topic_reject" && expired.text == "expired" && b.status.contains("超时"), "receiver timeout")
+    require(deliver(&b, timed)?.text == expired.text && !b.pending, "replay preserves timeout")
+    require(b.respond(to: timed.id, accept: true, bound: nil, bind: never) == nil, "stale approval")
+    let wire = try JSONDecoder().decode(Packet.self, from: JSONEncoder().encode(expired))
+    _ = deliver(&a, wire)
+    require(!a.pending && a.status.contains("超时") && !a.status.contains("拒绝"), "sender sees expiry")
+    for reason in ["", "private-text"] {
+        var legacy = try a.propose(topic)
+        _ = deliver(&a, wire)
+        require(a.pending, "old timeout cannot cancel new request")
+        legacy.kind = "topic_reject"
+        legacy.text = reason
+        _ = deliver(&a, legacy)
+        require(!a.pending && a.status.contains("未接受") && !a.status.contains("private"), "unknown rejection")
+    }
     let first = try a.propose(topic), second = try b.propose(other)
     let r1 = deliver(&b, first)!, r2 = deliver(&a, second)!
     _ = deliver(&a, r1)
@@ -76,6 +117,6 @@ func testTopicInvites() throws {
     let retry = try a.propose(topic)
     _ = deliver(&b, retry)
     let failed = b.respond(to: retry.id, accept: true, bound: nil) { _ in throw Problem("db") }
-    require(failed?.kind == "topic_reject", "failed bind")
+    require(failed?.kind == "topic_reject" && failed?.text == "", "failed bind")
     print("Topic invitation checks passed")
 }

@@ -210,7 +210,11 @@ struct RuntimeInfo: Encodable, Equatable {
     private(set) var bindingID = UUID()
     // Local read-only checks can detect a rebind without seeing either
     // device's protocol identifiers, including when the list stays empty.
-    private var inboxRevision = UUID()
+    private var inboxRevision = UUID() {
+        didSet { refusedOffers.removeAll() }
+    }
+    // Evidence about the last offer only, never a live view of remote permissions.
+    @Published private(set) var refusedOffers = Set<UUID>()
     @Published private var remoteBinding: UUID?
     private func updateRemoteBinding(_ value: UUID?) {
         guard value != remoteBinding else { return }
@@ -235,7 +239,15 @@ struct RuntimeInfo: Encodable, Equatable {
 #if LOOPBACK_TEST
     var omitCodeupCapability = false
     var testTextResult: (ok: Bool, reply: String, health: String)?
+    var testConnectionTime: ContinuousClock.Instant?
+    private(set) var testPingsReceived = 0
 #endif
+    private var connectionTime: ContinuousClock.Instant {
+#if LOOPBACK_TEST
+        if let testConnectionTime { return testConnectionTime }
+#endif
+        return .now
+    }
     private var listener: NWListener?
     private var link: NWConnection?
     private var retryTarget: NWEndpoint?
@@ -368,28 +380,29 @@ struct RuntimeInfo: Encodable, Equatable {
     private var rx: UInt64 = 0
     private var pending: [UUID:(Bool, String) -> Void] = [:]
     private var seen = Set<UUID>()
-    private var lastReceived = Date()
-    private var lastPing = Date()
+    private var heartbeat = ConnectionHeartbeat()
 
     private var canNegotiate: Bool { online && !busy && waking == nil && pending.isEmpty }
 
     func invite(_ selection: Topic) throws {
         guard canNegotiate, topic == nil || topic == selection else { throw Problem("请先完成任务或解除现有绑定") }
-        let request = try invites.propose(selection)
+        let request = try invites.propose(selection, now:connectionTime)
         send(request)
-        expireInvite(request.id, after: 75)
+        expireInvite(request.id, at:invites.deadline)
     }
 
-    private func expireInvite(_ id: UUID, after seconds: Double) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak connection = link] in
-            guard let self, let connection, self.link === connection else { return }
+    private func expireInvite(_ id: UUID, at deadline: ContinuousClock.Instant?) {
+        guard let deadline else { return }
+        Task { [weak self, weak connection = link] in
+            try await Task.sleep(until:deadline, clock:.continuous)
+            guard let self, let connection, self.link === connection, self.invites.deadline == deadline else { return }
             if let reply = self.invites.expire(id) { self.send(reply) }
         }
     }
 
     func respond(to id: UUID, accept: Bool) {
         var state = invites
-        let reply = state.respond(to: id, accept: accept, bound: topic) { try applyBinding($0) }
+        let reply = state.respond(to: id, accept: accept, bound: topic, now:connectionTime) { try applyBinding($0) }
         invites = state
         if let reply { send(reply) }
     }
@@ -1014,7 +1027,6 @@ struct RuntimeInfo: Encodable, Equatable {
                 let body = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: data), using: receiver,
                                                authenticating: Data(String(self.rx).utf8))
                 let msg = try JSONDecoder().decode(Packet.self, from: body)
-                self.lastReceived = Date()
                 if !self.online {
                     guard msg.kind == "hello", msg.text == "1" else { throw Problem("握手失败") }
                     let info = RuntimeInfo(hello: msg)
@@ -1049,6 +1061,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     }
                     self.invites = TopicInvites(remote: info.capabilities)
                     self.offline = nil
+                    self.heartbeat = ConnectionHeartbeat(now:self.connectionTime)
                     self.online = true
                     self.restoreBinding(msg)
                     if self.testing, let name = ProcessInfo.processInfo.environment["TEAM_TEST_TOPIC"] {
@@ -1062,7 +1075,10 @@ struct RuntimeInfo: Encodable, Equatable {
                     }
                     self.status = self.trustedMode ? "可信设备已连接" : "已加密连接"
                     self.record("已配对")
-                } else { self.handle(msg) }
+                } else {
+                    self.heartbeat.received(at:self.connectionTime)
+                    self.handle(msg)
+                }
                 if self.link === c { self.readFrame(c) }
             }
         }
@@ -1084,10 +1100,10 @@ struct RuntimeInfo: Encodable, Equatable {
             }
         }
         guard online else { return }
-        if Date().timeIntervalSince(lastReceived) > 45 { connectionLost("对端超时，请重新连接"); return }
+        let action = heartbeat.poll(at:connectionTime)
+        if action == .timeout { connectionLost("对端超时，请重新连接"); return }
         flushSync()
-        if Date().timeIntervalSince(lastPing) > 10 {
-            lastPing = Date()
+        if action == .ping {
             send(Packet(id: UUID(), kind: "ping", text: ""))
         }
     }
@@ -1189,8 +1205,8 @@ struct RuntimeInfo: Encodable, Equatable {
             receiveDevelopment(msg)
         case "topic_invite", "topic_accept", "topic_reject":
             var state = invites
-            let reply = state.receive(msg, bound: topic, available: canNegotiate) { try applyBinding($0) }
-            if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, after: 60) }
+            let reply = state.receive(msg, bound: topic, available: canNegotiate, now:connectionTime) { try applyBinding($0) }
+            if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, at:state.deadline) }
             invites = state
             if let reply { send(reply) }
         case "history_import":
@@ -1210,7 +1226,11 @@ struct RuntimeInfo: Encodable, Equatable {
             if msg.text == trustCode && localConfirmed && remoteConfirmed { savedRemotely = true }
         case "trusted_stop":
             if listener == nil && canRetry { stop("对端已主动断开",reason:.remoteStop) }
-        case "ping": return
+        case "ping":
+#if LOOPBACK_TEST
+            testPingsReceived += 1
+#endif
+            return
         case "ok","error":
             guard let cb = pending.removeValue(forKey: id) else { return }
             if msg.kind == "ok" && msg.topic != topic { cb(false, "对端未确认主题"); return }
@@ -1436,6 +1456,7 @@ extension Peer {
             jobs = try db.jobs(in:scope)
             throw error
         }
+        if item.state != .sending && refusedOffers.contains(item.id) { refusedOffers.remove(item.id) }
         if prReminder?.task == item.id { prReminder = nil }
         // A clarification is not evidence that an interrupted session resumed.
         if old?.state != item.state || old?.progress != item.progress { needsReview.remove(item.id) }
@@ -1857,10 +1878,17 @@ extension Peer {
                                  reply: @escaping (Bool,String) -> Void) throws {
         let request = Packet(id:id,kind:offer ? "dev_offer":"dev_query",
                              text:offer ? try item.json() : item.id.uuidString,topic:topic)
+        let revision = inboxRevision
+        if offer { refusedOffers.remove(item.id) }
         // Only a fresh status check on the same trusted binding may reconcile.
         // A legacy peer might not echo the complete progress.
         let check = !offer && supportsProgress && inboundConflicts.contains(item.id) ? lifecycleBinding : nil
         pending[id] = { [weak self] ok, text in
+            if let self, offer, !ok, text == "对端未开启新开发单",
+               self.inboxRevision == revision, self.topic == topic,
+               self.jobs.contains(where: { $0.id == item.id && !$0.incoming && $0.state == .sending }) {
+                self.refusedOffers.insert(item.id)
+            }
             guard let self, ok, self.topic == topic else {
                 reply(false,"taskId=\(item.id) · \(text)")
                 return
