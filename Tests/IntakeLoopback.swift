@@ -357,9 +357,12 @@ extension InviteLoopback {
         precondition(b.jobs.map(\.id) == [orderID] && b.intakeHistory?.map(\.id) == afterClose)
         for permission in Peer.Intake.allCases { set(permission) }
         let original = b.intakeVersion
+        let oldBinding = b.bindingID
+        precondition(b.recoveryOverview(for:oldBinding)?.rows.first?.id == orderID)
         try a.bind(nil)
         try await wait("remote intake revoked") { b.lifecycleBinding == nil && b.intake.isEmpty }
         precondition(b.intakeHistory?.first?.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.remote))
+        precondition(b.recoveryOverview(for:oldBinding) == nil)
         let previous = b.intakeHistory!.map(\.id)
         try b.bind(nil)
         precondition(b.intakeHistory == nil)
@@ -376,6 +379,11 @@ extension InviteLoopback {
         try a.bind(nil)
         try b.bind(nil)
         try await bind(topic)
+        let version = b.intakeVersion
+        guard b.recoveryOverview(for:oldBinding) == nil,
+              let report = b.recoveryOverview(for:b.bindingID),
+              report.rows.map(\.id) == [orderID], report.attention == 1, report.closed == 0,
+              b.intake.isEmpty, b.intakeVersion == version else { throw Problem("恢复核对绑定或授权异常") }
         precondition(b.jobs.map(\.id) == [orderID] && b.history.contains { $0.contains("allowed review") })
         precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"beta",reason:.unbound))
         set(.review)

@@ -160,3 +160,26 @@ struct DevInboxItem: Identifiable {
         return fields
     }
 }
+
+// Local-only details for a visual check after binding. Do not export task text.
+struct RecoveryOverview {
+    struct Row: Identifiable {
+        let id: UUID
+        let sequence: Int?
+        let questions: Int
+        let answers: Int
+    }
+
+    let rows: [Row]
+    let attention, sync, closed: Int
+
+    init(_ items: [DevInboxItem]) {
+        rows = items.map { item in
+            Row(id:item.id,sequence:item.job.progress?.seq,
+                questions:item.job.questions?.count ?? 0,answers:item.job.answers?.count ?? 0)
+        }
+        attention = items.filter { $0.matches(.attention) }.count
+        sync = items.filter { $0.matches(.sync) }.count
+        closed = items.filter { $0.matches(.closed) }.count
+    }
+}
