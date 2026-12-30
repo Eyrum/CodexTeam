@@ -35,5 +35,13 @@ import Network
     discovery.receive([first], session: id, at: 135)
     discovery.receive([second], session: next, at: 135)
     precondition(events == [nil, second])
+    var failures = 0
+    discovery.finishBrowsing(session:id) { failures += 1 }
+    discovery.receive([], session:next, at:136)
+    precondition(failures == 0 && events == [nil, second, nil])
+    discovery.finishBrowsing(session:next) { failures += 1 }
+    discovery.finishBrowsing(session:next) { failures += 1 }
+    discovery.receive([second], session:next, at:137)
+    precondition(failures == 1 && events == [nil, second, nil])
     discovery.stop()
 }
