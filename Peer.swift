@@ -284,7 +284,24 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var importNote = ""
     private var localImport: (scope: String, expected: String)?
     private var remoteImport: String?
-    private var importUntil = 0.0
+    // The two-minute consent window includes time spent asleep.
+    private var importUntil: ContinuousClock.Instant?
+#if LOOPBACK_TEST
+    var testImportTime: ContinuousClock.Instant?
+#endif
+    private var importNow: ContinuousClock.Instant {
+#if LOOPBACK_TEST
+        if let testImportTime { return testImportTime }
+#endif
+        return .now
+    }
+
+    private func expireImportIfNeeded() {
+        if let importUntil, importNow >= importUntil {
+            clearImport("迁移确认已超时，请双方重新确认。")
+        }
+    }
+
     var hasRemoteImport: Bool { remoteImport != nil }
     struct ImportTarget: Equatable, Identifiable {
         let id: UUID
@@ -435,7 +452,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private func clearImport(_ note: String = "") {
         localImport = nil
         remoteImport = nil
-        importUntil = 0
+        importUntil = nil
         importNote = note
     }
 
@@ -457,9 +474,9 @@ struct RuntimeInfo: Encodable, Equatable {
             let context = Data("CodexTeam/import/1/\(scope)/\(host)".utf8) + sessionSalt
             return Data(HMAC<SHA256>.authenticationCode(for: context, using: SymmetricKey(data: key))).base64EncodedString()
         }
-        if uptime >= importUntil { clearImport() }
+        expireImportIfNeeded()
         localImport = (old, proof(host: listener == nil))
-        importUntil = uptime + 120
+        importUntil = importNow.advanced(by:.seconds(120))
         importNote = "已确认本机迁移，等待对端确认原邀请。"
         send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic, syncBinding:target.remote))
         finishImport()
@@ -1069,7 +1086,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func tick() {
-        if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
+        expireImportIfNeeded()
         if discoveryStopped, link == nil, retryTarget == nil {
             if status != discoveryFailure { status = discoveryFailure }
             return
@@ -1197,10 +1214,10 @@ struct RuntimeInfo: Encodable, Equatable {
             // Older legacyImportV1 senders omit the destination binding.
             guard importTarget != nil, msg.topic == topic, msg.text.utf8.count == 44,
                   msg.syncBinding == nil || msg.syncBinding == bindingID else { return }
-            if uptime >= importUntil { clearImport() }
+            expireImportIfNeeded()
             remoteImport = msg.text
             if localImport == nil {
-                importUntil = uptime + 120
+                importUntil = importNow.advanced(by:.seconds(120))
                 importNote = "对端请求迁移旧历史，请核对原邀请后决定。"
             }
             finishImport()
