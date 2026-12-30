@@ -548,6 +548,29 @@ class HistorySnapshotTests(unittest.TestCase):
             snapshot.restore(self.copy, target)
         self.assertFalse(target.exists())
 
+    def test_ambiguous_manifest_rejected_before_restore(self):
+        saved = snapshot.backup(self.source, self.copy)
+        manifest = self.copy / snapshot.MANIFEST
+        valid = json.dumps(saved)
+        for raw in (
+            '{"format":2,' + valid[1:],
+            valid.replace('"counts": {', '"counts": {"development": 99,'),
+            json.dumps(dict(saved, format=True)),
+            json.dumps(dict(saved, schema=1.0)),
+            json.dumps(dict(saved, counts=dict(saved["counts"], development=True))),
+            json.dumps(dict(saved, counts=dict(saved["counts"], development=1.0))),
+            "[" * 1500 + "]" * 1500,
+        ):
+            manifest.write_text(raw)
+            with self.subTest(prefix=raw[:40]):
+                with self.assertRaisesRegex(ValueError, "备份清单"):
+                    snapshot.verify(self.copy)
+                with self.assertRaisesRegex(ValueError, "备份清单"):
+                    snapshot.restore(self.copy, self.destination)
+                self.assertFalse(self.destination.exists())
+        manifest.write_text(json.dumps(saved, indent=2, sort_keys=True))
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+
     def test_altered_manifest_database_and_sidecars_rejected(self):
         saved = snapshot.backup(self.source, self.copy)
         for suffix in ("-shm", "-wal", "-journal"):
