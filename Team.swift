@@ -288,6 +288,76 @@ struct TeamMenu: View {
     }
 }
 
+private struct PendingReceiptsButton: View {
+    @ObservedObject var peer: Peer
+    let binding: UUID
+    let topic: Topic
+    @Binding var waiting: Bool
+    @Binding var tip: String
+    @State private var showing = false
+    @State private var receipts = [HistoryStore.PendingReceipt]()
+    @State private var error = ""
+
+    private func refresh() {
+        receipts = []
+        error = ""
+        do { receipts = try peer.pendingReceipts(for:binding) }
+        catch { self.error = "无法读取未确认回执，请核对当前绑定和历史库。" }
+    }
+
+    private func recover(_ item: HistoryStore.PendingReceipt) {
+        guard binding == peer.bindingID, peer.topic == topic, !peer.waitingForTopic,
+              !peer.invites.pending, !waiting else { return }
+        showing = false
+        waiting = true
+        tip = ""
+        peer.submit(Packet(id:UUID(),kind:"recover",text:"",topic:topic,parentTaskId:item.id)) { ok, text in
+            waiting = false
+            guard peer.bindingID == binding else { return }
+            tip = ok ? "已取回原回执" : text
+        }
+    }
+
+    var body: some View {
+        Button("未确认…") { refresh(); showing = true }
+            .popover(isPresented:$showing) {
+                VStack(alignment:.leading,spacing:10) {
+                    HStack {
+                        Text("本机未确认回执").font(.headline)
+                        Spacer()
+                        Button("刷新列表") { refresh() }
+                        Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
+                    }
+                    if binding != peer.bindingID || peer.topic != topic {
+                        Text("绑定已变化，请重新打开列表。")
+                    } else if !error.isEmpty {
+                        Text(error)
+                    } else if receipts.isEmpty {
+                        Text("当前主题没有未确认的请求。")
+                    } else {
+                        Text(verbatim:topic.projectId + " / " + topic.conversationId + " · 共 \(receipts.count) 条")
+                        Text("列表只读本机。点「取回」只向对端查询该条已保存的结果，不会重新执行。")
+                            .font(.callout).fixedSize(horizontal:false,vertical:true)
+                        if peer.waitingForTopic { Text("请等待双方绑定同一主题。") }
+                        ScrollView {
+                            LazyVStack(spacing:8) {
+                                ForEach(receipts) { item in
+                                    HStack {
+                                        Text(item.kind == "review" ? "评审" : item.kind == "ask" ? "提问" : "委派")
+                                        Text(verbatim:item.id).font(.caption.monospaced()).textSelection(.enabled)
+                                        Spacer()
+                                        Button("取回") { recover(item) }
+                                            .disabled(waiting || peer.invites.pending || peer.waitingForTopic)
+                                    }
+                                }
+                            }
+                        }.frame(height:min(260,CGFloat(receipts.count) * 36))
+                    }
+                }.padding(18).frame(width:460).fixedSize(horizontal:false,vertical:true)
+            }
+    }
+}
+
 struct Dashboard: View {
     @ObservedObject var peer: Peer
     var additional: [Peer] = []
@@ -454,6 +524,8 @@ struct Dashboard: View {
                 }
                 if !memberSettings {
                     HStack {
+                        PendingReceiptsButton(peer:peer,binding:peer.bindingID,topic:topic,waiting:$waiting,tip:$tip)
+                            .id(peer.bindingID)
                         TextField("关联任务 ID（可选）", text: $parent)
                         Button("取回回执") {
                             waiting = true
