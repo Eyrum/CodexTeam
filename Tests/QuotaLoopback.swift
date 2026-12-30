@@ -82,8 +82,10 @@ extension InviteLoopback {
         precondition(c.intakeHistory?.isEmpty == true)
         precondition(c.remaining == 8 && a.remaining == 1 && a.intake.isEmpty)
         a.setIntake(.text,enabled:true,version:a.intakeVersion)
+        func charges(_ peer: Peer) -> [ModelQuota.Charge] { peer.projectBudget!.usage.charges }
         let beforeCharge = a.projectBudget!
         try await send(b,"ask",contains:"simulated")
+        precondition(a.quotaRestriction == .project && c.quotaRestriction == nil)
         precondition(a.remaining == 0 && a.sessionRemaining == 7 && c.remaining == 7 && b.remaining == 8)
         precondition((try? a.setProjectLimit(8,for:beforeCharge)) == nil)
         let refused = UUID()
@@ -103,13 +105,17 @@ extension InviteLoopback {
         let denied = try? await a.draftHelp(job:job,binding:binding) { _ in fatalError("draft exceeded quota") }
         let reserved = try a.usedHelpDraft(job:job,binding:binding)
         precondition(denied == nil && !reserved && shared.remaining == 7)
+        precondition(charges(a).map(\.action) == [.ask] && charges(c).isEmpty)
         try a.setProjectLimit(2,for:a.projectBudget!)
         _ = try await a.draftHelp(job:job,binding:binding) { _ in "local" }
         precondition(a.remaining == 0 && a.projectBudget?.usage.used == 2 && shared.remaining == 6)
         try a.setProjectLimit(0,for:a.projectBudget!)
+        precondition(a.quotaRestriction == .paused && a.intake.contains(.text))
         try a.setProjectLimit(3,for:a.projectBudget!)
+        precondition(a.quotaRestriction == nil && a.intake.contains(.text))
         let duplicate = try? await a.draftHelp(job:job,binding:binding) { _ in fatalError("draft repeated") }
         precondition(duplicate == nil && a.remaining == 1 && shared.remaining == 6)
+        precondition(charges(a).map(\.action) == [.ask,.draft])
         try a.resolveHelp(job:job,binding:binding,advice:nil)
         try await settle()
 
@@ -118,9 +124,18 @@ extension InviteLoopback {
         try c.setProjectLimit(1,for:c.projectBudget!)
         precondition(c.intakeHistory?.map(\.change) == [.limit(from:8,to:1)])
         precondition(a.intakeHistory?.first?.change == .limit(from:0,to:3))
+        let beforeOtherDraft = a.projectBudget!
+        let previousChanges = a.intakeHistory!.map(\.id)
         let secondJob = try await requestHelp(c,d)
         _ = try await c.draftHelp(job:secondJob,binding:c.lifecycleBinding!) { _ in "local" }
         precondition(c.remaining == 0 && c.projectBudget?.usage.used == 1 && a.sessionRemaining == 5)
+        precondition(beforeOtherDraft.usage == a.projectBudget?.usage && beforeOtherDraft.sessionRemaining == 6)
+        precondition((try? a.setProjectLimit(8,for:beforeOtherDraft)) == nil)
+        precondition(a.intakeHistory!.map(\.id) == previousChanges && a.remaining == 1)
+        try a.setProjectLimit(0,for:beforeOtherDraft)
+        precondition(a.remaining == 0)
+        try a.setProjectLimit(3,for:a.projectBudget!)
+        precondition(a.remaining == 1 && shared.remaining == 5)
         let stale = a.projectBudget!
         try await bind(a,b,second)
         precondition(a.remaining == 1 && a.intake.isEmpty && (try? a.setProjectLimit(8,for:stale)) == nil)
@@ -128,10 +143,14 @@ extension InviteLoopback {
         a.testTextResult = (false,"fixture failure","fixture")
         try await send(b,"delegate",ok:false,contains:"fixture failure")
         precondition(a.remaining == 0 && a.projectBudget?.usage.used == 3 && shared.remaining == 4)
+        let debits = charges(a)
+        precondition(debits.map(\.action) == [.ask,.draft,.delegate])
+        precondition(debits.map(\.topic) == ["first","first","next"])
+        precondition(charges(c).map(\.action) == [.draft])
         let previous = a.projectBudget!
         b.stop()
         a.stop()
-        precondition(a.intakeHistory == nil)
+        precondition(a.intakeHistory == nil && a.projectBudget == nil)
         try await connect(a,b,second)
         precondition(a.intakeHistory?.first?.change == .closed([.text],topic:"next",reason:.stopped))
         let changes = a.intakeHistory!.map(\.id)
@@ -141,6 +160,7 @@ extension InviteLoopback {
         try await bind(a,b,first)
         precondition(a.intakeHistory?.map(\.id) == changes)
         precondition(a.remaining == 0 && a.projectBudget?.usage.used == 3)
+        precondition(charges(a) == debits)
         let oldDevice = a.projectBudget!
         try await b.revokeTrust(confirming:b.removalConfirmation)
         try await a.revokeTrust(confirming:a.removalConfirmation)
@@ -157,6 +177,12 @@ extension InviteLoopback {
         for _ in 0..<4 { try await send(b,"ask",contains:"simulated") }
         try await send(b,"ask",ok:false,contains:"本次启动")
         precondition(a.remaining == 0 && c.remaining == 0 && shared.remaining == 0 && b.remaining == 8)
+        precondition(a.quotaRestriction == .session && c.quotaRestriction == .session)
+        try c.setProjectLimit(0,for:c.projectBudget!)
+        precondition(c.quotaRestriction == .session && b.quotaRestriction == nil)
+        precondition(charges(a).map(\.action) == [.ask,.ask,.ask,.ask])
+        precondition(Set(charges(a).map(\.id)).isDisjoint(with:debits.map(\.id)))
+        print("PASS quota detail · action, topic, cache, failure, draft, rebind and device isolation")
         // Returning to an ordinary invitation never creates a second app budget.
         b.stop()
         a.stop()
@@ -165,7 +191,7 @@ extension InviteLoopback {
         try await wait("quota invitation") { !a.invitation.isEmpty }
         try b.join(a.invitation)
         try await wait("quota invitation ready") { a.online && b.online }
-        precondition(a.projectBudget == nil && a.remaining == 0 && a.topic == nil)
+        precondition(a.projectBudget == nil && a.remaining == 0 && a.topic == nil && a.quotaRestriction == .session)
         a.setIntake(.text,enabled:true,version:a.intakeVersion)
         try await send(b,"ask",ok:false,contains:"本次启动")
         // A regular invitation binds locally and never negotiates trusted sync.

@@ -92,12 +92,14 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published var busy = false
     private let quota: ModelQuota
     private var quotaChanges: AnyCancellable?
+    var quotaRestriction: ModelQuota.Restriction? { quota.restriction(for:quotaProject) }
     private var quotaProject: ModelQuota.Project? {
         guard online, trustedMode, let topic else { return nil }
         return ModelQuota.Project(device:deviceID,projectId:topic.projectId)
     }
     var sessionRemaining: Int { quota.remaining }
     var remaining: Int { quota.available(quotaProject) }
+    var hasDiscardedIntakeEntries: Bool { quota.hasDiscardedIntakeEntries }
     var intakeHistory: [IntakeHistory.Entry]? {
         guard let project = quotaProject else { return nil }
         return quota.changes(for:project)
@@ -106,18 +108,25 @@ struct RuntimeInfo: Encodable, Equatable {
     struct ProjectBudget: Equatable {
         let version: UUID
         let usage: ModelQuota.Usage
+        let sessionRemaining: Int
     }
 
     var projectBudget: ProjectBudget? {
         guard let project = quotaProject else { return nil }
-        return ProjectBudget(version:intakeVersion,usage:quota.current(project))
+        return ProjectBudget(version:intakeVersion,usage:quota.current(project),sessionRemaining:sessionRemaining)
     }
 
     func setProjectLimit(_ value: Int, for budget: ProjectBudget) throws {
-        guard let project = quotaProject, budget == projectBudget, !invites.pending else {
+        guard let project = quotaProject, budget.version == intakeVersion,
+              budget.usage == quota.current(project), !invites.pending else {
             throw Problem("连接、主题或用量已变化，请重新核对")
         }
         guard value != budget.usage.limit else { return }
+        // A debit on another connection changes the shared balance without
+        // changing this project's usage. Still allow the owner to lower its cap.
+        if value > budget.usage.limit && budget.sessionRemaining != sessionRemaining {
+            throw Problem("其他连接已使用接单次数，请核对本次启动剩余次数后重新选择上限")
+        }
         try quota.setLimit(value,for:project)
         intakeVersion = UUID()
     }
@@ -1151,7 +1160,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     send(Packet(id: id, kind: "ok", text: "评审已发布", topic: topic))
                     return
                 }
-                try quota.consume(quotaProject,reserve:reserveEvent)
+                try quota.consume(quotaProject,topic:topic,action:msg.kind == "ask" ? .ask : .delegate,reserve:reserveEvent)
                 busy = true
                 record("接单 · \(msg.kind) · \(msg.text)")
                 send(Packet(id: id, kind: "accepted", text: "", topic: topic))
@@ -1371,7 +1380,7 @@ extension Peer {
         try validateDecision(item,binding:binding)
         guard supportsHelp, let request = item.helpToReview, let db, let scope else { throw Problem("当前无法处理求助") }
         guard !checking, !busy, waking == nil else { throw Problem("本机正在处理其他任务") }
-        try quota.consume(quotaProject) { try db.reserveHelpDraft(item,in:scope) }
+        try quota.consume(quotaProject,topic:topic,action:.draft) { try db.reserveHelpDraft(item,in:scope) }
         busy = true
         defer { busy = false }
         let text = try await generate(request.text)

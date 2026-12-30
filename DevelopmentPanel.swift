@@ -777,9 +777,13 @@ private struct HelpReview: View {
                     }
                 }.disabled(stale || working || attempted || !advice.isEmpty || peer.remaining <= 0 ||
                            peer.busy || peer.checking || peer.waking != nil || peer.invites.pending)
-                if working { ProgressView().controlSize(.small) }
-                Text(peer.remaining > 0 ? "此成员在本项目可用 \(peer.remaining) 次" : "当前无可用次数，请手写建议或拒绝")
-                    .font(.caption).foregroundStyle(.secondary)
+                if working {
+                    ProgressView().controlSize(.small)
+                } else if !stale && !attempted && advice.isEmpty {
+                    Text(peer.quotaRestriction.map { $0.rawValue + "，可手写建议或拒绝" }
+                         ?? "此成员在本项目可用 \(peer.remaining) 次")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             TextField("填写可共享的单行技术建议",text:$advice,axis:.vertical)
                 .lineLimit(2...5).textFieldStyle(.roundedBorder).disabled(working || stale)

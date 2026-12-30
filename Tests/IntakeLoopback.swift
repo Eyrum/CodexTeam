@@ -383,6 +383,26 @@ extension InviteLoopback {
         try await wait("same topic rebound") { b.lifecycleBinding != nil }
         precondition(b.intakeHistory?.first?.change == .closed([.review],topic:"alpha",reason:.rebound))
         set(.development)
+        let audit = b.intakeHistory!
+        func filtered(_ filter: IntakeHistory.Filter, _ topic: String?) -> [IntakeHistory.Entry] {
+            audit.filter { filter.matches($0.change,topic:topic) }
+        }
+        precondition(filtered(.all,nil).map(\.id) == audit.map(\.id))
+        precondition(filtered(.permission(.development),"beta").map(\.change) == [
+            .closed([.development],topic:"beta",reason:.unbound), .enabled(.development,topic:"beta")
+        ])
+        precondition(filtered(.permission(.review),"beta").isEmpty)
+        precondition(filtered(.permission(.review),"alpha").first?.change == .closed([.review],topic:"alpha",reason:.rebound))
+        for permission in Peer.Intake.allCases {
+            let rows = filtered(.permission(permission),"alpha")
+            precondition(rows.filter { $0.change == .closed(Peer.Intake.allCases,topic:"alpha",reason:.remote) }.count == 1)
+        }
+        let limit = IntakeHistory.Change.limit(from:8,to:0)
+        precondition(IntakeHistory.Filter.all.matches(limit,topic:"alpha"))
+        precondition(IntakeHistory.Filter.limits.matches(limit,topic:"beta"))
+        precondition(!IntakeHistory.Filter.permission(.text).matches(limit,topic:nil))
+        precondition(filtered(.limits,nil).isEmpty && b.intakeHistory!.map(\.id) == audit.map(\.id))
+        print("PASS intake audit · topic, individual switches, grouped closure and project limits")
         let oldDevice = b.intakeVersion
         try await b.revokeTrust(confirming:b.removalConfirmation)
         precondition(b.intakeHistory == nil && b.intake.isEmpty && !b.online)
@@ -410,8 +430,18 @@ extension InviteLoopback {
             throw Problem("更换设备后接单授权或单据隔离失败")
         }
         let count = IntakeHistory.capacity
+        let history = ModelQuota()
+        let firstProject = ModelQuota.Project(device:"one", projectId:"release")
+        let other = ModelQuota.Project(device:"two", projectId:"release")
+        history.record(.enabled(.text,topic:"alpha"),for:firstProject)
+        for _ in 1..<count { history.record(.enabled(.review,topic:"beta"),for:other) }
+        precondition(!history.hasDiscardedIntakeEntries && history.changes(for:firstProject).count == 1)
+        history.record(.closed([.review],topic:"beta",reason:.manual),for:other)
+        precondition(history.hasDiscardedIntakeEntries && history.changes(for:firstProject).isEmpty)
+        precondition(history.changes(for:other).count == count && !ModelQuota().hasDiscardedIntakeEntries)
         for i in 0...count { set(.review, i.isMultiple(of:2)) }
-        precondition(b.intakeHistory?.count == count &&
+        precondition(b.hasDiscardedIntakeEntries && !a.hasDiscardedIntakeEntries &&
+                     b.intakeHistory?.count == count &&
                      b.intakeHistory?.first?.change == .enabled(.review,topic:"alpha") &&
                      b.intakeHistory?.last?.change == .closed([.review],topic:"alpha",reason:.manual))
         print("PASS intake history · close all, scoped visibility, reasons, revocation, local only and bounded")

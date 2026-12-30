@@ -103,9 +103,15 @@ struct IntakeHistoryButton: View {
     @ObservedObject var peer: Peer
     let binding: UUID
     @State private var showing = false
+    @State private var filter = IntakeHistory.Filter.all
+    @State private var currentOnly = false
 
     var body: some View {
-        Button("授权记录") { showing = true }
+        Button("授权记录") {
+            filter = .all
+            currentOnly = false
+            showing = true
+        }
             .popover(isPresented:$showing) {
                 if binding == peer.bindingID, let topic = peer.topic, let entries = peer.intakeHistory {
                     VStack(alignment:.leading,spacing:12) {
@@ -113,6 +119,24 @@ struct IntakeHistoryButton: View {
                             Text("成员 \(peer.member) · \(topic.projectId)").font(.headline)
                             Spacer()
                             Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
+                        }
+                        if let usage = peer.projectBudget?.usage, !usage.charges.isEmpty {
+                            DisclosureGroup("本次启动 · 此成员在本项目已用 \(usage.used) 次") {
+                                ScrollView {
+                                    VStack(alignment:.leading,spacing:6) {
+                                        ForEach(usage.charges.reversed()) { charge in
+                                            HStack(alignment:.firstTextBaseline) {
+                                                Text(charge.date.formatted(date:.omitted,time:.standard))
+                                                    .monospacedDigit().foregroundStyle(.secondary)
+                                                Text(verbatim:"\(charge.action.rawValue) · \(charge.topic)")
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }.frame(height:min(120,CGFloat(usage.used) * 32))
+                                Text("每条扣 1 次，启动后失败也计入。仅本机可见。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.font(.callout)
                         }
                         if peer.member == 1 {
                             let version = peer.intakeVersion
@@ -126,22 +150,48 @@ struct IntakeHistoryButton: View {
                             }
                         }
                         Divider()
-                        if entries.isEmpty {
-                            Text("此设备在本项目暂无授权变更记录。").foregroundStyle(.secondary)
-                        } else {
-                            ScrollView {
-                                LazyVStack(alignment:.leading,spacing:10) {
-                                    ForEach(entries) { entry in
-                                        VStack(alignment:.leading,spacing:3) {
-                                            Text(entry.date.formatted(date:.abbreviated,time:.standard))
-                                                .font(.caption).foregroundStyle(.secondary)
-                                            Text(entry.change.summary)
-                                        }
-                                    }
-                                }.frame(maxWidth:.infinity,alignment:.leading)
-                            }.frame(height:min(260,CGFloat(entries.count) * 72))
+                        if peer.hasDiscardedIntakeEntries {
+                            Label("本机已移除较早的授权记录。此项目的记录可能不完整。", systemImage:"exclamationmark.triangle")
+                                .font(.callout).fixedSize(horizontal:false,vertical:true)
                         }
-                        Text("仅保留本机本次运行最近 \(IntakeHistory.capacity) 条变更。这里显示此可信设备在本项目的所有主题，最新在前。")
+                        if entries.isEmpty {
+                            Text("当前保留的记录中没有此设备在本项目的授权变更。").foregroundStyle(.secondary)
+                        } else {
+                            let visible = entries.filter {
+                                filter.matches($0.change,topic:currentOnly ? topic.conversationId : nil)
+                            }
+                            if peer.member == 1 {
+                                Picker("变更类型",selection:$filter) {
+                                    Text("全部").tag(IntakeHistory.Filter.all)
+                                    ForEach(Peer.Intake.allCases,id:\.self) { item in
+                                        Text(item.rawValue).tag(IntakeHistory.Filter.permission(item))
+                                    }
+                                    Text("项目上限").tag(IntakeHistory.Filter.limits)
+                                }.labelsHidden().pickerStyle(.segmented)
+                                HStack {
+                                    Toggle("仅当前主题（含项目级调整）",isOn:$currentOnly)
+                                        .disabled(filter == .limits)
+                                    Spacer()
+                                    Text("\(visible.count) / \(entries.count) 条").monospacedDigit()
+                                }
+                            }
+                            if visible.isEmpty {
+                                Text("保留的记录中没有符合筛选条件的变更。").foregroundStyle(.secondary)
+                            } else {
+                                ScrollView {
+                                    LazyVStack(alignment:.leading,spacing:10) {
+                                        ForEach(visible) { entry in
+                                            VStack(alignment:.leading,spacing:3) {
+                                                Text(entry.date.formatted(date:.abbreviated,time:.standard))
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                                Text(entry.change.summary)
+                                            }
+                                        }
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }.frame(height:min(260,CGFloat(visible.count) * 72))
+                            }
+                        }
+                        Text("仅保留本机本次运行最近 \(IntakeHistory.capacity) 条变更。仅显示此可信设备在本项目的记录，最新在前。")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(18).frame(width:430).fixedSize(horizontal:false,vertical:true)
                 }
@@ -167,6 +217,9 @@ struct TeamMenu: View {
                 Text(peer.topic.map { "允许接收 · \($0.projectId) / \($0.conversationId)" } ?? "允许接收 · 未绑定主题")
             }
             IntakeControls(peer:peer)
+            if let restriction = peer.quotaRestriction {
+                Text(restriction.rawValue + " · 暂停新文本处理")
+            }
             let version = peer.intakeVersion
             Button("关闭全部接单") { peer.closeIntake(version:version) }.disabled(peer.intake.isEmpty)
             Divider()
@@ -328,8 +381,12 @@ struct Dashboard: View {
                         )) {
                             ForEach(0...ModelQuota.maximum,id:\.self) { value in Text("\(value) 次").tag(value) }
                         }.pickerStyle(.menu).fixedSize().disabled(peer.invites.pending)
-                        Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
-                            .font(.callout).foregroundStyle(.secondary)
+                        VStack(alignment:.leading,spacing:2) {
+                            Text("已用 \(budget.usage.used) 次 · 当前可用 \(peer.remaining) 次")
+                            if memberSettings, let restriction = peer.quotaRestriction {
+                                Text(restriction.rawValue).font(.caption)
+                            }
+                        }.font(.callout).foregroundStyle(.secondary)
                         Spacer()
                         IntakeHistoryButton(peer:peer,binding:peer.bindingID).id(peer.bindingID)
                     }
@@ -481,6 +538,11 @@ struct Dashboard: View {
                 HStack(spacing:16) {
                     Text("允许接收").font(.callout.weight(.medium))
                     IntakeControls(peer:peer).toggleStyle(.switch)
+                }
+                if let restriction = peer.quotaRestriction {
+                    Label(restriction.rawValue + "。暂停处理新文本和起草建议，取回旧回执仍需对应授权。",
+                          systemImage:"info.circle")
+                        .font(.callout).fixedSize(horizontal:false,vertical:true)
                 }
                 Text(peer.topic == nil
                      ? "未绑定时仅可接收文本任务，会调用本机 Codex。绑定主题后需重新开启。"
