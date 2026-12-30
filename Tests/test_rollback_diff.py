@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import history_snapshot as snapshot
 import rollback_diff
@@ -136,11 +137,18 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertIn("共享事件新增 1 条 · 缺少 1 条", self.report(self.save("moved"), 1))
 
     def test_duplicate_event_or_invalid_flag_blocks_comparison(self):
-        self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',2)")
-        self.report(self.save("bad-flag"), 2)
-        self.db.execute("UPDATE e SET p=0")
-        self.db.execute("INSERT INTO e SELECT * FROM e")
-        self.report(self.save("duplicate"), 2)
+        # Reproduce old snapshots with valid checksums and invalid receipts.
+        with patch.object(snapshot, "check_event_receipts"):
+            self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',2)")
+            invalid = self.save("bad-flag")
+            self.db.execute("UPDATE e SET p=0")
+            self.db.execute("INSERT INTO e SELECT * FROM e")
+            duplicate = self.save("duplicate")
+        for path in (invalid, duplicate):
+            self.report(path, 2)
+            with self.assertRaisesRegex(ValueError, "共享事件"):
+                snapshot.restore(path, self.root / "restore")
+            self.assertFalse((self.root / "restore").exists())
 
     def test_unconfirmed_events_require_review_even_without_job_changes(self):
         self.db.execute("INSERT INTO e VALUES('private-scope','private-event','private-content',1)")

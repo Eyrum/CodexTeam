@@ -44,6 +44,30 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
 
+    def test_event_receipt_storage(self):
+        for column, value in (("p", None), ("p", 2), ("p", -1), ("p", "1"), ("p", 0.0),
+                              ("s", None), ("s", "a\0b"), ("i", ""), ("i", "a\0b"),
+                              ("j", b"private"), ("j", "")):
+            with self.subTest(column=column, value=value):
+                self.db.execute(f"UPDATE e SET {column}=?", (value,))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "共享事件") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
+                self.db.execute("UPDATE e SET s='scope',i='review',j='private',p=1")
+
+    def test_receipt_identity_includes_scope(self):
+        self.db.execute("INSERT INTO e VALUES('other','review','private',0)")
+        self.db.commit()
+        result = snapshot.backup(self.source, self.copy)
+        self.assertEqual(result["counts"]["unconfirmed"], 1)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), result)
+        self.db.execute("INSERT INTO e VALUES('scope','review','private',0)")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "共享事件编号重复"):
+            snapshot.backup(self.source, self.root / "duplicate")
+
     def test_remembered_topic_restore(self):
         device = base64.b64encode(bytes(32)).decode()
         raw = json.dumps(dict(projectId="𠀀²Ⅲ._-", conversationId="A" * 64))
