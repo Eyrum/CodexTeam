@@ -88,8 +88,8 @@ struct ProjectWake: Sendable {
         guard try Self.git(root,["branch","--show-current"],failure:"无法读取当前分支。") == "main" else {
             throw Problem("请先保存本地工作，再选择位于 main 分支的仓库。")
         }
-        guard try Self.git(root,["status","--porcelain","--untracked-files=normal"],failure:"无法读取工作区状态。").isEmpty else {
-            throw Problem("存在未提交的改动或未跟踪文件。请先用 git status --short 检查并保留现有工作。")
+        guard try Self.git(root,["status","--porcelain","--untracked-files=normal","--ignore-submodules=none"],failure:"无法读取工作区状态。").isEmpty else {
+            throw Problem("仓库或子模块存在未提交的改动或未跟踪文件。请先用 git status --short --untracked-files=normal --ignore-submodules=none 检查并保留现有工作。")
         }
         self.directory = root
         self.origin = origin
