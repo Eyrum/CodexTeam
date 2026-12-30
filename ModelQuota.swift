@@ -47,6 +47,8 @@ import Foundation
         history.append(change,for:project)
     }
 
+    var hasDiscardedIntakeEntries: Bool { history.hasDiscardedEntries }
+
     func changes(for project: Project) -> [IntakeHistory.Entry] {
         history.recent(for:project)
     }

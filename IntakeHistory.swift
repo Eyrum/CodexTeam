@@ -41,10 +41,14 @@ struct IntakeHistory {
         let change: Change
     }
 
+    private(set) var hasDiscardedEntries = false
     private var entries: [(project: ModelQuota.Project, entry: Entry)] = []
 
     mutating func append(_ change: Change, for project: ModelQuota.Project) {
-        if entries.count == Self.capacity { entries.removeFirst() }
+        if entries.count == Self.capacity {
+            entries.removeFirst()
+            hasDiscardedEntries = true
+        }
         entries.append((project, Entry(change:change)))
     }
 

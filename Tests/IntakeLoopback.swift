@@ -410,8 +410,18 @@ extension InviteLoopback {
             throw Problem("更换设备后接单授权或单据隔离失败")
         }
         let count = IntakeHistory.capacity
+        let history = ModelQuota()
+        let firstProject = ModelQuota.Project(device:"one", projectId:"release")
+        let other = ModelQuota.Project(device:"two", projectId:"release")
+        history.record(.enabled(.text,topic:"alpha"),for:firstProject)
+        for _ in 1..<count { history.record(.enabled(.review,topic:"beta"),for:other) }
+        precondition(!history.hasDiscardedIntakeEntries && history.changes(for:firstProject).count == 1)
+        history.record(.closed([.review],topic:"beta",reason:.manual),for:other)
+        precondition(history.hasDiscardedIntakeEntries && history.changes(for:firstProject).isEmpty)
+        precondition(history.changes(for:other).count == count && !ModelQuota().hasDiscardedIntakeEntries)
         for i in 0...count { set(.review, i.isMultiple(of:2)) }
-        precondition(b.intakeHistory?.count == count &&
+        precondition(b.hasDiscardedIntakeEntries && !a.hasDiscardedIntakeEntries &&
+                     b.intakeHistory?.count == count &&
                      b.intakeHistory?.first?.change == .enabled(.review,topic:"alpha") &&
                      b.intakeHistory?.last?.change == .closed([.review],topic:"alpha",reason:.manual))
         print("PASS intake history · close all, scoped visibility, reasons, revocation, local only and bounded")

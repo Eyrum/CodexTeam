@@ -126,8 +126,12 @@ struct IntakeHistoryButton: View {
                             }
                         }
                         Divider()
+                        if peer.hasDiscardedIntakeEntries {
+                            Label("本机已移除较早的授权记录。此项目的记录可能不完整。", systemImage:"exclamationmark.triangle")
+                                .font(.callout).fixedSize(horizontal:false,vertical:true)
+                        }
                         if entries.isEmpty {
-                            Text("此设备在本项目暂无授权变更记录。").foregroundStyle(.secondary)
+                            Text("当前保留的记录中没有此设备在本项目的授权变更。").foregroundStyle(.secondary)
                         } else {
                             ScrollView {
                                 LazyVStack(alignment:.leading,spacing:10) {
