@@ -565,10 +565,10 @@ def verify(directory, *, expected_sha256=None):
         raise ValueError("备份清单版本和计数必须为整数")
     if metadata.get("sha256") != digest(data):
         raise ValueError("历史库与备份清单的 SHA-256 不一致")
-    if metadata != describe(data):
-        raise ValueError("备份清单与历史库不一致")
     if expected_sha256 is not None and metadata["sha256"] != expected_sha256.lower():
         raise ValueError("备份与另存的 SHA-256 不一致，请核对回退版本和目录")
+    if metadata != describe(data):
+        raise ValueError("备份清单与历史库不一致")
     return metadata
 
 
@@ -617,6 +617,13 @@ def restore(directory, destination, *, expected_sha256=None):
     return metadata
 
 
+class ExpectedDigest(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error("--expect-sha256 只能指定一次，请核对回退版本")
+        setattr(namespace, self.dest, values)
+
+
 def main(args=None):
     parser = argparse.ArgumentParser(description="本机历史库备份与恢复演练。请先退出应用，副本含明文。")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -629,7 +636,7 @@ def main(args=None):
     stage.add_argument("directory", type=Path)
     stage.add_argument("destination", type=Path)
     for command in (check, stage):
-        command.add_argument("--expect-sha256", metavar="HEX", help="核对备份时另行保存的 64 位 SHA-256")
+        command.add_argument("--expect-sha256", action=ExpectedDigest, metavar="HEX", help="核对备份时另行保存的 64 位 SHA-256")
     options = parser.parse_args(args)
     try:
         if options.action == "create":
