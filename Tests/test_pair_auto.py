@@ -72,6 +72,49 @@ class PairAutoTests(unittest.TestCase):
         with self.assertRaises(auto.Failed):
             auto.save_remote(self.folder, payload)
 
+    def test_local_receipt_rejected_before_saving_remote(self):
+        local = self.folder / "private-A.json"
+        payload = json.dumps(self.a).encode()
+        reply = json.dumps(self.b).encode()
+        with tempfile.TemporaryDirectory() as outside:
+            original = Path(outside) / "source"
+            original.write_bytes(payload)
+            local.symlink_to(original)
+            for kind in ("link", "oversized", "empty", "directory"):
+                if kind == "oversized":
+                    local.write_bytes(payload.ljust(auto.LIMIT + 1))
+                elif kind == "empty":
+                    local.touch()
+                elif kind == "directory":
+                    local.mkdir()
+                with self.subTest(kind=kind), self.assertRaisesRegex(auto.Failed, "本机回执") as caught:
+                    auto.save_remote(self.folder, reply)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(list(self.folder.iterdir()), [local])
+                if kind != "directory":
+                    local.unlink()
+            self.assertEqual(original.read_bytes(), payload)
+
+    def test_local_receipt_fifo_does_not_wait_for_writer(self):
+        fifo = self.folder / "private-fifo"
+        os.mkfifo(fifo)
+        probe = ("from Tests import run_pair_auto as auto; from pathlib import Path; import sys\n"
+                 "try: auto.local_receipt(Path(sys.argv[1]), auto.LIMIT)\n"
+                 "except auto.Failed: sys.exit(0)\n"
+                 "sys.exit(1)")
+        result = subprocess.run([sys.executable, "-B", "-c", probe, str(fifo)], timeout=5,
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_local_receipt_replacement_during_read(self):
+        path = self.folder / "receipt"
+        path.write_bytes(b"1234")
+        self.assertEqual(auto.local_receipt(path, 4), b"1234")
+        other = self.folder / "other"
+        other.write_bytes(b"5678")
+        with patch.object(Path, "lstat", return_value=other.stat()), self.assertRaises(auto.Failed):
+            auto.local_receipt(path, 4)
+
     def test_output_limit_error_and_timeout(self):
         async def run():
             async def child(code):
