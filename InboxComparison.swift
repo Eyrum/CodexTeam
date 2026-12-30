@@ -294,11 +294,19 @@ struct InboxBatchComparison: Sendable {
             throw Problem("请选择 2–4 组，每组 A、B 各一份，最多检查 16 份清单")
         }
         var groups: [String:[InboxRecord]] = [:]
+        var invalid = [String]()
         for (index,file) in files.enumerated() {
             let record: InboxRecord
             do { record = try InboxRecord.loadSelection(file) }
-            catch { throw Problem("第 \(index+1) 份清单无法读取或格式无效，请检查原始文件") }
+            catch {
+                invalid.append(String(index + 1))
+                continue
+            }
             groups[record.round,default:[]].append(record)
+        }
+        guard invalid.isEmpty else {
+            let positions = invalid.joined(separator:"、")
+            throw Problem("第 \(positions) 份清单无法读取或格式无效，请检查原始文件")
         }
         var details = [Entry]()
         var valid = 0

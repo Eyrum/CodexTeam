@@ -257,12 +257,16 @@ def compare_many(paths, expected, baselines=None):
             require(0 <= closed <= total, "预期总数和关闭数不能为负，关闭数不能超过总数")
             by_position[position] = (total, closed)
     groups = {}
+    invalid = []
     for index, path in enumerate(paths, 1):
         try:
             record = load(path)
         except (OSError, ValueError, TypeError, RecursionError, KeyError):
-            raise ValueError(f"第 {index} 份清单无法读取或格式无效，请检查原始文件") from None
+            invalid.append(str(index))
+            continue
         groups.setdefault(record["round"], []).append((index, record))
+    if invalid:
+        raise ValueError(f"第 {'、'.join(invalid)} 份清单无法读取或格式无效，请检查原始文件")
     details = []
     valid = 0
     if len(groups) != expected:
