@@ -622,7 +622,13 @@ struct RuntimeInfo: Encodable, Equatable {
         guard !accessingKeychain, !trustedMode, listener == nil, link == nil else { throw Problem("请先断开或取消原邀请") }
         accessingKeychain = true
         defer { accessingKeychain = false }
+        // A menu disconnect can finish while Keychain is waiting for the user.
+        // The idle endpoints then look unchanged, but stop() rotated bindingID.
+        let requestBinding = bindingID
         let key = try await store.load()
+        guard requestBinding == bindingID, !Task.isCancelled else {
+            throw Problem("可信连接请求已取消，请按需重新发起")
+        }
         guard listener == nil, link == nil, key.count == 32 else { throw Problem("连接已变化或密钥无效") }
         return key
     }

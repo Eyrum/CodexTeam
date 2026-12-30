@@ -2,7 +2,54 @@ import Foundation
 import CryptoKit
 import Network
 
+// Simulate a keychain prompt that returns a valid key even after cancellation.
+private actor DelayedTrustStore: DeviceKeyStore {
+    private var released = false
+    private var waiting: CheckedContinuation<Void,Never>?
+
+    func load() async throws -> Data {
+        if !released { await withCheckedContinuation { waiting = $0 } }
+        return Data(repeating:7,count:32)
+    }
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
+    }
+    func save(_ key: Data) throws { throw Problem("unexpected save") }
+    func remove() throws { throw Problem("unexpected removal") }
+}
+
 @main @MainActor enum InviteLoopback {
+    static func checkCancelledTrustLoad() async throws {
+        for action in ["host","join","find","cancel"] {
+            let store = DelayedTrustStore()
+            let peer = Peer(store:store)
+            peer.testing = true
+            defer { peer.stop() }
+            let request = Task { @MainActor in
+                switch action {
+                case "host": try await peer.hostTrusted("127.0.0.1")
+                case "join": try await peer.joinTrusted("127.0.0.1:12345")
+                default: try await peer.findTrusted()
+                }
+            }
+            try await wait("delayed trust load") { peer.accessingKeychain }
+            if action == "cancel" { request.cancel() } else { peer.stop() }
+            let binding = peer.bindingID
+            await store.release()
+            do {
+                try await request.value
+                throw Problem("cancelled trust request started")
+            } catch let error as Problem where error.localizedDescription.contains("请求已取消") {}
+            guard !peer.accessingKeychain, !peer.trustedMode, !peer.online, peer.bindingID == binding,
+                  peer.intake.isEmpty, peer.topic == nil else { throw Problem("stale trust load changed peer") }
+            try await peer.findTrusted()
+            guard peer.trustedMode else { throw Problem("fresh trust request blocked") }
+        }
+        print("PASS delayed trust load · stop host/join/find, cancel task and retry explicitly")
+    }
+
     static func wait(_ label: String, seconds: Int = 5, until ready: () -> Bool) async throws {
         for _ in 0..<(seconds * 50) {
             if ready() { return }
@@ -139,6 +186,7 @@ import Network
             }
             return
         }
+        try await checkCancelledTrustLoad()
         try await testGitHubCI()
         try await checkGitHub(TestKeyStore(), TestKeyStore())
         try await checkPlans()
