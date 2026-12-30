@@ -120,18 +120,45 @@ class TeamAutoTests(unittest.TestCase):
         for status, output in (
             (0, report), (1, saved), (0, saved.replace(self.run, str(uuid4()))),
             (0, saved.replace("启动会话 3", "启动会话 2")),
+            (0, saved.replace("构建 72", "构建 71")),
+            (0, saved.replace("00000003", "00000001")),
+            (0, saved.replace("成员 2 的响应", "成员 1 的响应")),
+            (0, saved.replace("成员 2 的响应", "成员 2、2 的响应")),
             (0, saved.replace("保留 1 条", "保留 0 条")),
             (0, saved.replace("多机局域网记录一致", "本机回环记录一致")),
         ):
             with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], status, output.encode())):
                 with self.assertRaises(auto.Failed):
-                    auto.verify_team(verifier, self.records, "lan", 2, self.run, destination)
+                    auto.verify_team(verifier, self.records, "lan", 2, self.run, destination, build="72")
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, saved.encode())) as call:
             with patch("builtins.print") as printed:
-                auto.verify_team(verifier, self.records, "lan", 2, self.run, destination)
+                auto.verify_team(verifier, self.records, "lan", 2, self.run, destination, build="72")
         self.assertEqual(call.call_args.args[0], [verifier, "verify-team", self.records, "--save"])
         self.assertEqual(call.call_args.kwargs["env"]["CODEXTEAM_RECEIPT_DESTINATION"], str(destination))
         self.assertIn("启动会话 3", printed.call_args_list[0].args[0])
+
+    def test_team_responder_list_for_larger_rounds(self):
+        for count, expected in [(3, "1、2"), (4, "1、2、4")]:
+            report = (
+                f"本机回环记录一致 · 多机待验 · 构建 72 · 轮次 {self.run} · {count} 名成员 · 启动会话 1\n"
+                f"交接 00000001 → 00000002 → 00000003 · 回执前后 {count-1}/{count} → {count}/{count}"
+                f" · 已归档 · 成员 {count} 退出 · 保留 {count-1} 条连接\n"
+                "重连启动会话复核 · 进度补发与验收回执两端记录一致\n"
+                f"验收回执中断期间 · 成员 {expected} 的响应记录与协调者一致\n"
+            )
+            for slots in (expected, "1", "1、2、3", "private"):
+                output = report.replace(expected + " 的响应", slots + " 的响应")
+                result = subprocess.CompletedProcess([], 0, output.encode())
+                with self.subTest(count=count, slots=slots), patch.object(subprocess, "run", return_value=result), \
+                        patch("builtins.print") as printed:
+                    if slots == expected:
+                        auto.verify_team("fixture", self.records, "local", count, self.run, None, build="72")
+                        self.assertIn("PASS", printed.call_args.args[0])
+                    else:
+                        with self.assertRaisesRegex(auto.Failed, "响应成员") as caught:
+                            auto.verify_team("fixture", self.records, "local", count, self.run, None, build="72")
+                        self.assertNotIn("private", str(caught.exception))
+                        printed.assert_not_called()
 
     def test_member_helper_returns_assigned_record_with_stdin_open(self):
         raw = self.record(2)
