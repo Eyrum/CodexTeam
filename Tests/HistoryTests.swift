@@ -94,8 +94,55 @@ func testHistoryStore() throws {
     try check(HistoryStore(url:old).alias(for:"device-A") == "后端" && upgraded.alias(for:"device-B").isEmpty,"备注随设备保留")
     try upgraded.setAlias(" ",for:"device-A")
     try check(upgraded.alias(for:"device-A").isEmpty,"清除原备注")
+    try testImportEvents(dir.appendingPathComponent("import.sqlite"))
     try testPlanHistory(dir.appendingPathComponent("chains.sqlite"))
     print("HistoryStore 测试通过")
+}
+
+private func testImportEvents(_ url: URL) throws {
+    let db = try HistoryStore(url:url)
+    var handle: OpaquePointer?
+    guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("打开迁移测试库失败") }
+    defer { sqlite3_close(handle) }
+    func sql(_ statement: String) throws {
+        guard sqlite3_exec(handle,statement,nil,nil,nil) == SQLITE_OK else { throw Problem("构造迁移事件失败") }
+    }
+    let source = "old", target = "new"
+    let request = SharedEvent(id:"task",kind:"ask",text:"private-input",parent:nil)
+    try db.put(request,in:source,pending:true)
+    try db.finish(request,result:"private-output",in:source)
+    let ended = try DevJob(request:["repository":"org/test","text":"closed"]).received().changing("reject")
+    try db.saveJob(ended,in:source)
+    try db.put(request,in:"other",pending:false)
+    func blocked() throws {
+        do { try db.importConfirmed(from:source,into:target); throw Problem("错误放行迁移") }
+        catch let issue as Problem where issue.localizedDescription.contains("共享事件") &&
+            !issue.localizedDescription.contains("private") {}
+        guard try db.jobs(in:target).isEmpty, try db.get("task",in:target) == nil else {
+            throw Problem("迁移失败后遗留部分记录")
+        }
+    }
+    for payload in ["broken", #"{"id":"wrong","kind":"ask","text":"private"}"#,
+                    #"{"id":"bad","kind":"ask","text":"x","text":"y"}"#,
+                    #"{"id":"bad","kind":"ask","text":"x","review":1}"#,
+                    #"{"id":"bad","kind":"result","text":"x","parent":"task"}"#] {
+        try sql("INSERT INTO e VALUES('old','bad','\(payload)',0)")
+        try blocked()
+        try sql("DELETE FROM e WHERE i='bad'")
+    }
+    for flag in [1,2] {
+        try sql("UPDATE e SET p=\(flag) WHERE s='old' AND i='task'")
+        try blocked()
+    }
+    try sql("UPDATE e SET p=0 WHERE s='old' AND i='task'")
+    try sql("INSERT INTO e VALUES('new','bad','broken',0)")
+    try blocked()
+    try sql("DELETE FROM e WHERE i='bad'")
+    try sql("INSERT INTO e VALUES('old','private-pending','broken',1)")
+    try db.importConfirmed(from:source,into:target)
+    guard try db.jobs(in:target) == [ended], try db.get("task:result",in:target)?.text == "private-output",
+          try db.unconfirmed("private-pending",in:target) == nil else { throw Problem("未正确隔离迁移事件") }
+    print("PASS import events · malformed source, result references, pending isolation and transactional rollback")
 }
 
 private func testPlanHistory(_ url: URL) throws {

@@ -1,6 +1,7 @@
 """Create, check or stage a local Codex Team history copy. Never replace a live store."""
 import argparse
 import atexit
+import base64
 from contextlib import closing, contextmanager
 import ctypes
 import errno
@@ -139,6 +140,50 @@ is_forbidden = foundation_set(1, union_with=15)  # kCFCharacterSetControl ∪ kC
 is_whitespace = foundation_set(3)  # kCFCharacterSetWhitespaceAndNewline
 
 
+def valid_single_line(text):
+    return (isinstance(text, str) and len(text.encode("utf-8")) <= 600
+            and any(not is_whitespace(c) for c in text)
+            and not any(is_forbidden(c) for c in text))
+
+
+def valid_uuid(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
+
+
+def check_clarifications(job):
+    # Mirror DevJob.validateClarifications. Only the last question may be open.
+    def require(condition):
+        if not condition:
+            raise ValueError("开发单澄清、求助或进度引用不匹配")
+
+    questions, answers = job.get("questions"), job.get("answers")
+    progress = job.get("progress")
+    require(progress is None or isinstance(progress, dict))
+    through = (progress or {}).get("answeredThrough")
+    if questions is None and answers is None and through is None:
+        return
+    require(job.get("state") in ("claimed", "submitted", "completed", "blocked", "cancelled"))
+    require(isinstance(questions, list) and 1 <= len(questions) <= 3)
+    require(answers is None or (isinstance(answers, list) and answers))
+    replies = answers or []
+    require(0 <= len(questions) - len(replies) <= 1)
+    for entry in questions + replies:
+        require(isinstance(entry, dict) and valid_uuid(entry.get("questionId")))
+        require(valid_single_line(entry.get("text")))
+    ids = [question["questionId"].lower() for question in questions]
+    require(len(set(ids)) == len(ids))
+    require(all(question.get("kind") in (None, "help") for question in questions))
+    for index, reply in enumerate(replies):
+        require(reply["questionId"].lower() == ids[index])
+        kind = reply.get("kind")
+        if questions[index].get("kind") == "help":
+            require(kind == "advice" or (kind == "declined" and reply["text"] == "本次暂不协助"))
+        else:
+            require(kind is None)
+    if through is not None:
+        require(valid_uuid(through) and through.lower() in ids[:len(replies)])
+
+
 def check_review(job):
     # Follow DevJob.requestingReview / respondingToReview in order. An
     # explanation leaves the commit unchanged. A repair advances it.
@@ -151,9 +196,7 @@ def check_review(job):
         return value.lower()
 
     def single_line(text):
-        require(isinstance(text, str) and len(text.encode("utf-8")) <= 600)
-        require(any(not is_whitespace(c) for c in text))
-        require(not any(is_forbidden(c) for c in text))
+        require(valid_single_line(text))
 
     def delivery(item, *, repair=False):
         require(isinstance(item, dict))
@@ -169,7 +212,7 @@ def check_review(job):
         require(isinstance(item, dict))
         single_line(item.get("text"))
         value = item.get("reviewId")
-        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value))
+        require(valid_uuid(value))
         return value.lower()
 
     reviews = job.get("prReviews")
@@ -216,13 +259,47 @@ def check_review(job):
     require(repaired == (original is not None) and current == expected)
 
 
-def check_jobs(db):
-    def unique_fields(pairs):
-        item = dict(pairs)
-        if len(item) != len(pairs):
-            raise ValueError("重复字段")
-        return item
+def unique_fields(pairs):
+    item = dict(pairs)
+    if len(item) != len(pairs):
+        raise ValueError("重复字段")
+    return item
 
+
+def check_remembered_topics(db):
+    invalid = "记忆主题或设备标记无效，请在原应用核对上次绑定"
+    if db.execute("SELECT 1 FROM remembered_topic GROUP BY device HAVING count(*) > 1 LIMIT 1").fetchone():
+        raise ValueError(invalid)
+    category = None
+    for device, raw in db.execute("SELECT device,j FROM remembered_topic"):
+        try:
+            key = base64.b64decode(device, validate=True)
+            topic = json.loads(raw, object_pairs_hook=unique_fields)
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError(invalid) from None
+        if (len(key) != 32 or base64.b64encode(key).decode("ascii") != device or
+                not isinstance(raw, str) or not isinstance(topic, dict)):
+            raise ValueError(invalid)
+        if category is None:
+            # Match Topic.init's ICU letter and number categories on this Mac,
+            # including letters newer than the system Python Unicode database.
+            try:
+                category = ctypes.CDLL("/usr/lib/libicucore.dylib").u_charType
+            except (OSError, AttributeError):
+                raise ValueError("无法读取系统字符分类，未核对记忆主题") from None
+            category.argtypes = [ctypes.c_int32]
+            category.restype = ctypes.c_int8
+        for name in (topic.get("projectId"), topic.get("conversationId")):
+            if not isinstance(name, str) or not 1 <= len(name) <= 64:
+                raise ValueError(invalid)
+            for index, char in enumerate(name):
+                if index and char in "_.-":
+                    continue
+                if category(ord(char)) not in (1, 2, 3, 4, 5, 9, 10, 11):
+                    raise ValueError(invalid)
+
+
+def check_jobs(db):
     for task, raw in db.execute("SELECT i,j FROM development"):
         try:
             job = json.loads(raw, object_pairs_hook=unique_fields)
@@ -230,8 +307,33 @@ def check_jobs(db):
             raise ValueError("开发单记录格式无效或字段重复") from None
         if not isinstance(job, dict) or job.get("taskId") != task:
             raise ValueError("开发单编号与原记录不匹配")
+        check_clarifications(job)
         if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
             check_review(job)
+
+
+def check_help_attempts(db):
+    # The app reserves one draft per (scope, task, question), even if generation
+    # fails. Answered requests remain in the history after the task is closed.
+    invalid = "求助起草记录与本机发单或求助编号不匹配"
+    if db.execute("""SELECT 1 FROM help_draft_attempt
+                     GROUP BY s,i,q HAVING count(*) > 1 LIMIT 1""").fetchone():
+        raise ValueError(invalid)
+    identifier = re.compile(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}")
+    for task, question, raw in db.execute("""
+            SELECT a.i,a.q,d.j FROM help_draft_attempt a
+            LEFT JOIN development d ON d.s=a.s AND d.i=a.i"""):
+        if raw is None or not all(isinstance(key, str) and identifier.fullmatch(key)
+                                  for key in (task, question)):
+            raise ValueError(invalid)
+        job = json.loads(raw)  # check_jobs already checked the JSON and task ID.
+        questions = job.get("questions")
+        if job.get("incoming") is not False or not isinstance(questions, list):
+            raise ValueError(invalid)
+        matches = [entry for entry in questions if isinstance(entry, dict)
+                   and isinstance(entry.get("questionId"), str) and entry["questionId"].upper() == question]
+        if len(matches) != 1 or matches[0].get("kind") != "help":
+            raise ValueError(invalid)
 
 
 def describe(path):
@@ -241,11 +343,14 @@ def describe(path):
         schema = check_schema(db)
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
+        check_remembered_topics(db)
         if db.execute("""SELECT 1 FROM development_pending p
                          LEFT JOIN development d ON p.s=d.s AND p.i=d.i
                          WHERE d.i IS NULL LIMIT 1""").fetchone():
             raise ValueError("待同步记录缺少原单")
         check_jobs(db)
+        if "help_draft_attempt" in schema:
+            check_help_attempts(db)
         if "dev_plan" in schema:
             check_plans(db)
         if INBOUND in schema and db.execute("""SELECT 1 FROM development_inbound_conflict c
@@ -383,7 +488,9 @@ def _copy_history(source, directory):
     return verify(directory)
 
 
-def verify(directory):
+def verify(directory, *, expected_sha256=None):
+    if expected_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        raise ValueError("预期 SHA-256 应为 64 位十六进制字符")
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("请指定独立的备份目录")
     data = directory / DATABASE
@@ -394,11 +501,23 @@ def verify(directory):
         raise ValueError("备份含有数据库日志或共享内存文件，请重新备份")
     if manifest.stat().st_size > 4096:
         raise ValueError("备份清单异常")
-    metadata = json.loads(manifest.read_text(encoding="utf-8"))
-    if not isinstance(metadata, dict) or metadata.get("sha256") != digest(data):
+    try:
+        metadata = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("备份清单格式无效或字段重复") from None
+    # Python equality alone would accept true and 1.0 as the integer 1.
+    if (not isinstance(metadata, dict)
+            or type(metadata.get("format")) is not int
+            or type(metadata.get("schema")) is not int
+            or not isinstance(metadata.get("counts"), dict)
+            or any(type(count) is not int for count in metadata["counts"].values())):
+        raise ValueError("备份清单版本和计数必须为整数")
+    if metadata.get("sha256") != digest(data):
         raise ValueError("历史库与备份清单的 SHA-256 不一致")
     if metadata != describe(data):
         raise ValueError("备份清单与历史库不一致")
+    if expected_sha256 is not None and metadata["sha256"] != expected_sha256.lower():
+        raise ValueError("备份与另存的 SHA-256 不一致，请核对回退版本和目录")
     return metadata
 
 
@@ -436,8 +555,8 @@ def new_directory(destination):
             publish_exclusive(fd, staged.relative_to(Path(work).parent), destination.name)
 
 
-def restore(directory, destination):
-    metadata = verify(directory)
+def restore(directory, destination, *, expected_sha256=None):
+    metadata = verify(directory, expected_sha256=expected_sha256)
     with new_directory(destination) as staged:
         data = staged / DATABASE
         data.touch(mode=0o600, exist_ok=False)
@@ -458,14 +577,16 @@ def main(args=None):
     stage = commands.add_parser("restore", help="将备份还原到新目录，不替换原库")
     stage.add_argument("directory", type=Path)
     stage.add_argument("destination", type=Path)
+    for command in (check, stage):
+        command.add_argument("--expect-sha256", metavar="HEX", help="核对备份时另行保存的 64 位 SHA-256")
     options = parser.parse_args(args)
     try:
         if options.action == "create":
             result = backup(options.source, options.directory)
         elif options.action == "verify":
-            result = verify(options.directory)
+            result = verify(options.directory, expected_sha256=options.expect_sha256)
         else:
-            result = restore(options.directory, options.destination)
+            result = restore(options.directory, options.destination, expected_sha256=options.expect_sha256)
     except FileExistsError:
         sys.exit("未通过 · 目标已存在，请使用新的目录名")
     except ValueError as exc:
@@ -475,8 +596,10 @@ def main(args=None):
     counts = result["counts"]
     print(f"PASS {options.action} · 开发单 {counts['development']} · 待同步 {counts['development_pending']}"
           f" · 接收冲突 {counts.get(INBOUND, '旧库未记录')}"
+          f" · 求助起草尝试 {counts.get('help_draft_attempt', '旧库未记录')}"
           f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts.get('dev_plan', '旧库未记录')}"
           f" · 分工单 {counts.get('dev_child', '旧库未记录')} · 交接 {counts.get('dev_handoff', '旧库未记录')}"
+          f" · 记忆主题 {counts['remembered_topic']}"
           f" · SHA-256 {result['sha256']}")
 
 

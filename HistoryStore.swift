@@ -100,10 +100,39 @@ final class HistoryStore {
         }
     }
 
+    // Migration can expose historical text to future model requests. Check
+    // the entire confirmed partition, not just the recent window shown on bind.
+    private func validateImportEvents(in scope: String) throws {
+        let invalid = try rows("""
+            SELECT 1 FROM e AS event WHERE event.s=? AND CASE
+                WHEN typeof(event.p)<>'integer' OR event.p NOT IN (0,1) THEN 1
+                WHEN event.p=1 THEN 0
+                WHEN NOT json_valid(event.j) THEN 1
+                WHEN json_type(event.j,'$.id') IS NOT 'text'
+                  OR json_extract(event.j,'$.id') IS NOT event.i
+                  OR json_type(event.j,'$.kind') IS NOT 'text'
+                  OR json_type(event.j,'$.text') IS NOT 'text'
+                  OR json_type(event.j,'$.parent') NOT IN ('text','null')
+                  OR json_type(event.j,'$.review') NOT IN ('text','null')
+                  OR EXISTS(SELECT 1 FROM json_each(event.j) GROUP BY key HAVING count(*)>1)
+                THEN 1
+                WHEN json_extract(event.j,'$.kind')='result' THEN
+                    event.i IS NOT (json_extract(event.j,'$.parent') || ':result')
+                    OR NOT EXISTS(SELECT 1 FROM e AS original
+                                  WHERE original.s=event.s AND original.p=0
+                                    AND original.i=json_extract(event.j,'$.parent'))
+                ELSE 0 END LIMIT 1
+            """, [scope], Int.self)
+        guard invalid.isEmpty else {
+            throw Problem("共享事件、确认状态或结果引用异常，未迁移。请保留原库并核对备份。")
+        }
+    }
+
     func importConfirmed(from old: String, into current: String) throws {
         guard old != current else { throw Problem("请选择不同的旧邀请") }
         _ = try run("BEGIN IMMEDIATE", [])
         do {
+            try validateImportEvents(in:old)
             let events = try run("""
                 SELECT a.j FROM e a JOIN e b ON b.i=a.i
                 WHERE a.s=? AND b.s=? AND a.p=0 AND (a.j<>b.j OR b.p<>0) LIMIT 1
@@ -124,6 +153,7 @@ final class HistoryStore {
                 ON CONFLICT(s,i) DO NOTHING
                 """, [current,old])
             // Validate the resulting partition while both imports can still roll back.
+            try validateImportEvents(in:current)
             _ = try self.jobs(in:current)
             _ = try run("COMMIT", [])
         } catch {

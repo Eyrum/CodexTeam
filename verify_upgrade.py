@@ -34,6 +34,41 @@ def environment(box, key, allow=False):
                 TEAM_TEST_ALLOW="1" if allow else "0")
 
 
+def run_tool(executable, root, env, side, packet, refused):
+    name = packet["params"]["name"]
+    label = f"{side} 端 {name}"
+    try:
+        raw = subprocess.check_output([executable, "--mcp"], input=json.dumps(packet) + "\n",
+                                      text=True, env=env, cwd=root, timeout=20, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{label} 超过 20 秒未返回") from None
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"{label} 进程退出码 {error.returncode}") from None
+    except (OSError, UnicodeError):
+        raise ValueError(f"{label} 无法启动或读取输出") from None
+
+    invalid = f"{label} 回执格式异常"
+    try:
+        reply = json.loads(raw)
+        require(reply["jsonrpc"] == "2.0" and type(reply["id"]) is int
+                and reply["id"] == packet["id"] and "error" not in reply, invalid)
+        result = reply["result"]
+        require(result["isError"] is refused, f"{label} 未按预期拒绝" if refused else f"{label} 调用失败")
+        content = result["content"]
+        require(isinstance(content, list) and len(content) == 1 and content[0]["type"] == "text", invalid)
+        text = content[0]["text"]
+        require(isinstance(text, str) and text.strip(), invalid)
+        if refused or name in ("context_publish", "receipt_recover"):
+            return text
+        data = json.loads(text)
+        expected = list if name in ("dev_list", "conversation_history") else dict
+        require(isinstance(data, expected) and (expected is dict or all(isinstance(row, dict) for row in data)),
+                invalid)
+        return data
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise ValueError(invalid) from None
+
+
 @contextmanager
 def paired(root, executable, key, allow=False):
     processes = []
@@ -45,7 +80,7 @@ def paired(root, executable, key, allow=False):
             if processes:
                 env["TEAM_PORT"] = expect(processes[0], "LISTEN ").split()[-1]
             processes.append(subprocess.Popen([executable, "--loopback"], cwd=root, env=env,
-                                              stdout=subprocess.PIPE, bufsize=0))
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
         for process in processes:
             expect(process, "已配对")
 
@@ -53,14 +88,7 @@ def paired(root, executable, key, allow=False):
             if name != "connection_status":
                 fields.update(projectId="fixture", conversationId="upgrade")
             packet = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=fields))
-            raw = subprocess.check_output([executable, "--mcp"], input=json.dumps(packet) + "\n",
-                                          text=True, env=environments[side], cwd=root, timeout=20)
-            response = json.loads(raw)["result"]
-            require(response["isError"] == refused, f"{side} 端 {name} 回执异常")
-            text = response["content"][0]["text"]
-            if refused or name in ("context_publish", "receipt_recover"):
-                return text
-            return json.loads(text)
+            return run_tool(executable, root, environments[side], side, packet, refused)
 
         info = call("a", "connection_status")
         require(info["online"] and not info["trusted"] and info["local"] == info["remote"], "测试节点版本不一致")
@@ -112,16 +140,32 @@ def check_orders(call, original, extra=None):
         rows = call(side, "dev_list")
         require(len(rows) == len(expected) and {row["taskId"] for row in rows} == expected
                 and all(row["state"] == "pending" for row in rows), "开发单丢失、重复或状态改变")
-    # Build 14 exposes sync on each row but has no sync filter.
-    pending = [row for row in rows if row.get("sync") is not None]
-    require(len(pending) == 1 and pending[0]["taskId"] == original
-            and pending[0]["sync"] == "pending", "待同步原单不一致")
+        # Build 14 exposes sync on each row but has no sync filter.
+        pending = [(row["taskId"], row["sync"]) for row in rows if row.get("sync") is not None]
+        require(pending == ([(original, "pending")] if side == "b" else []),
+                f"{side} 端待同步原单不一致")
 
 
-def check_revision(root, task, revision):
-    with closing(sqlite3.connect(database(root, "b").as_uri() + "?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT i,r FROM development_pending").fetchall()
-        require(rows == [(task, revision)], "待同步版本丢失或改变")
+def check_saved_orders(root, task, revision, extra=None):
+    # Read stopped databases directly. Sender-side dev_status can refresh the
+    # local copy from the recipient and mask a damaged or stale sender record.
+    expected = {task: "升级前原单"}
+    if extra is not None:
+        expected[extra] = "升级后新增"
+    for side in ("a", "b"):
+        with closing(sqlite3.connect(database(root, side).as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT s,i,j FROM development").fetchall()
+            require(len(rows) == len(expected) and {row[1] for row in rows} == set(expected)
+                    and len({row[0] for row in rows}) == 1, f"{side} 端本机开发单或分区不符")
+            for _, identifier, payload in rows:
+                job = json.loads(payload)
+                require(isinstance(job, dict) and job.get("taskId") == identifier
+                        and job.get("incoming") is (side == "b") and job.get("state") == "pending"
+                        and job.get("repository") == "fixture/demo" and job.get("text") == expected[identifier],
+                        f"{side} 端本机单号、方向、状态或内容不符")
+            pending = db.execute("SELECT s,i,r FROM development_pending").fetchall()
+            require(pending == ([(rows[0][0], task, revision)] if side == "b" else []),
+                    f"{side} 端待同步分区、单号或版本不符")
 
 
 def check_legacy_snapshot(root, source):
@@ -167,6 +211,7 @@ def rehearse(root, previous):
             counts = snapshot.backup(database(live, side), before / side)["counts"]
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
+    check_saved_orders(live, task, revision)
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
     if old == 15:
         check_legacy_snapshot(root, database(live, "b"))
@@ -201,7 +246,7 @@ def rehearse(root, previous):
         extra = call("a", "dev_submit", repository=repo, text="升级后新增")["taskId"]
         require(extra != task, "新旧单号相同")
         check_orders(call, task, extra)
-    check_revision(live, task, revision)
+    check_saved_orders(live, task, revision, extra)
     for side in ("a", "b"):
         snapshot.backup(database(live, side), after / side)
     print("PASS backup lock · 备份持锁时拒绝启动 · 应用运行时拒绝备份 · 独立副本可校验 · 退出后可备份", flush=True)
@@ -242,7 +287,7 @@ def rehearse(root, previous):
             require(len(rows) == 1 and rows[0]["text"] == "升级前评审", "原评审丢失或重复")
             state = call("b", "dev_status", taskId=task)
             require(state["syncPending"] and state["text"] == "升级前原单", "原单内容或同步标记变化")
-        check_revision(restored, task, revision)
+        check_saved_orders(restored, task, revision, added)
         with closing(sqlite3.connect(database(restored, "a").as_uri() + "?mode=ro", uri=True)) as db:
             require(db.execute("SELECT p FROM e WHERE i=?", (review,)).fetchall() == [(int(added is None),)],
                     "未确认评审状态与对应版本不符")

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
+import base64
 import errno
 import fcntl
 import io
@@ -38,12 +39,90 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
 
+    def test_remembered_topic_restore(self):
+        device = base64.b64encode(bytes(32)).decode()
+        raw = json.dumps(dict(projectId="𠀀²Ⅲ._-", conversationId="A" * 64))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        snapshot.restore(self.copy, self.destination)
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT * FROM remembered_topic").fetchall(), [(device, raw)])
+
+    def test_duplicate_device_and_damaged_saved_topic(self):
+        device = base64.b64encode(bytes(32)).decode()
+        raw = json.dumps(dict(projectId="private", conversationId="inbox-72"))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        data = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(data)) as db:
+            db.execute("UPDATE remembered_topic SET j='{}'")
+            db.commit()
+        manifest = self.copy / snapshot.MANIFEST
+        metadata = json.loads(manifest.read_text())
+        metadata["sha256"] = snapshot.digest(data)
+        manifest.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "记忆主题"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(self.destination.exists())
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "记忆主题"):
+            snapshot.backup(self.source, self.root / "duplicate")
+
+    def test_remembered_topic_rejects_invalid_or_ambiguous_bindings(self):
+        device = base64.b64encode(bytes(32)).decode()
+        valid = json.dumps(dict(projectId="private", conversationId="inbox-72"))
+        cases = [("private", valid), (device, "private"), (device, "{}"),
+                 (device, '{"projectId":"private","projectId":"x","conversationId":"y"}')]
+        cases.extend((device, json.dumps(dict(projectId="private", conversationId=value)))
+                     for value in ("", "-x", "a/b", "x"*65, "a\n", 1, None))
+        for key, raw in cases:
+            with self.subTest(raw=raw):
+                self.db.execute("DELETE FROM remembered_topic")
+                self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (key, raw))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "记忆主题") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
+
     def inbox_store(self):
         source = self.root / "private-box" / "History" / snapshot.DATABASE
         source.parent.mkdir(parents=True)
         with closing(sqlite3.connect(source)) as db:
             self.db.backup(db)
         return source
+
+    def test_expected_digest_selects_the_original_backup(self):
+        before = snapshot.backup(self.source, self.copy)
+        self.db.execute("INSERT INTO e VALUES('scope','next','private-update',1)")
+        self.db.commit()
+        other = self.root / "after"
+        after = snapshot.backup(self.source, other)
+        self.assertNotEqual(before["sha256"], after["sha256"])
+        self.assertEqual(snapshot.verify(other), after)
+        for command in (["verify", str(other)], ["restore", str(other), str(self.destination)]):
+            with patch.object(snapshot, "new_directory") as stage:
+                with self.assertRaisesRegex(SystemExit, "另存的 SHA-256 不一致") as error:
+                    snapshot.main(command + ["--expect-sha256", before["sha256"]])
+                stage.assert_not_called()
+                for private in (str(other), before["sha256"], after["sha256"]):
+                    self.assertNotIn(private, str(error.exception))
+        self.assertFalse(self.destination.exists())
+        with redirect_stdout(io.StringIO()) as output:
+            snapshot.main(["verify", str(self.copy), "--expect-sha256", before["sha256"].upper()])
+            snapshot.main(["restore", str(self.copy), str(self.destination), "--expect-sha256", before["sha256"]])
+        self.assertIn("PASS verify", output.getvalue())
+        self.assertIn("PASS restore", output.getvalue())
+        self.assertEqual(snapshot.describe(self.destination / snapshot.DATABASE), before)
+
+    def test_invalid_expected_digest_stops_before_reading_backup(self):
+        for value in ("", "f" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "64 位十六进制"):
+                snapshot.main(["restore", str(self.copy), str(self.destination), "--expect-sha256", value])
+            self.assertFalse(self.destination.exists())
 
     def test_busy_inbox_and_aliases_refused_before_open(self):
         source = self.inbox_store()
@@ -334,10 +413,26 @@ class HistorySnapshotTests(unittest.TestCase):
             snapshot.main(["verify", str(self.copy)])
             snapshot.main(["restore", str(self.copy), str(self.destination)])
         self.assertEqual(output.getvalue().count("父任务 旧库未记录"), 3)
+        self.assertEqual(output.getvalue().count("求助起草尝试 旧库未记录"), 3)
         restored = snapshot.describe(self.destination / snapshot.DATABASE)
         self.assertEqual(restored, snapshot.verify(self.copy))
         self.assertEqual(restored["counts"], dict(e=1, development=1, development_pending=1,
                                                   remembered_topic=0, unconfirmed=1))
+
+    def test_build_15_topic_summary_hides_device_and_names(self):
+        self.use_build_15_layout()
+        device = base64.b64encode(bytes(32)).decode()
+        raw = json.dumps(dict(projectId="privateProject", conversationId="privateTopic"))
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (device, raw))
+        self.db.commit()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(output.getvalue().count("记忆主题 1"), 3)
+        self.assertNotIn(device, output.getvalue())
+        self.assertNotIn("private", output.getvalue())
 
     def test_build_15_rejects_partial_upgrade_and_orphan(self):
         self.use_build_15_layout()
@@ -350,6 +445,62 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "缺少原单"):
             snapshot.backup(self.source, self.copy)
         self.assertFalse(self.copy.exists())
+
+    def add_help_attempt(self):
+        task = "AAAAAAAA-1234-4321-8000-000000000001"
+        question = "BBBBBBBB-1234-4321-8000-000000000002"
+        job = dict(taskId=task, incoming=False, state="completed", closed=True,
+                   questions=[dict(questionId=question, kind="help", text="private-question")],
+                   answers=[dict(questionId=question, kind="advice", text="private-advice")])
+        self.db.execute("INSERT INTO development VALUES('private-scope',?,?)", (task, json.dumps(job)))
+        self.db.execute("INSERT INTO help_draft_attempt VALUES('private-scope',?,?)", (task, question))
+        self.db.commit()
+        return task, question
+
+    def test_help_attempt_round_trip_and_restore_guard(self):
+        task, question = self.add_help_attempt()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            snapshot.main(["create", str(self.source), str(self.copy)])
+            snapshot.main(["verify", str(self.copy)])
+            snapshot.main(["restore", str(self.copy), str(self.destination)])
+        self.assertEqual(out.getvalue().count("求助起草尝试 1"), 3)
+        for private in (task, question, "private"):
+            self.assertNotIn(private, out.getvalue())
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as restored:
+            self.assertEqual(restored.execute("SELECT * FROM help_draft_attempt").fetchall(),
+                             [("private-scope", task, question)])
+        data = self.copy / snapshot.DATABASE
+        with closing(sqlite3.connect(data)) as db:
+            db.execute("UPDATE help_draft_attempt SET s='other'")
+            db.commit()
+        manifest = self.copy / snapshot.MANIFEST
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), sha256=snapshot.digest(data))))
+        target = self.root / "rejected"
+        with self.assertRaisesRegex(ValueError, "求助起草"):
+            snapshot.restore(self.copy, target)
+        self.assertFalse(target.exists())
+
+    def test_help_attempt_invalid_links(self):
+        self.add_help_attempt()
+        for sql in [
+            "UPDATE help_draft_attempt SET s='other'",
+            "UPDATE help_draft_attempt SET q=lower(q)",
+            "UPDATE help_draft_attempt SET q=i",
+            "INSERT INTO help_draft_attempt SELECT * FROM help_draft_attempt",
+            "UPDATE development SET j=json_set(j,'$.incoming',json('true')) WHERE s='private-scope'",
+            "UPDATE development SET j=json_remove(j,'$.questions[0].kind','$.answers[0].kind') WHERE s='private-scope'",
+        ]:
+            with self.subTest(sql=sql):
+                self.db.execute(sql)
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "求助起草") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
+                self.db.execute("DELETE FROM help_draft_attempt")
+                self.db.execute("DELETE FROM development WHERE s='private-scope'")
+                self.add_help_attempt()
 
     def test_wrong_schema_and_orphan_revision(self):
         self.db.execute("UPDATE development_pending SET s='other'")
@@ -388,6 +539,55 @@ class HistorySnapshotTests(unittest.TestCase):
         original["tests"] += "x"
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
+
+    def test_clarification_pairing_and_progress(self):
+        question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="范围")
+        reply = dict(questionId=question["questionId"].upper(), text="汉" * 200)
+        help_request = dict(questionId="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", kind="help", text="协助")
+        advice = dict(help_request, kind="advice", text="核对原单")
+        declined = dict(help_request, kind="declined", text="本次暂不协助")
+        job = dict(state="claimed", questions=[question, help_request], answers=[reply],
+                   progress=dict(answeredThrough=question["questionId"]))
+        snapshot.check_clarifications(dict(state="claimed", questions=[question]))
+        snapshot.check_clarifications(job)
+        for answer in (advice, declined):
+            snapshot.check_clarifications(dict(job, state="cancelled", answers=[reply, answer]))
+        for change in (
+            dict(state="approved"), dict(questions=[]), dict(answers=[]), dict(answers=None),
+            dict(questions=[question, reply]), dict(answers=[advice, reply]),
+            dict(answers=[reply, dict(declined, text="private")]),
+            dict(answers=[reply, dict(advice, kind=None)]),
+            dict(answers=[dict(reply, kind="advice")]), dict(answers=[dict(reply, text="汉" * 201)]),
+            dict(questions=[question, dict(help_request, text="a\nb")]),
+            dict(progress=dict(answeredThrough=help_request["questionId"])),
+            dict(progress=dict(answeredThrough=123)), dict(answers=[None]),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "澄清"):
+                snapshot.check_clarifications(dict(job, **change))
+
+    def test_unpaired_help_blocks_backup_and_restore(self):
+        question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="private", kind="help")
+        job = dict(taskId="task", state="completed", questions=[question],
+                   answers=[dict(question, kind="advice")])
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        job["answers"][0].pop("kind")
+        with closing(sqlite3.connect(sealed)) as db:
+            for connection in (self.db, db):
+                connection.execute("UPDATE development SET j=?", (json.dumps(job),))
+                connection.commit()
+        saved["sha256"] = snapshot.digest(sealed)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+        target = self.root / "invalid"
+        with self.assertRaisesRegex(ValueError, "澄清"):
+            snapshot.backup(self.source, target)
+        with self.assertRaisesRegex(ValueError, "澄清") as error:
+            snapshot.restore(self.copy, self.destination)
+        self.assertNotIn("private", str(error.exception))
+        self.assertFalse(target.exists())
+        self.assertFalse(self.destination.exists())
 
     def test_variation_selectors_in_review_fields(self):
         job = self.reviewed_job()
@@ -547,6 +747,29 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "交接"):
             snapshot.restore(self.copy, target)
         self.assertFalse(target.exists())
+
+    def test_ambiguous_manifest_rejected_before_restore(self):
+        saved = snapshot.backup(self.source, self.copy)
+        manifest = self.copy / snapshot.MANIFEST
+        valid = json.dumps(saved)
+        for raw in (
+            '{"format":2,' + valid[1:],
+            valid.replace('"counts": {', '"counts": {"development": 99,'),
+            json.dumps(dict(saved, format=True)),
+            json.dumps(dict(saved, schema=1.0)),
+            json.dumps(dict(saved, counts=dict(saved["counts"], development=True))),
+            json.dumps(dict(saved, counts=dict(saved["counts"], development=1.0))),
+            "[" * 1500 + "]" * 1500,
+        ):
+            manifest.write_text(raw)
+            with self.subTest(prefix=raw[:40]):
+                with self.assertRaisesRegex(ValueError, "备份清单"):
+                    snapshot.verify(self.copy)
+                with self.assertRaisesRegex(ValueError, "备份清单"):
+                    snapshot.restore(self.copy, self.destination)
+                self.assertFalse(self.destination.exists())
+        manifest.write_text(json.dumps(saved, indent=2, sort_keys=True))
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
 
     def test_altered_manifest_database_and_sidecars_rejected(self):
         saved = snapshot.backup(self.source, self.copy)
