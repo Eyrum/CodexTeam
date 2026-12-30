@@ -91,6 +91,7 @@ struct DevPlan: Codable, Equatable, Identifiable {
     struct ArchiveBlocker: Identifiable {
         let id: UUID
         let member: Int
+        let historical: Bool
         let open: Bool
         let pending: Bool
         let conflict: Bool
@@ -100,8 +101,14 @@ struct DevPlan: Codable, Equatable, Identifiable {
             if conflict { reasons.append("同步冲突") }
             if pending { reasons.append("待回执") }
             if open { reasons.append("未关闭") }
-            return "成员 \(member) · \(id.uuidString.prefix(8)) · " + reasons.joined(separator:"、")
+            let source = historical ? "交接历史" : "当前单"
+            return "\(source) · \(id.uuidString.prefix(8)) · " + reasons.joined(separator:"、")
         }
+    }
+
+    struct MemberBlockers: Identifiable {
+        let id: Int
+        let items: [ArchiveBlocker]
     }
 
     struct Progress {
@@ -140,7 +147,8 @@ struct DevPlan: Codable, Equatable, Identifiable {
                 let conflict = disputed.contains(child.id)
                 let open = child.job.closed != true
                 guard open || child.pending || conflict else { return nil }
-                return ArchiveBlocker(id:child.id,member:child.member,open:open,pending:child.pending,conflict:conflict)
+                return ArchiveBlocker(id:child.id,member:child.member,historical:child.successor != nil,
+                                      open:open,pending:child.pending,conflict:conflict)
             }
             var unsettled = Set<UUID>()
             for chain in groups where !chain.history.isEmpty {
@@ -157,6 +165,13 @@ struct DevPlan: Codable, Equatable, Identifiable {
             self.conflicts = disputed
             pending = waiting
             unsettledHistory = unsettled
+        }
+
+        // Attribute disputed history to its original member, not the successor.
+        func blockersByMember(archived: Bool) -> [MemberBlockers] {
+            let items = archiveBlockers.filter { !archived || $0.conflict }
+            return Dictionary(grouping:items,by:\.member).map { MemberBlockers(id:$0.key,items:$0.value) }
+                .sorted { $0.id < $1.id }
         }
 
         func canHandOff(_ child: Child) -> Bool {
