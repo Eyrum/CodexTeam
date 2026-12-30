@@ -256,6 +256,12 @@ struct RuntimeInfo: Encodable, Equatable {
     private let discoveryFailure = "局域网发现已停止，请在设备信任中重新查找"
     private var candidateEndpoint: NWEndpoint?
     private var reconnect = Reconnect()
+    // All retry events use the heartbeat clock, including time spent asleep.
+    private let reconnectOrigin = ContinuousClock.now
+    private var reconnectTime: Double {
+        let elapsed = reconnectOrigin.duration(to:connectionTime).components
+        return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+    }
     private var uptime: Double { ProcessInfo.processInfo.systemUptime }
     var canRetry: Bool {
         trustedMode && remoteInfo?.capabilities.contains("trustedRetryV1") == true
@@ -756,7 +762,7 @@ struct RuntimeInfo: Encodable, Equatable {
         guard trustedMode, listener == nil else { return }
         candidateEndpoint = endpoint
         guard link == nil, reconnect.state == .idle, let endpoint,
-              reconnect.handle(.start, now: uptime).connect != nil else { return }
+              reconnect.handle(.start, now: reconnectTime).connect != nil else { return }
         connect(NWConnection(to: endpoint, using: .tcp), host: false)
     }
 
@@ -799,7 +805,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func connectionLost(_ message: String, authenticationFailed: Bool = false) {
-        let now = uptime
+        let now = reconnectTime
         var retryAt: Double?
         if reconnect.state == .online || reconnect.state == .connecting {
             let event: Reconnect.Event = authenticationFailed
@@ -1043,7 +1049,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     if !self.trustedMode { self.sessionSalt = Data() }
                     self.remoteInfo = info
                     if self.listener == nil && self.canRetry {
-                        let now = self.uptime
+                        let now = self.reconnectTime
                         if self.reconnect.state == .idle {
                             self.retryTarget = c.endpoint
                             _ = self.reconnect.handle(.start, now: now)
@@ -1091,7 +1097,7 @@ struct RuntimeInfo: Encodable, Equatable {
             return
         }
         if trustedMode, link == nil, listener == nil, reconnect.state == .backoff {
-            let now = uptime
+            let now = reconnectTime
             let target = candidateEndpoint ?? retryTarget
             if let target, reconnect.handle(.timer(reconnect.attempt), now:now).connect != nil {
                 connect(NWConnection(to:target,using:.tcp),host:false)

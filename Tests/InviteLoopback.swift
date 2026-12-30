@@ -115,7 +115,12 @@ private actor DelayedTrustStore: DeviceKeyStore {
         b.tick()
         guard !b.online else { throw Problem("静默超过 45 秒仍在线") }
         try await wait("peer detects timeout") { !a.online }
+        b.tick()
+        guard b.status.contains("秒后重连") else { throw Problem("未到重试期限就开始连接") }
         advance(3600)
+        b.tick()
+        guard b.status == "正在验证对端…" else { throw Problem("睡眠期间已到期的重连仍在倒计时") }
+        print("PASS reconnect sleep · first tick after deadline starts handshake")
         try await wait("fresh handshake", seconds:12) {
             a.tick()
             b.tick()
