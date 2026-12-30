@@ -32,3 +32,26 @@ class RecoveryDetailsTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError) as caught:
                 check_inbox.recovery_details([dict(taskId="12345678", **fields)])
             self.assertNotIn("private", str(caught.exception))
+
+    def test_round_baselines_even_when_totals_match(self):
+        row = dict(taskId="ABCDEF12-private", direction="incoming", state="submitted",
+                   questionCount="2", reviewCount="1")
+        result = dict(trusted=True), None, [row], [], [], [], "summary"
+        baseline = [("abcdef12", "questions", "2"), ("ABCDEF12", "reviews", "1")]
+        with patch.object(check_inbox, "checked_lists", return_value=result), redirect_stdout(StringIO()):
+            check_inbox.check("project", "topic", expect=[1, 0, 0, 0], expect_rounds=baseline)
+            row["questionCount"] = "1"
+            with self.assertRaisesRegex(ValueError, "提问轮数不符"):
+                check_inbox.check("project", "topic", expect=[1, 0, 0, 0], expect_rounds=baseline)
+
+    def test_unknown_ambiguous_or_invalid_baselines(self):
+        row = dict(taskId="abcdef12-private", reviewCount="0")
+        zero = ("ABCDEF12", "reviews", "0")
+        for rows, checks in [([], [zero]), ([row, row], [zero]), ([row], [zero, zero]),
+                             ([row], [("abcdef12", "questions", "0")]),
+                             ([row], [("abcdef12", "reviews", "00")]),
+                             ([row], [("abcdef12", "invalid", "0")]),
+                             ([row], [("abc", "reviews", "0")])]:
+            with self.subTest(checks=checks), self.assertRaises(ValueError) as caught:
+                check_inbox.check_rounds(rows, checks)
+            self.assertNotIn("private", str(caught.exception))

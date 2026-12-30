@@ -181,7 +181,28 @@ def checked_lists(project, conversation, round_id=None):
     return start, before, rows, attention, sync, closed, summary
 
 
-def check(project, conversation, *, require_ready=False, expect=None):
+def check_rounds(rows, expectations):
+    seen = set()
+    for prefix, kind, count in expectations:
+        if (not re.fullmatch(r"[a-fA-F0-9]{8}", prefix) or kind not in ("questions", "reviews")
+                or not re.fullmatch(r"0|[1-9][0-9]{0,18}", count)):
+            raise ValueError("请指定八位十六进制单号前缀、questions 或 reviews 和非负整数轮数")
+        key = (prefix.upper(), kind)
+        if key in seen:
+            raise ValueError("同一原单的同类轮数只能指定一次")
+        seen.add(key)
+        matches = [row for row in rows if row["taskId"][:8].upper() == key[0]]
+        if len(matches) != 1:
+            raise ValueError(f"{prefix} 未匹配唯一原单，请在本机核对完整单号")
+        field, label = ("questionCount", "提问") if kind == "questions" else ("reviewCount", "评审")
+        actual = matches[0].get(field)
+        if actual is None:
+            raise ValueError(f"{prefix} 未返回{label}轮数，请打开原单核对")
+        if actual != count:
+            raise ValueError(f"{prefix} {label}轮数不符，预期 {count}，实际 {actual}")
+
+
+def check(project, conversation, *, require_ready=False, expect=None, expect_rounds=None):
     start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start.get(side, {})
@@ -207,6 +228,7 @@ def check(project, conversation, *, require_ready=False, expect=None):
     counts = [len(rows), len(attention), len(sync), len(closed)]
     if expect is not None and counts != list(expect):
         raise ValueError(f"清单计数不符，预期 {list(expect)}，实际 {counts}")
+    check_rounds(rows, expect_rounds or [])
     print("PASS 本机筛选与全量摘要一致 · 双机仍需独立核对")
 
 
@@ -217,8 +239,11 @@ if __name__ == "__main__":
     parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
     parser.add_argument("--expect", action=StoreOnce, nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
                         help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
+    parser.add_argument("--expect-rounds", action="append", nargs=3, metavar=("PREFIX", "KIND", "COUNT"),
+                        help="按八位单号前缀核对 questions 或 reviews 轮数，可重复指定")
     args = parser.parse_args()
     try:
-        check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect)
+        check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect,
+              expect_rounds=args.expect_rounds)
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError) as exc:
         sys.exit(f"未通过 · {exc}")
