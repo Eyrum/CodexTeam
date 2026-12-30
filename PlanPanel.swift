@@ -101,8 +101,22 @@ import UniformTypeIdentifiers
             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
         Spacer()
         Text(current.id.uuidString.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
+        if problem.isEmpty {
+            let blockers = progress.archiveBlockers.filter { !current.archived || $0.conflict }
+            if !blockers.isEmpty {
+                Menu(current.archived ? "恢复前核对（\(blockers.count)）" : "归档前核对（\(blockers.count)）") {
+                    ForEach(blockers) { item in
+                        Button(item.label) {
+                            filter = .all
+                            query = item.id.uuidString
+                            expanded = Set(progress.chains.filter { $0.matchesHistory(query) }.map(\.id))
+                        }
+                    }
+                }.fixedSize()
+            }
+        }
         Button(current.archived ? "恢复归档…" : "归档…") { confirmArchive = true }
-            .disabled(!problem.isEmpty || !progress.conflicts.isEmpty)
+            .disabled(!problem.isEmpty || (current.archived ? !progress.conflicts.isEmpty : !progress.archiveBlockers.isEmpty))
             .confirmationDialog(current.archived ? "恢复父任务并允许继续分派？" : "归档父任务并停止新分派？",
                                 isPresented:$confirmArchive,titleVisibility:.visible) {
                 Button(current.archived ? "恢复" : "归档") { toggleArchive(current) }

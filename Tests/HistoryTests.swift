@@ -170,7 +170,11 @@ private func testPlanHistory(_ url: URL) throws {
         try db.saveJob(end,replacing:job,in:"member-\(member)")
         return try snapshot().children.first { $0.id == job.id }!
     }
+    let empty = try snapshot()
+    precondition(empty.archiveBlockers.isEmpty)
     let first = try rejected(assign(1),member:1)
+    let closed = try snapshot()
+    precondition(closed.archiveBlockers.isEmpty)
     let independent = try rejected(assign(1),member:1)
     let second = try rejected(assign(2,after:first),member:2)
     let last = try assign(1,after:second)
@@ -213,6 +217,14 @@ private func testPlanHistory(_ url: URL) throws {
     precondition(both.exceptionChains.map(\.id) == [first.id, independent.id])
     precondition(both.isPending(chain.current) && both.isPending(chain.history[0]) && !both.isPending(chain.history[1]))
     precondition(both.pendingChains[0].matches(second.id.uuidString) && both.pendingChains[0].matches(last.id.uuidString))
+    precondition(before.archiveBlockers.map(\.id) == [last.id])
+    precondition(disputed.archiveBlockers.filter(\.conflict).map(\.id) == [first.id,second.id])
+    let blockers = both.archiveBlockers
+    precondition(blockers.map(\.id) == [first.id,last.id])
+    precondition(blockers[0].pending && blockers[0].conflict && !blockers[0].open)
+    precondition(blockers[1].open && !blockers[1].conflict && !blockers[1].pending)
+    precondition(chain.matchesHistory(blockers[0].id.uuidString))
+    print("PASS archive preflight · empty, closed, live conflicts and historical pending conflict")
     let cleared = try db.acknowledge(first.id,revision:revision,in:first.scope)
     precondition(cleared)
     let received = try snapshot()
