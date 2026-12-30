@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from uuid import UUID
+from uuid import UUID, uuid4
 
 if __package__:
     from . import check_inbox
@@ -124,8 +124,43 @@ def save(record, path):
     validate(record)
     raw = encoded(record)
     require(len(raw) <= LIMIT, "清单超过 1 MiB，请保留原单并人工核对")
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
-        output.write(raw)
+    # Keep incomplete writes out of the final JSON path. Both names use the
+    # same directory descriptor even if the parent is renamed during export.
+    folder, name = os.path.split(os.fsdecode(path))
+    require(name not in ("", ".", ".."), "请指定新的清单文件名")
+    parent = os.open(folder or ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        stage = ".CodexTeam-" + uuid4().hex + ".tmp"
+        fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=parent)
+        original = os.fstat(fd)
+
+        def staged_file_present():
+            try:
+                return os.path.samestat(original, os.stat(stage, dir_fd=parent, follow_symlinks=False))
+            except FileNotFoundError:
+                return False
+
+        try:
+            with os.fdopen(fd, "w+b") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(fd)
+                output.seek(0)
+                require(output.read(LIMIT + 1) == raw, "写入后内容不符，未导出清单")
+            require(staged_file_present(), "临时文件已变化，请重新导出")
+            # Creating a hard link fails if the destination appeared meanwhile.
+            # Never fall back to replace() or a second write at the final path.
+            try:
+                os.link(stage, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            except FileExistsError:
+                raise
+            except OSError:
+                raise ValueError("无法保存完整清单，请换用支持硬链接的可写本机目录") from None
+        finally:
+            if staged_file_present():
+                os.unlink(stage, dir_fd=parent)
+    finally:
+        os.close(parent)
 
 
 def load(path):
