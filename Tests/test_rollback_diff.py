@@ -167,6 +167,26 @@ class RollbackDiffTests(unittest.TestCase):
         self.db.execute("DROP TABLE development_inbound_conflict")
         self.assertIn("无法完整比较", self.report(self.save("old"), 1))
 
+    def test_pinned_pair_is_ordered_and_private(self):
+        self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',0)")
+        after = self.save("after")
+        old = snapshot.digest(self.before / snapshot.DATABASE)
+        new = snapshot.digest(after / snapshot.DATABASE)
+        paths = [str(self.before), str(after)]
+        flags = ["--expect-sha256", old.upper(), new]
+        for argv, code in [(paths + flags, 1), (paths[::-1] + flags, 2),
+                           (paths + flags + flags, 2), (paths + flags[:2] + [old], 2),
+                           (paths + flags[:2] + ["private"], 2)]:
+            with self.subTest(code=code), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rollback_diff.main(argv), code)
+                if code == 2:
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("SHA-256", err.getvalue())
+                else:
+                    self.assertIn("共享事件新增 1 条", out.getvalue())
+                for private in (old, new, "private", str(self.root)):
+                    self.assertNotIn(private, (err.getvalue() + out.getvalue()).lower())
+
     def test_same_or_corrupt_backup(self):
         self.report(self.before, 2)
         after = self.save("private-after")

@@ -22,7 +22,7 @@ class UpgradeChecks(unittest.TestCase):
             before, after = root / "before", root / "after"
             before.mkdir()
             after.mkdir()
-            digests = {}
+            digests, after_digests = {}, {}
             for side in ("a", "b"):
                 source = root / f"{side}.sqlite"
                 with closing(sqlite3.connect(source)) as db:
@@ -41,8 +41,8 @@ class UpgradeChecks(unittest.TestCase):
                     db.execute("INSERT INTO development VALUES('scope',?,?)",
                                (EXTRA, json.dumps(dict(taskId=EXTRA))))
                     db.commit()
-                    snapshot.backup(source, after / side)
-            check_rollback_cli(root, before, after, digests)
+                    after_digests[side] = snapshot.backup(source, after / side)["sha256"]
+            check_rollback_cli(root, before, after, digests, after_digests)
 
     def test_sender_sync_cannot_hide_behind_correct_recipient(self):
         def call(side, name):

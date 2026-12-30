@@ -53,8 +53,8 @@ def read_plans(db):
     return groups
 
 
-def read_records(directory):
-    metadata = snapshot.verify(directory)
+def read_records(directory, expected_sha256=None):
+    metadata = snapshot.verify(directory, expected_sha256=expected_sha256)
     path = directory / snapshot.DATABASE
     jobs = {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
@@ -84,11 +84,11 @@ def read_records(directory):
     return jobs, snapshot.INBOUND in metadata["counts"], events, plans
 
 
-def compare(before, after):
+def compare(before, after, *, expected=(None, None)):
     if (before / snapshot.DATABASE).samefile(after / snapshot.DATABASE):
         raise ValueError("same database")
-    old, old_conflicts, old_events, old_plans = read_records(before)
-    new, new_conflicts, new_events, new_plans = read_records(after)
+    old, old_conflicts, old_events, old_plans = read_records(before, expected[0])
+    new, new_conflicts, new_events, new_plans = read_records(after, expected[1])
     added = len(new.keys() - old.keys())
     missing = len(old.keys() - new.keys())
     common = old.keys() & new.keys()
@@ -142,11 +142,19 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="只读比较同一台 Mac 升级前后的两份独立备份，按历史分区和原单统计差异")
     parser.add_argument("before", type=Path, help="升级前的备份目录")
     parser.add_argument("after", type=Path, help="升级后的备份目录")
+    parser.add_argument("--expect-sha256", nargs=2, action="append", metavar=("BEFORE", "AFTER"),
+                        help="按顺序核对升级前、升级后创建备份时另存的两个 SHA-256")
     options = parser.parse_args(args)
+    if options.expect_sha256 and len(options.expect_sha256) != 1:
+        print("只能指定一组升级前后的 SHA-256", file=sys.stderr)
+        return 2
     try:
-        pending, lines = compare(options.before, options.after)
+        expected = options.expect_sha256[0] if options.expect_sha256 else (None, None)
+        pending, lines = compare(options.before, options.after, expected=expected)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
         print("无法比较，请分别验证两份独立备份，确认使用不同的数据库文件。", file=sys.stderr)
+        if options.expect_sha256:
+            print("请核对另存的 SHA-256 和升级前后目录的顺序。", file=sys.stderr)
         return 2
     print(*lines, sep="\n")
     print("待核对" if pending else "已比较的开发单、共享事件和分工交接记录一致", "· 未核对成员备注和主题设置等其他记录，不能据此直接回退")
