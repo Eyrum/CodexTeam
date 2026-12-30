@@ -197,6 +197,28 @@ def check_saved_orders(root, task, revision, extra=None):
                     f"{side} 端待同步分区、单号或版本不符")
 
 
+def check_saved_review(root, review, task, *, unconfirmed, baseline=None):
+    # A conversation query can hide a changed sender copy or a second partition.
+    # Inspect both stopped stores and keep the pre-upgrade evidence in memory.
+    evidence = {}
+    for side in ("a", "b"):
+        with closing(sqlite3.connect(database(root, side).as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT s,j,p FROM e WHERE i=?", (review,)).fetchall()
+            require(len(rows) == 1, f"{side} 端原评审丢失或重复")
+            scope, raw, flag = rows[0]
+            require(db.execute("SELECT s FROM development WHERE i=?", (task,)).fetchall() == [(scope,)],
+                    f"{side} 端原评审和原单分区不一致")
+            require(type(flag) is int and flag == int(side == "a" and unconfirmed),
+                    f"{side} 端原评审确认标记不符")
+            event = json.loads(raw, object_pairs_hook=snapshot.unique_fields)
+            require(isinstance(event, dict) and event.get("id") == review and event.get("text") == "升级前评审",
+                    f"{side} 端原评审编号或正文不符")
+            evidence[side] = (scope, event)
+            if baseline is not None:
+                require(evidence[side] == baseline[side], f"{side} 端原评审分区或内容变化")
+    return evidence
+
+
 def check_legacy_snapshot(root, source):
     """Check the CLI display against the actual build 15 database, before migration."""
     saved, restored = root / "snapshot-15", root / "restored-15"
@@ -289,6 +311,7 @@ def rehearse(root, previous):
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
     check_saved_orders(live, task, revision)
+    original_review = check_saved_review(live, review, task, unconfirmed=True)
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
     if old == 15:
         check_legacy_snapshot(root, database(live, "b"))
@@ -324,6 +347,7 @@ def rehearse(root, previous):
         require(extra != task, "新旧单号相同")
         check_orders(call, task, extra)
     check_saved_orders(live, task, revision, extra)
+    check_saved_review(live, review, task, unconfirmed=False, baseline=original_review)
     after_sha256 = {}
     for side in ("a", "b"):
         after_sha256[side] = snapshot.backup(database(live, side), after / side)["sha256"]
@@ -367,9 +391,7 @@ def rehearse(root, previous):
             state = call("b", "dev_status", taskId=task)
             require(state["syncPending"] and state["text"] == "升级前原单", "原单内容或同步标记变化")
         check_saved_orders(restored, task, revision, added)
-        with closing(sqlite3.connect(database(restored, "a").as_uri() + "?mode=ro", uri=True)) as db:
-            require(db.execute("SELECT p FROM e WHERE i=?", (review,)).fetchall() == [(int(added is None),)],
-                    "未确认评审状态与对应版本不符")
+        check_saved_review(restored, review, task, unconfirmed=added is None, baseline=original_review)
         print(f"PASS {label} · 构建 {build} · 开发单 {1 + int(added is not None)} · 待同步 1", flush=True)
     with closing(sqlite3.connect(database(live, "b").as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA user_version").fetchone() == (2,), "恢复时覆盖了异常库")
