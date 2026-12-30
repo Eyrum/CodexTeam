@@ -35,6 +35,19 @@ import Foundation
         return min(remaining, max(0, entry.limit - entry.used))
     }
 
+    enum Restriction: String {
+        case session = "本次启动的总次数已用完"
+        case paused = "此成员的项目上限为 0"
+        case project = "此成员已达到项目上限"
+    }
+
+    // Keep local policy details out of responses sent to a peer.
+    func restriction(for project: Project?) -> Restriction? {
+        guard remaining > 0 else { return .session }
+        guard let project, available(project) == 0 else { return nil }
+        return current(project).limit == 0 ? .paused : .project
+    }
+
     func setLimit(_ limit: Int, for project: Project) throws {
         guard (0...Self.maximum).contains(limit) else { throw Problem("项目上限须为 0 到 8 次") }
         let previous = current(project).limit
