@@ -1153,7 +1153,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     send(Packet(id: id, kind: "ok", text: "评审已发布", topic: topic))
                     return
                 }
-                try quota.consume(quotaProject,reserve:reserveEvent)
+                try quota.consume(quotaProject,topic:topic,action:msg.kind == "ask" ? .ask : .delegate,reserve:reserveEvent)
                 busy = true
                 record("接单 · \(msg.kind) · \(msg.text)")
                 send(Packet(id: id, kind: "accepted", text: "", topic: topic))
@@ -1373,7 +1373,7 @@ extension Peer {
         try validateDecision(item,binding:binding)
         guard supportsHelp, let request = item.helpToReview, let db, let scope else { throw Problem("当前无法处理求助") }
         guard !checking, !busy, waking == nil else { throw Problem("本机正在处理其他任务") }
-        try quota.consume(quotaProject) { try db.reserveHelpDraft(item,in:scope) }
+        try quota.consume(quotaProject,topic:topic,action:.draft) { try db.reserveHelpDraft(item,in:scope) }
         busy = true
         defer { busy = false }
         let text = try await generate(request.text)

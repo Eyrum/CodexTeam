@@ -11,9 +11,25 @@ import Foundation
         let projectId: String
     }
 
+    struct Charge: Identifiable, Equatable {
+        enum Action: String {
+            case ask = "提问"
+            case delegate = "文本委派"
+            case draft = "起草求助建议"
+        }
+
+        let id = UUID()
+        let date = Date()
+        let action: Action
+        let topic: String
+    }
+
     struct Usage: Equatable {
         var limit = ModelQuota.maximum
-        var used = 0
+        // At most eight entries across this app session. Do not retain
+        // request IDs, prompts, replies or credentials in the usage detail.
+        var charges: [Charge] = []
+        var used: Int { charges.count }
     }
 
     @Published private(set) var remaining: Int
@@ -68,11 +84,14 @@ import Foundation
 
     // The local event/draft must be reserved before charging. No suspension
     // between the budget check and debit, even when two members request help.
-    func consume(_ project: Project?, reserve: () throws -> Void) throws {
+    func consume(_ project: Project?, topic: Topic?, action: Charge.Action, reserve: () throws -> Void) throws {
+        if let project, topic?.projectId != project.projectId { throw Problem("项目已变化，请重新核对") }
         guard remaining > 0 else { throw Problem("本次启动的接单次数已用完") }
         guard available(project) > 0 else { throw Problem("当前成员在此项目的接单次数已用完") }
         try reserve()
-        if let project { usage[project,default:Usage()].used += 1 }
+        if let project, let topic {
+            usage[project,default:Usage()].charges.append(Charge(action:action,topic:topic.conversationId))
+        }
         remaining -= 1
     }
 }
