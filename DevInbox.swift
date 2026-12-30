@@ -183,3 +183,25 @@ struct RecoveryOverview {
         closed = items.filter { $0.matches(.closed) }.count
     }
 }
+
+// Keep a task ID across uncertain sends of the same draft. Editing either
+// field starts a new draft, even if the user later restores the old text.
+struct DevSubmissionDraft {
+    private(set) var taskID = UUID()
+    var repository = "" {
+        didSet { if !repository.utf8.elementsEqual(oldValue.utf8) { taskID = UUID() } }
+    }
+    var text = "" {
+        didSet { if !text.utf8.elementsEqual(oldValue.utf8) { taskID = UUID() } }
+    }
+
+    var fields: [String:String] {
+        ["taskId":taskID.uuidString, "repository":repository, "text":text]
+    }
+
+    mutating func acknowledge(_ sent: [String:String]) -> Bool {
+        guard sent == fields else { return false }
+        text = ""
+        return true
+    }
+}

@@ -1,6 +1,29 @@
 import Foundation
 
 func testDevInbox() throws {
+    var draft = DevSubmissionDraft()
+    draft.repository = "org/repo"
+    draft.text = "first"
+    let firstSend = draft.fields
+    let sentJob = try DevJob(request:firstSend)
+    let repeatedJob = try DevJob(request:draft.fields)
+    precondition(sentJob == repeatedJob && sentJob.id == draft.taskID)
+    draft.text = "next"
+    precondition(!draft.acknowledge(firstSend) && draft.text == "next")
+    draft.text = "first"
+    precondition(!draft.acknowledge(firstSend) && draft.text == "first")
+    let beforeRepoEdit = draft.fields
+    draft.repository = "org/second"
+    precondition(!draft.acknowledge(beforeRepoEdit) && draft.text == "first")
+    let submittedDraft = draft.fields
+    let sameText = draft.text
+    draft.text = sameText
+    precondition(draft.fields == submittedDraft)
+    precondition(draft.acknowledge(submittedDraft) && draft.text.isEmpty && draft.repository == "org/second")
+    draft.text = "first"
+    precondition(!draft.acknowledge(submittedDraft) && draft.text == "first")
+    print("PASS submission draft · stable retry ID, delayed receipt, repository edit and duplicate ACK")
+
     typealias Item = DevInboxItem
     func item(_ job: DevJob, _ sync: Item.Sync? = nil, execution: Item.Execution? = nil,
               waking: Bool = false, ready: Bool = true) -> Item {

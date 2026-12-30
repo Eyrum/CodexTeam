@@ -5,8 +5,7 @@ struct DevelopmentPanel: View {
     @ObservedObject var peer: Peer
     let topic: Topic
     @Environment(\.dismiss) private var dismiss
-    @State private var repository = ""
-    @State private var request = ""
+    @State private var submission = DevSubmissionDraft()
     @State private var message = ""
     @State private var waiting = false
     @State private var filter = DevInboxItem.Filter.all
@@ -218,14 +217,18 @@ struct DevelopmentPanel: View {
     private func send(_ action: String, _ fields: [String:String]) {
         do {
             let text = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
+            let binding = peer.bindingID
             waiting = true
             peer.submit(Packet(id:UUID(),kind:action,text:text,topic:topic)) { ok, result in
                 waiting = false
+                guard peer.bindingID == binding else { return }
                 message = ok ? "已同步开发单状态" : result
-                if ok && action == "dev_submit" {
-                    request = ""
-                    filter = .all
-                    search = ""
+                if ok, action == "dev_submit", let id = fields["taskId"] {
+                    message = "已确认送达 · " + id
+                    if submission.acknowledge(fields) {
+                        filter = .all
+                        search = ""
+                    }
                 }
             }
         } catch { message = error.localizedDescription }
@@ -528,11 +531,11 @@ struct DevelopmentPanel: View {
             }
             if peer.member == 1 && peer.supportsDevelopment {
                 HStack {
-                    TextField("GitHub owner/repo 或 codeup:组织/仓库",text:$repository)
-                    Button("发送开发单") { send("dev_submit",["repository":repository,"text":request]) }
-                        .disabled(peer.invites.pending || waiting || repository.isEmpty || request.isEmpty || request.utf8.count > 6000)
+                    TextField("GitHub owner/repo 或 codeup:组织/仓库",text:$submission.repository)
+                    Button("发送开发单") { send("dev_submit",submission.fields) }
+                        .disabled(peer.invites.pending || waiting || submission.repository.isEmpty || submission.text.isEmpty || submission.text.utf8.count > 6000)
                 }
-                TextField("开发目标、限制与验收要求，最多 6000 字节",text:$request,axis:.vertical)
+                TextField("开发目标、限制与验收要求，最多 6000 字节",text:$submission.text,axis:.vertical)
                     .lineLimit(2...4)
             } else if !peer.supportsDevelopment { Text("对端需升级至 v0.3.0 后再同步开发单。") }
             Divider()
