@@ -589,7 +589,8 @@ private struct InboxComparisonPanel: View {
             Text(role == .coordinator ? "A 端 · 发起方" : "B 端 · 回应方").font(.headline)
             Spacer()
             if let record = records[role] {
-                Text("\(record.jobs.count) 单 · 轮次 \(record.round.prefix(12))").monospacedDigit()
+                Text((record.state == "ready" ? "已就绪" : "等待绑定") + " · 轮次 \(record.round.prefix(12))")
+                    .monospacedDigit()
             }
             Button(records[role] == nil ? "选择清单…" : "重新选择…") {
                 side = role
@@ -627,6 +628,34 @@ private struct InboxComparisonPanel: View {
                     .foregroundStyle(.secondary)
                 source(.coordinator)
                 source(.participant)
+                if !records.isEmpty {
+                    Grid(horizontalSpacing:16,verticalSpacing:5) {
+                        GridRow {
+                            Text("导出端")
+                            Text("全部")
+                            Text("已关闭")
+                            Text("待同步")
+                            Text("待发")
+                            Text("冲突")
+                            Text("重叠")
+                        }.foregroundStyle(.secondary)
+                        ForEach([MemberInboxExport.Side.coordinator,.participant],id:\.self) { role in
+                            if let counts = records[role]?.counts {
+                                GridRow {
+                                    Text(role.rawValue)
+                                    Text("\(counts.total)")
+                                    Text("\(counts.closed)")
+                                    Text("\(counts.syncing)").bold()
+                                    Text("\(counts.pending)")
+                                    Text("\(counts.conflicts)")
+                                    Text("\(counts.overlap)")
+                                }
+                            }
+                        }
+                    }.font(.callout).monospacedDigit()
+                    Text("待同步按单去重。待发和冲突都包含重叠单。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Divider()
             if loading {

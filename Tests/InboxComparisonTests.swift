@@ -45,6 +45,18 @@ func testInboxComparison() throws {
         try check(issues.contains(label))
     }
 
+    try check(a.counts == .init(total:1,closed:1,pending:0,conflicts:0,overlap:0))
+    try check(conflicts.counts.syncing == 1 && conflicts.counts.pending == 1 && conflicts.counts.conflicts == 1)
+    let mixedCounts = try read(.participant,[
+        id:row(sync:"conflict"), other:row(sync:"conflict"),
+        digest:row("incoming","claimed",sync:"pending",accepted:false,closed:false),
+        String(repeating:"0",count:64):row()
+    ],waiting:true,overlap:1)
+    try check(mixedCounts.counts == .init(total:4,closed:3,pending:2,conflicts:2,overlap:1))
+    try check(mixedCounts.counts.syncing == 3)
+    try check(try read(.participant,[:]).counts == .init(total:0,closed:0,pending:0,conflicts:0,overlap:0))
+    print("PASS offline inbox counts · waiting, closed, overlapping pending/conflicts and empty")
+
     let original = String(decoding:try b.encoded(),as:UTF8.self)
     let variants = [
         ("\"jobs\":","\"private\":\"secret\",\"jobs\":"), ("\"closed\":true","\"closed\":true,\"closed\":true"),
