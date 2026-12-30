@@ -5,7 +5,6 @@ import http.client
 import json
 import re
 import sys
-import uuid
 import warnings
 from dataclasses import dataclass
 from typing import Optional
@@ -34,6 +33,17 @@ def sha(value):
     return value.lower()
 
 
+class VerificationParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse diagnostics can contain pasted identifiers and unknown options.
+        raise Unverified("参数缺失或格式不符，请用 --help 查看完整选项名和用法")
+
+
+def repository_id(value):
+    require(re.fullmatch(r"[1-9][0-9]*", value), "仓库 ID 须为不带前导零的正整数")
+    return int(value)
+
+
 class StoreOnce(argparse.Action):
     """A pasted delivery must never override a previous expectation."""
 
@@ -44,11 +54,11 @@ class StoreOnce(argparse.Action):
 
 
 def arguments(argv):
-    parser = argparse.ArgumentParser(description="只读核对云效中心版 Codeup MR 与当前版本的 CI")
+    parser = VerificationParser(allow_abbrev=False, description="只读核对云效中心版 Codeup MR 与当前版本的 CI")
     for key in ("organization", "upstream", "url", "author-id", "source-branch", "base", "task", "sha"):
         parser.add_argument("--" + key, required=True, action=StoreOnce)
     for key in ("source-id", "target-id"):
-        parser.add_argument("--" + key, required=True, type=int, action=StoreOnce)
+        parser.add_argument("--" + key, required=True, type=repository_id, action=StoreOnce)
     parser.add_argument("--base-sha", action=StoreOnce, help="复核时填首次读取的目标分支提交")
     parser.add_argument("--checks-in", choices=("source", "target"), action=StoreOnce,
                         help="额外核对来源库或目标库中该源提交的全部可见 Check Run")
@@ -72,10 +82,9 @@ def arguments(argv):
     args.sha = sha(args.sha)
     if args.base_sha is not None:
         args.base_sha = sha(args.base_sha)
-    try:
-        args.task = str(uuid.UUID(args.task))
-    except ValueError:
-        raise Unverified("需要开发单 UUID") from None
+    require(re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", args.task),
+            "需要带连字符的完整开发单 UUID")
+    args.task = args.task.lower()
     return args
 
 
