@@ -34,6 +34,41 @@ def environment(box, key, allow=False):
                 TEAM_TEST_ALLOW="1" if allow else "0")
 
 
+def run_tool(executable, root, env, side, packet, refused):
+    name = packet["params"]["name"]
+    label = f"{side} 端 {name}"
+    try:
+        raw = subprocess.check_output([executable, "--mcp"], input=json.dumps(packet) + "\n",
+                                      text=True, env=env, cwd=root, timeout=20, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{label} 超过 20 秒未返回") from None
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"{label} 进程退出码 {error.returncode}") from None
+    except (OSError, UnicodeError):
+        raise ValueError(f"{label} 无法启动或读取输出") from None
+
+    invalid = f"{label} 回执格式异常"
+    try:
+        reply = json.loads(raw)
+        require(reply["jsonrpc"] == "2.0" and type(reply["id"]) is int
+                and reply["id"] == packet["id"] and "error" not in reply, invalid)
+        result = reply["result"]
+        require(result["isError"] is refused, f"{label} 未按预期拒绝" if refused else f"{label} 调用失败")
+        content = result["content"]
+        require(isinstance(content, list) and len(content) == 1 and content[0]["type"] == "text", invalid)
+        text = content[0]["text"]
+        require(isinstance(text, str) and text.strip(), invalid)
+        if refused or name in ("context_publish", "receipt_recover"):
+            return text
+        data = json.loads(text)
+        expected = list if name in ("dev_list", "conversation_history") else dict
+        require(isinstance(data, expected) and (expected is dict or all(isinstance(row, dict) for row in data)),
+                invalid)
+        return data
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise ValueError(invalid) from None
+
+
 @contextmanager
 def paired(root, executable, key, allow=False):
     processes = []
@@ -45,7 +80,7 @@ def paired(root, executable, key, allow=False):
             if processes:
                 env["TEAM_PORT"] = expect(processes[0], "LISTEN ").split()[-1]
             processes.append(subprocess.Popen([executable, "--loopback"], cwd=root, env=env,
-                                              stdout=subprocess.PIPE, bufsize=0))
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
         for process in processes:
             expect(process, "已配对")
 
@@ -53,14 +88,7 @@ def paired(root, executable, key, allow=False):
             if name != "connection_status":
                 fields.update(projectId="fixture", conversationId="upgrade")
             packet = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=fields))
-            raw = subprocess.check_output([executable, "--mcp"], input=json.dumps(packet) + "\n",
-                                          text=True, env=environments[side], cwd=root, timeout=20)
-            response = json.loads(raw)["result"]
-            require(response["isError"] == refused, f"{side} 端 {name} 回执异常")
-            text = response["content"][0]["text"]
-            if refused or name in ("context_publish", "receipt_recover"):
-                return text
-            return json.loads(text)
+            return run_tool(executable, root, environments[side], side, packet, refused)
 
         info = call("a", "connection_status")
         require(info["online"] and not info["trusted"] and info["local"] == info["remote"], "测试节点版本不一致")
