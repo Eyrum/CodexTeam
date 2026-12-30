@@ -192,6 +192,7 @@ struct RuntimeInfo: Encodable, Equatable {
         inboxRevision = UUID()
         if remoteBinding != nil { clearIntake(.remote) }
         else { intakeVersion = UUID() } // Discard actions from the waiting state.
+        invalidateImportConsent()
         remoteBinding = value
         lifecycleBinding = value != nil && supportsLifecycle ? UUID() : nil
     }
@@ -257,8 +258,16 @@ struct RuntimeInfo: Encodable, Equatable {
     private var remoteImport: String?
     private var importUntil = 0.0
     var hasRemoteImport: Bool { remoteImport != nil }
-    var canImport: Bool {
-        online && trustedMode && topic != nil && remoteInfo?.capabilities.contains("legacyImportV1") == true
+    struct ImportTarget: Equatable, Identifiable {
+        let id: UUID
+        let remote: UUID?
+        let topic: Topic
+    }
+
+    var importTarget: ImportTarget? {
+        guard online, trustedMode, let topic, !waitingForTopic,
+              remoteInfo?.capabilities.contains("legacyImportV1") == true else { return nil }
+        return ImportTarget(id:bindingID,remote:remoteBinding,topic:topic)
     }
 
     let member: Int
@@ -361,6 +370,7 @@ struct RuntimeInfo: Encodable, Equatable {
         guard !invites.pending else { throw Problem("请先处理主题邀请") }
         guard topic == nil || selection == nil || selection == topic else { throw Problem("请先解除现有绑定") }
         try applyBinding(selection)
+        invalidateImportConsent()
         invites.clearStatus()
     }
 
@@ -401,8 +411,15 @@ struct RuntimeInfo: Encodable, Equatable {
         importNote = note
     }
 
-    func confirmImport(_ invitation: String) throws {
-        guard canImport, canNegotiate, !invites.pending, let topic, let scope, sessionSalt.count == 64 else {
+    private func invalidateImportConsent() {
+        if localImport != nil || remoteImport != nil {
+            clearImport("绑定已变化，旧历史迁移需双方重新确认。")
+        }
+    }
+
+    func confirmImport(_ invitation: String, for target: ImportTarget) throws {
+        guard target == importTarget else { throw Problem("绑定已变化，请重新核对迁移对象") }
+        guard canNegotiate, !invites.pending, let topic, let scope, sessionSalt.count == 64 else {
             throw Problem("请在空闲的可信连接中绑定同一主题")
         }
         let (_, _, key) = try Self.parseInvitation(invitation)
@@ -416,7 +433,7 @@ struct RuntimeInfo: Encodable, Equatable {
         localImport = (old, proof(host: listener == nil))
         importUntil = uptime + 120
         importNote = "已确认本机迁移，等待对端确认原邀请。"
-        send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic))
+        send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic, syncBinding:target.remote))
         finishImport()
     }
 
@@ -1099,7 +1116,9 @@ struct RuntimeInfo: Encodable, Equatable {
             invites = state
             if let reply { send(reply) }
         case "history_import":
-            guard canImport, msg.topic == topic, msg.text.utf8.count == 44 else { return }
+            // Older legacyImportV1 senders omit the destination binding.
+            guard importTarget != nil, msg.topic == topic, msg.text.utf8.count == 44,
+                  msg.syncBinding == nil || msg.syncBinding == bindingID else { return }
             if uptime >= importUntil { clearImport() }
             remoteImport = msg.text
             if localImport == nil {
