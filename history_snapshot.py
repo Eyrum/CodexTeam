@@ -71,13 +71,22 @@ def check_schema(db):
 def check_plans(db):
     # These links have no foreign keys in version 1. A valid SQLite file can
     # still have a missing assignment or join two unrelated pieces of work.
+    # Check the logical keys even when a rebuilt table lacks its unique indexes.
+    # A middle job may be both successor and predecessor, once on each side.
+    for table, column, label in (("dev_plan", "id", "父任务"), ("dev_child", "i", "分工原单"),
+                                 ("dev_handoff", "previous", "交接原单"),
+                                 ("dev_handoff", "successor", "交接接续单")):
+        if db.execute(f"SELECT 1 FROM {table} GROUP BY {column} COLLATE BINARY "
+                      f"HAVING count(*) > 1 OR typeof({column}) != 'text' OR {column} = '' LIMIT 1").fetchone():
+            raise ValueError(f"{label}编号重复或无效")
     if db.execute("""SELECT 1 FROM dev_plan
                      WHERE json_extract(j,'$.id') IS NOT id LIMIT 1""").fetchone():
         raise ValueError("父任务与原记录不匹配")
     if db.execute("""SELECT 1 FROM dev_child c
                      LEFT JOIN dev_plan p ON p.id=c.parent
                      LEFT JOIN development d ON d.s=c.s AND d.i=c.i
-                     WHERE p.id IS NULL OR d.i IS NULL OR c.member NOT BETWEEN 1 AND 4
+                     WHERE p.id IS NULL OR d.i IS NULL
+                        OR typeof(c.member) != 'integer' OR c.member NOT BETWEEN 1 AND 4
                         OR json_extract(d.j,'$.taskId') IS NOT c.i
                         OR json_type(d.j,'$.incoming') IS NOT 'false' LIMIT 1""").fetchone():
         raise ValueError("分工缺少父任务或与原开发单不匹配")

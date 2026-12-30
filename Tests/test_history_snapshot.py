@@ -798,6 +798,10 @@ class HistorySnapshotTests(unittest.TestCase):
                 ("UPDATE dev_plan SET j='{}' WHERE id='work'", "父任务"),
                 ("DELETE FROM development WHERE i='old'", "分工"),
                 ("UPDATE development SET j='{}' WHERE i='old'", "分工"),
+                ("INSERT INTO dev_plan SELECT * FROM dev_plan", "父任务"),
+                ("INSERT INTO dev_child SELECT * FROM dev_child", "分工"),
+                ("UPDATE dev_child SET member=NULL WHERE i='old'", "分工"),
+                ("UPDATE dev_child SET member=1.5 WHERE i='old'", "分工"),
                 ("UPDATE dev_child SET member=5 WHERE i='old'", "分工"),
                 ("UPDATE dev_child SET member=2 WHERE i='old'", "原成员"),
                 ("DELETE FROM dev_child WHERE i='old'", "交接"),
@@ -811,6 +815,30 @@ class HistorySnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, reason):
                     snapshot.check_plans(db)
                 db.rollback()
+
+    def test_linear_handoff_and_ambiguous_links(self):
+        self.add_handoff()
+        # All three members have different scopes. Each individual edge is valid.
+        self.db.execute("UPDATE development SET j=json_set(j,'$.state','blocked','$.accepted',json('false')) WHERE i='new'")
+        job = json.dumps(dict(taskId="last", incoming=False, state="pending"))
+        self.db.execute("INSERT INTO development VALUES('three','last',?)", (job,))
+        self.db.execute("INSERT INTO dev_child VALUES('work',3,'three','last')")
+        self.db.execute("INSERT INTO dev_handoff VALUES('new','last')")
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        self.assertEqual(snapshot.verify(self.copy)["counts"]["dev_handoff"], 2)
+        for removed, reason in (("new", "交接原单"), ("old", "交接接续单")):
+            with self.subTest(removed=removed):
+                self.db.execute("DELETE FROM dev_handoff WHERE previous=?", (removed,))
+                self.db.execute("INSERT INTO dev_handoff VALUES('old','last')")
+                with self.assertRaisesRegex(ValueError, reason):
+                    snapshot.check_plans(self.db)
+                self.db.rollback()
+        self.db.execute("INSERT INTO dev_handoff VALUES('old','new')")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "交接原单"):
+            snapshot.backup(self.source, self.destination)
+        self.assertFalse(self.destination.exists())
 
     def test_detached_handoff_stops_backup_and_restore(self):
         self.add_handoff()
