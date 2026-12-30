@@ -1,5 +1,6 @@
 """Compare the running Mac app's read-only development lists without invoking a model."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -120,10 +121,18 @@ def read_lists(project, conversation, round_id=None):
     return start, before, *replies, after, finish
 
 
+def task_labels(rows):
+    # Keep the eight-character disclosure limit even when prefixes collide.
+    prefixes = [row["taskId"][:8] for row in rows]
+    counts = Counter(prefix.upper() for prefix in prefixes)
+    return [prefix if counts[prefix.upper()] == 1 else f"{prefix}#{index}"
+            for index, prefix in enumerate(prefixes, 1)]
+
+
 def recovery_details(rows):
     # dev_list is local. dev_status could refresh an outgoing job from the peer.
     details = []
-    for row in rows:
+    for label_id, row in zip(task_labels(rows), rows):
         fields = []
         if "replaying" in row:
             if row["replaying"] != "true" or row.get("sync") != "pending":
@@ -138,7 +147,7 @@ def recovery_details(rows):
                 raise ValueError("提问或评审轮数无效，请核对运行版本")
             fields.append(f"{label} {count} 轮")
         if fields:
-            details.append(" · ".join([row["taskId"][:8], *fields]))
+            details.append(" · ".join([label_id, *fields]))
     return details
 
 
@@ -168,7 +177,11 @@ def checked_lists(project, conversation, round_id=None):
     start, before, rows, attention, sync, closed, end, after, finish = read_lists(project, conversation, round_id)
     if start != finish or not start["online"] or rows != end or before != after:
         raise ValueError("核对期间连接、主题绑定或开发单发生变化，请等回执稳定后重试")
-    if len({row["taskId"] for row in rows}) != len(rows):
+    identifiers = [row.get("taskId") for row in rows]
+    if not all(isinstance(value, str) and re.fullmatch(
+            r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", value) for value in identifiers):
+        raise ValueError("任务 ID 格式无效，请核对本机应用和 MCP 版本")
+    if len({UUID(value) for value in identifiers}) != len(rows):
         raise ValueError("同一主题出现重复任务 ID")
     if any(row.get("sync") not in (None, "pending", "conflict") for row in rows):
         raise ValueError("开发单同步标记未知，请核对运行版本")
@@ -192,6 +205,9 @@ def check(project, conversation, *, require_ready=False, expect=None):
           comparison.get(tool.get("state"), "版本信息不全，请核对本机应用与 MCP 配置"))
     print("可信连接" if start["trusted"] else "普通邀请")
     print(summary)
+    labels = task_labels(rows)
+    if any("#" in label for label in labels):
+        print("单号前缀重复，# 后为本次本机清单行号。跨端请打开原单核对完整编号。")
     details = recovery_details(rows)
     if details:
         print("本机原单核对 · 仅列已返回的补发标记和轮数，回复及正文请打开原单确认")
@@ -199,9 +215,9 @@ def check(project, conversation, *, require_ready=False, expect=None):
             print(line)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")
     print("ID 前缀   方向      状态       待办 / 同步 / 执行 / 验收 / 关闭")
-    for row in rows:
+    for label_id, row in zip(labels, rows):
         flags = " / ".join(row.get(key, "-") for key in ("attention", "sync", "execution", "accepted", "closed"))
-        print(row["taskId"][:8], row["direction"], row["state"], flags)
+        print(label_id, row["direction"], row["state"], flags)
     if require_ready and (snapshot is None or snapshot["state"] != "ready"):
         raise ValueError("无法确认双方已就绪，请核对可信连接、版本和主题绑定")
     counts = [len(rows), len(attention), len(sync), len(closed)]
