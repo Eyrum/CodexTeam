@@ -59,13 +59,18 @@ extension InviteLoopback {
             arguments["conversationId"] = target.conversationId
             try await callMCP(peer,name,arguments,rejection:rejection)
         }
-        func checkLists(_ topic: Topic, count: Int) async throws {
+        func checkLists(_ topic: Topic, closedOrder: UUID? = nil) async throws {
+            let count = closedOrder == nil ? 0 : 1
             let summary = "全部 \(count) · 待我处理 0 · 待同步 0 · 已关闭 \(count)"
             for peer in peers {
                 let output = try await runInboxTool(peer,topic:topic,arguments:[
-                    "Tests/check_inbox.py",topic.projectId,topic.conversationId
+                    "Tests/check_inbox.py",topic.projectId,topic.conversationId,
+                    "--require-ready","--expect",String(count),"0","0",String(count)
                 ])
+                let rounds = output.components(separatedBy:"\n").filter { $0.contains(" · 提问 ") }
+                let expected = closedOrder.map { ["\($0.uuidString.prefix(8)) · 提问 2 轮"] } ?? []
                 guard output.contains("可信连接"), output.contains("与本机应用一致"),
+                      rounds == expected, output.contains("本机原单核对") == (closedOrder != nil),
                       output.contains("双方已绑定同一主题"), output.contains(summary),
                       output.contains("PASS 本机筛选与全量摘要一致"), ready(topic)
                 else { throw Problem("主题往返 · \(topic.conversationId) 清单不符") }
@@ -99,7 +104,11 @@ extension InviteLoopback {
         for peer in peers { try peer.bind(original) }
         try await wait("topic roundtrip original") { ready(original) }
 
-        let taskID = UUID(), repository = "demo/project"
+        let repository = "demo/project"
+        var draft = DevSubmissionDraft()
+        draft.repository = repository
+        draft.text = "topic roundtrip fixture"
+        let taskID = draft.taskID
         let task = ["taskId":taskID.uuidString]
         func current(_ peer: Peer) throws -> (job: DevJob, binding: UUID) {
             guard peer.jobs.count == 1, let job = peer.jobs.first, job.id == taskID,
@@ -121,8 +130,20 @@ extension InviteLoopback {
             try peer.confirmLifecycle(action,job:job,binding:binding,note:note)
         }
 
+        let sentDraft = draft.fields
+        try await mcp(a,"dev_submit",sentDraft,rejection:"taskId=\(taskID) · 对端未开启新开发单")
+        guard a.jobs.map(\.id) == [taskID], a.jobs.first?.state == .sending, b.jobs.isEmpty,
+              draft.fields == sentDraft else { throw Problem("开发单草稿 · 拒收后原编号或草稿变化") }
         b.setIntake(.development,enabled:true,version:b.intakeVersion)
-        try await mcp(a,"dev_submit",task.merging(["repository":repository,"text":"topic roundtrip fixture"]) { old,_ in old })
+        try await mcp(a,"dev_submit",draft.fields)
+        draft.text = "edited before handling the receipt"
+        guard !draft.acknowledge(sentDraft), draft.text == "edited before handling the receipt",
+              draft.taskID != taskID else { throw Problem("开发单草稿 · 原回执清空了新草稿") }
+        try await mcp(a,"dev_submit",sentDraft)
+        guard a.jobs.map(\.id) == [taskID], a.jobs.first?.state == .pending, b.jobs.map(\.id) == [taskID] else {
+            throw Problem("开发单草稿 · 按原编号重试产生重复单")
+        }
+        print("PASS E2E draft retry · same order ID on both peers after refusal and old receipt")
         let incoming = try current(b).job
         guard incoming.incoming && incoming.state == .pending else { throw Problem("主题往返 · 原单方向或状态不符") }
         try b.decide(incoming,approve:true)
@@ -134,6 +155,31 @@ extension InviteLoopback {
         let answer = DevClarification(questionId:question.questionId,text:"只读检查")
         let help = DevClarification(questionId:UUID(),text:"如何核对恢复？",kind:.help)
         let advice = DevClarification(questionId:help.questionId,text:"比对进度和问答",kind:.advice)
+        func checkOverview(expectOrder: Bool, staleBindings: [UUID]) throws {
+            for (peer, stale) in zip(peers,staleBindings) {
+                let version = peer.intakeVersion
+                guard peer.canRecoverReceipt, peer.recoveryOverview(for:stale) == nil,
+                      let overview = peer.recoveryOverview(for:peer.bindingID),
+                      overview.attention == 0, overview.sync == 0,
+                      overview.closed == (expectOrder ? 1 : 0), overview.rows.count == overview.closed,
+                      peer.intake.isEmpty, peer.intakeVersion == version else {
+                    throw Problem("恢复核对 · 绑定、接单权限或分组计数不符")
+                }
+                if expectOrder {
+                    guard let row = overview.rows.first, row.id == taskID,
+                          row.sequence == 2, row.questions == 2, row.answers == 2 else {
+                        throw Problem("恢复核对 · 原单编号、进度或问答数量不符")
+                    }
+                }
+                for round in [question,help] {
+                    let query = "q:" + round.questionId.uuidString.prefix(8).lowercased()
+                    let matches = peer.inbox.filter { $0.matches(.closed) && $0.matchesSearch(query) }
+                    guard matches.map(\.id) == (expectOrder ? [taskID] : []) else {
+                        throw Problem("恢复核对 · 问答搜索未限定在当前主题")
+                    }
+                }
+            }
+        }
         func discuss(_ peer: Peer, _ name: String, _ item: DevClarification) async throws {
             try await mcp(peer,name,task.merging(["questionId":item.questionId.uuidString,"text":item.text]) { old,_ in old })
         }
@@ -163,16 +209,20 @@ extension InviteLoopback {
             }
         }
         let saved = peers.map(\.jobs)
-        try await checkLists(original,count:1)
+        try await checkLists(original,closedOrder:taskID)
         b.setIntake(.development,enabled:false,version:b.intakeVersion)
         b.setIntake(.review,enabled:true,version:b.intakeVersion)
         try await mcp(a,"context_publish",["text":"original review"])
         let oldVersion = b.intakeVersion
+        let originalBindings = peers.map(\.bindingID)
 
         try a.bind(nil)
         try a.bind(empty)
         try await wait("topic roundtrip waiting") {
             a.waitingForTopic && b.waitingForTopic && b.intake.isEmpty
+        }
+        guard peers.allSatisfy({ !$0.canRecoverReceipt && $0.recoveryOverview(for:$0.bindingID) == nil }) else {
+            throw Problem("恢复核对 · 对端尚未就绪时可以取回回执或查看摘要")
         }
         let waitingVersion = b.intakeVersion
         b.setIntake(.review,enabled:true,version:waitingVersion)
@@ -195,12 +245,13 @@ extension InviteLoopback {
             else { throw Problem("主题往返 · 接单权限或授权记录不符") }
         }
         try checkIntakeHistory(closedHistory)
-        try await checkLists(empty,count:0)
+        try await checkLists(empty)
+        try checkOverview(expectOrder:false,staleBindings:originalBindings)
 
         for peer in peers {
             try await mcp(peer,"dev_list",[:],rejection:"项目或主题未绑定或不匹配，已拒绝请求")
         }
-        try await checkLists(empty,count:0)
+        try await checkLists(empty)
         try await mcp(a,"context_publish",["text":"blocked review"],topic:empty,rejection:"对端未开启共享评审")
         try checkIntakeHistory(closedHistory)
 
@@ -221,14 +272,18 @@ extension InviteLoopback {
         a.connectionLost("topic roundtrip test")
         try await wait("topic roundtrip detached") { !a.online && !b.online }
         try await wait("topic roundtrip reconnected",seconds:10) { ready(empty) }
-        try await checkLists(empty,count:0)
+        try await checkLists(empty)
         try checkIntakeHistory(finalHistory)
+        try checkOverview(expectOrder:false,staleBindings:originalBindings)
+        let emptyBindings = peers.map(\.bindingID)
         for peer in peers { try peer.bind(nil) }
         for peer in peers { try peer.bind(original) }
         try await wait("topic roundtrip recovered") { ready(original) }
-        try await checkLists(original,count:1)
+        try await checkLists(original,closedOrder:taskID)
         try checkIntakeHistory(finalHistory)
+        try checkOverview(expectOrder:true,staleBindings:emptyBindings)
         guard peers.map(\.jobs) == saved else { throw Problem("主题往返 · 原单恢复不符") }
+        print("PASS E2E recovery overview · both peers, waiting gate, scoped search and restored order counts")
         print("PASS E2E topic roundtrip · stale intake, empty inbox, scoped refusal, reconnect and restored order")
     }
 

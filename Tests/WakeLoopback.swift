@@ -87,6 +87,22 @@ import CryptoKit
         }
         try git("remote","add","upstream","https://github.com/fixture-org/demo.git")
         let retry = try ProjectWake(directory:repo,job:job,topic:topic)
+        try git("branch",retry.branch)
+        try git("pack-refs","--all")
+        do {
+            try await b.approveAndWake(retry,binding:binding,executable:app.path)
+            throw Problem("Approved despite an existing task branch")
+        } catch let issue as Problem where issue.localizedDescription.contains("本单任务分支已存在") {
+            guard b.jobs.first == job, try mirror.jobs(in:scope).first?.state == .pending,
+                  b.waking == nil, b.runningJob == nil, b.sessionURL(job) == nil,
+                  try ProjectWake.git(repo,["branch","--show-current"]) == "main",
+                  try ProjectWake.git(repo,["rev-parse","refs/heads/" + retry.branch]) == retry.head,
+                  try ProjectWake.git(repo,["status","--porcelain"]).isEmpty else {
+                throw Problem("Task branch collision changed either order, launched a session or changed the repo")
+            }
+        }
+        try git("branch","-m",retry.branch,"fixture-preserved")
+        print("PASS E2E wake branch collision · both orders pending, no session, packed branch preserved")
         let observe = Task {
             var phases = [String]()
             var seq = 0

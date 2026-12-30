@@ -306,8 +306,7 @@ private struct PendingReceiptsButton: View {
     }
 
     private func recover(_ item: HistoryStore.PendingReceipt) {
-        guard binding == peer.bindingID, peer.topic == topic, !peer.waitingForTopic,
-              !peer.invites.pending, !waiting else { return }
+        guard binding == peer.bindingID, peer.topic == topic, peer.canRecoverReceipt, !waiting else { return }
         showing = false
         waiting = true
         tip = ""
@@ -347,7 +346,7 @@ private struct PendingReceiptsButton: View {
                                         Text(verbatim:item.id).font(.caption.monospaced()).textSelection(.enabled)
                                         Spacer()
                                         Button("取回") { recover(item) }
-                                            .disabled(waiting || peer.invites.pending || peer.waitingForTopic)
+                                            .disabled(waiting || !peer.canRecoverReceipt)
                                     }
                                 }
                             }
@@ -523,18 +522,23 @@ struct Dashboard: View {
                     .help("本次启动内，同一可信设备在此项目的所有主题共用上限。文本任务与起草建议各扣一次，所有成员合计最多 8 次。")
                 }
                 if !memberSettings {
+                    let binding = peer.bindingID
                     HStack {
-                        PendingReceiptsButton(peer:peer,binding:peer.bindingID,topic:topic,waiting:$waiting,tip:$tip)
-                            .id(peer.bindingID)
+                        PendingReceiptsButton(peer:peer,binding:binding,topic:topic,waiting:$waiting,tip:$tip)
+                            .id(binding)
                         TextField("关联任务 ID（可选）", text: $parent)
                         Button("取回回执") {
+                            guard binding == peer.bindingID, peer.topic == topic, peer.canRecoverReceipt,
+                                  !waiting, !parent.isEmpty else { return }
                             waiting = true
+                            tip = ""
                             peer.submit(Packet(id: UUID(), kind: "recover", text: "", topic: topic,
                                                parentTaskId: parent.uppercased())) { ok, text in
                                 waiting = false
+                                guard peer.bindingID == binding else { return }
                                 tip = ok ? "已取回原回执" : text
                             }
-                        }.disabled(peer.invites.pending || parent.isEmpty || waiting)
+                        }.disabled(!peer.canRecoverReceipt || parent.isEmpty || waiting)
                         TextField("引用评审 ID（可选）", text: $review)
                     }
                 }

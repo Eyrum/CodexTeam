@@ -53,8 +53,15 @@ func testDevInbox() throws {
     let seen = try asked.receivingReview(answered.reviewPacket(),supportsClarification:true)
     let helpID = UUID()
     let help = try seen.clarifying("dev_request_help",questionId:helpID,text:"private help")
-    let reviewed = try submitted.requestingReview(DevPRReview(reviewId:roundID,
+    let reviewTask = try DevJob(request:["taskId":roundID.uuidString,"repository":"org/Project","text":"different job"])
+    let reviewWorker = try reviewTask.received().changing("approve").changing("dev_claim",["repository":reviewTask.repository])
+    let reviewDelivery = try reviewWorker.changing("dev_report",[
+        "prURL":"https://github.com/org/Project/pull/2","headSHA":String(repeating:"a",count:40),"tests":"ok"])
+    let reviewed = try reviewTask.mirroring(reviewDelivery).requestingReview(DevPRReview(reviewId:roundID,
         reviewedSHA:String(repeating:"a",count:40),text:"private review"))
+    let reviewOnWorker = try reviewDelivery.receivingReview(reviewed.reviewPacket(),supportsPRReview:true)
+    let replied = try reviewOnWorker.respondingToReview(DevPRReply(reviewId:roundID,text:"historical review reply",delivery:nil),
+                                                        reviewedSHA:String(repeating:"a",count:40))
     let prefix = roundID.uuidString.prefix(8).lowercased()
     for job in [asked,questionOwner,answered,seen,help] {
         let row = item(job)
@@ -63,7 +70,11 @@ func testDevInbox() throws {
         precondition(!row.matchesSearch("private") && !row.matchesSearch("q: "))
     }
     precondition(item(help).matchesSearch("q:" + helpID.uuidString))
-    precondition(item(reviewed).matchesSearch("R:" + prefix))
+    let differentOrders = [item(help),item(reviewed)]
+    precondition(differentOrders.filter { $0.matchesSearch("q:" + prefix) }.map(\.id) == [original.id])
+    precondition(differentOrders.filter { $0.matchesSearch("R:" + prefix) }.map(\.id) == [reviewTask.id])
+    precondition(differentOrders.filter { $0.matchesSearch(roundID.uuidString) }.map(\.id) == [reviewTask.id])
+    precondition(replied.pendingPRReview == nil && item(replied).matchesSearch("r:" + roundID.uuidString))
     precondition(!item(reviewed).matchesSearch("q:" + prefix) && !item(reviewed).matchesSearch("r:"))
     precondition(!item(reviewed).matchesSearch("private review"))
     precondition(!item(original).matchesSearch("q:" + original.id.uuidString))

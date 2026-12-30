@@ -566,6 +566,10 @@ struct RuntimeInfo: Encodable, Equatable {
         }
     }
 
+    var canRecoverReceipt: Bool {
+        online && supportsHistory && topic != nil && !waitingForTopic && !invites.pending
+    }
+
     func pendingReceipts(for binding: UUID) throws -> [HistoryStore.PendingReceipt] {
         guard member == 1, online, bindingID == binding, topic != nil,
               supportsHistory, let db, let scope else { throw Problem("绑定已变化，请重新查看未确认回执") }
@@ -709,6 +713,7 @@ struct RuntimeInfo: Encodable, Equatable {
 
     private func browseTrusted() {
         guard discovery == nil, !testing else { return }
+        discoveryStopped = false
         let browser = TrustedDiscovery()
         discovery = browser
         browser.startBrowsing(key:secret, stopped:{ [weak self, weak browser] in
