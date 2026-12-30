@@ -154,6 +154,25 @@ def canonical_uuid(value):
     return valid_uuid(value) and value == value.upper()
 
 
+def check_progress(job):
+    # Match DevProgress.validate and the lifecycle states that retain progress.
+    # JSONEncoder stores Date as seconds relative to the Foundation reference date.
+    progress = job.get("progress")
+    if progress is None:
+        return
+    invalid = "开发单进度的状态、序号、阶段、摘要或时间无效"
+    if not isinstance(progress, dict):
+        raise ValueError(invalid)
+    seq, stamp = progress.get("seq"), progress.get("updatedAt")
+    message = progress.get("message")
+    if not (job.get("state") in ("claimed", "submitted", "blocked", "completed", "cancelled")
+            and type(seq) is int and 0 < seq <= 2**63 - 1
+            and progress.get("phase") in ("developing", "testing", "waiting_approval", "publishing", "network_issue")
+            and type(stamp) in (int, float) and abs(stamp) <= sys.float_info.max
+            and valid_single_line(message) and len(message.encode("utf-8")) <= 240):
+        raise ValueError(invalid)
+
+
 def check_clarifications(job):
     # Mirror DevJob.validateClarifications. Only the last question may be open.
     def require(condition):
@@ -351,6 +370,7 @@ def check_jobs(db):
             raise ValueError("开发单记录格式无效或字段重复") from None
         if not isinstance(job, dict) or job.get("taskId") != task:
             raise ValueError("开发单编号与原记录不匹配")
+        check_progress(job)
         check_clarifications(job)
         if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
             check_review(job)
