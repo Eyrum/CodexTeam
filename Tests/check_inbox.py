@@ -54,6 +54,28 @@ def read_lists(project, conversation, round_id=None):
     return start, before, *replies, after, finish
 
 
+def recovery_details(rows):
+    # dev_list is local. dev_status could refresh an outgoing job from the peer.
+    details = []
+    for row in rows:
+        fields = []
+        if "replaying" in row:
+            if row["replaying"] != "true" or row.get("sync") != "pending":
+                raise ValueError("补发标记与待同步状态不符，请重新核对原单")
+            fields.append("补发待确认，请等对端确认后再更新")
+        for key, label in (("questionCount", "提问"), ("reviewCount", "评审")):
+            if key not in row:
+                continue
+            count = row[key]
+            if not (isinstance(count, str) and count.isascii() and count.isdecimal()
+                    and (count == "0" or not count.startswith("0")) and len(count) <= 19):
+                raise ValueError("提问或评审轮数无效，请核对运行版本")
+            fields.append(f"{label} {count} 轮")
+        if fields:
+            details.append(" · ".join([row["taskId"][:8], *fields]))
+    return details
+
+
 def sync_summary(status, snapshot, sync):
     if snapshot is None:
         return "旧版仅核对本机清单，无法确认绑定变化和双方同步状态"
@@ -104,6 +126,11 @@ def check(project, conversation):
           comparison.get(tool.get("state"), "版本信息不全，请核对本机应用与 MCP 配置"))
     print("可信连接" if start["trusted"] else "普通邀请")
     print(summary)
+    details = recovery_details(rows)
+    if details:
+        print("本机原单核对 · 仅列已返回的补发标记和轮数，回复及正文请打开原单确认")
+        for line in details:
+            print(line)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")
     print("ID 前缀   方向      状态       待办 / 同步 / 执行 / 验收 / 关闭")
     for row in rows:
