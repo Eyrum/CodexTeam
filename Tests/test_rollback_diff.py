@@ -48,6 +48,42 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertNotIn(REVISION, result)
         return result
 
+    def help_job(self):
+        self.job.update(incoming=False, questions=[
+            dict(questionId=q, kind="help", text="private-question") for q in (REVISION, NEXT)],
+            answers=[dict(questionId=REVISION, kind="advice", text="private-answer")])
+        self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
+
+    def test_attempt_change_without_answer_change(self):
+        self.help_job()
+        self.before = self.save("before-draft")
+        self.db.execute("INSERT INTO help_draft_attempt VALUES('private-scope',?,?)", (TASK, REVISION))
+        after = self.save("attempted")
+        self.assertIn("求助起草尝试新增 1 条 · 缺少 0 条", self.report(after, 1))
+        self.before = after
+        self.assertIn("记录一致", self.report(self.save("same"), 0))
+        self.db.execute("UPDATE help_draft_attempt SET q=?", (NEXT,))
+        report = self.report(self.save("substituted"), 1)
+        self.assertIn("求助起草尝试新增 1 条 · 缺少 1 条 · 涉及原单 1 单", report)
+        self.assertIn("原单变化 1 单", report)
+        self.assertNotIn("问答变化", report)
+        self.assertNotIn(NEXT, report)
+        self.db.execute("DELETE FROM help_draft_attempt")
+        self.assertIn("求助起草尝试新增 0 条 · 缺少 1 条", self.report(self.save("removed"), 1))
+
+    def test_attempt_scope_and_other_changes_count_once(self):
+        self.help_job()
+        self.db.execute("INSERT INTO development SELECT 'other',i,j FROM development")
+        self.db.execute("INSERT INTO help_draft_attempt VALUES('private-scope',?,?)", (TASK, REVISION))
+        self.before = self.save("first-device")
+        self.db.execute("UPDATE help_draft_attempt SET s='other'")
+        self.job["progress"]["seq"] = 2
+        self.db.execute("UPDATE development SET j=? WHERE s='other'", (json.dumps(self.job),))
+        report = self.report(self.save("second-device"), 1)
+        self.assertIn("原单变化 2 单", report)
+        self.assertIn("涉及原单 2 单", report)
+        self.assertIn("进度变化 1 单", report)
+
     def test_key_order_and_read_only(self):
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.job, sort_keys=True),))
         after = self.save("after")
@@ -143,7 +179,10 @@ class RollbackDiffTests(unittest.TestCase):
         for name in set(snapshot.TABLES) - snapshot.BUILD_15_TABLES:
             self.db.execute(f"DROP TABLE {name}")
         self.db.execute("DROP TABLE development_inbound_conflict")
-        self.assertIn("旧库未记录分工与交接", self.report(self.save("legacy"), 1))
+        result = self.report(self.save("legacy"), 1)
+        self.assertIn("旧库未记录分工与交接", result)
+        self.assertIn("旧库未记录求助起草尝试", result)
+        self.assertNotIn("求助起草尝试新增", result)
 
     def test_same_id_different_scope(self):
         self.db.execute("UPDATE development SET s='another'")
@@ -166,6 +205,26 @@ class RollbackDiffTests(unittest.TestCase):
     def test_legacy_conflicts_unknown(self):
         self.db.execute("DROP TABLE development_inbound_conflict")
         self.assertIn("无法完整比较", self.report(self.save("old"), 1))
+
+    def test_pinned_pair_is_ordered_and_private(self):
+        self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',0)")
+        after = self.save("after")
+        old = snapshot.digest(self.before / snapshot.DATABASE)
+        new = snapshot.digest(after / snapshot.DATABASE)
+        paths = [str(self.before), str(after)]
+        flags = ["--expect-sha256", old.upper(), new]
+        for argv, code in [(paths + flags, 1), (paths[::-1] + flags, 2),
+                           (paths + flags + flags, 2), (paths + flags[:2] + [old], 2),
+                           (paths + flags[:2] + ["private"], 2)]:
+            with self.subTest(code=code), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rollback_diff.main(argv), code)
+                if code == 2:
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("SHA-256", err.getvalue())
+                else:
+                    self.assertIn("共享事件新增 1 条", out.getvalue())
+                for private in (old, new, "private", str(self.root)):
+                    self.assertNotIn(private, (err.getvalue() + out.getvalue()).lower())
 
     def test_same_or_corrupt_backup(self):
         self.report(self.before, 2)

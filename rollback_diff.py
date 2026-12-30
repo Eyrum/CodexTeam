@@ -53,12 +53,15 @@ def read_plans(db):
     return groups
 
 
-def read_records(directory):
-    metadata = snapshot.verify(directory)
+def read_records(directory, expected_sha256=None):
+    metadata = snapshot.verify(directory, expected_sha256=expected_sha256)
     path = directory / snapshot.DATABASE
     jobs = {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         events = read_events(db)
+        attempts = None
+        if "help_draft_attempt" in metadata["counts"]:
+            attempts = set(db.execute("SELECT s,i,q FROM help_draft_attempt"))
         plans = read_plans(db) if "dev_plan" in metadata["counts"] else None
         for scope, task, raw in db.execute("SELECT s,i,j FROM development"):
             key = (scope, task)
@@ -81,14 +84,14 @@ def read_records(directory):
                 jobs[key]["接收冲突"] = True
     if snapshot.digest(path) != metadata["sha256"]:
         raise ValueError("backup changed")
-    return jobs, snapshot.INBOUND in metadata["counts"], events, plans
+    return jobs, snapshot.INBOUND in metadata["counts"], events, plans, attempts
 
 
-def compare(before, after):
+def compare(before, after, *, expected=(None, None)):
     if (before / snapshot.DATABASE).samefile(after / snapshot.DATABASE):
         raise ValueError("same database")
-    old, old_conflicts, old_events, old_plans = read_records(before)
-    new, new_conflicts, new_events, new_plans = read_records(after)
+    old, old_conflicts, old_events, old_plans, old_attempts = read_records(before, expected[0])
+    new, new_conflicts, new_events, new_plans, new_attempts = read_records(after, expected[1])
     added = len(new.keys() - old.keys())
     missing = len(old.keys() - new.keys())
     common = old.keys() & new.keys()
@@ -96,8 +99,18 @@ def compare(before, after):
     labels = [*GROUPS, "其他字段", "待发版本"]
     if old_conflicts and new_conflicts:
         labels.append("接收冲突")
-    changed = [key for key in common if any(old[key].get(k) != new[key].get(k) for k in labels)]
+    changed = {key for key in common if any(old[key].get(k) != new[key].get(k) for k in labels)}
+    # Reservation is independent of a reply: even a failed draft consumes the attempt.
+    attempts_unknown = old_attempts is None or new_attempts is None
+    if not attempts_unknown:
+        affected = {(scope, task) for scope, task, _ in old_attempts ^ new_attempts} & common
+        changed.update(affected)
     lines = [f"升级后新增 {added} 单 · 缺少 {missing} 单 · 原单变化 {len(changed)} 单"]
+    if attempts_unknown:
+        lines.append("旧库未记录求助起草尝试，无法完整比较")
+    elif old_attempts != new_attempts:
+        lines.append(f"求助起草尝试新增 {len(new_attempts - old_attempts)} 条 · 缺少 {len(old_attempts - new_attempts)} 条"
+                     f" · 涉及原单 {len(affected)} 单（仅统计两份备份共有的单）")
     event_added = len(new_events.keys() - old_events.keys())
     event_missing = len(old_events.keys() - new_events.keys())
     event_changed = sum(old_events[key] != new_events[key] for key in old_events.keys() & new_events.keys())
@@ -134,7 +147,7 @@ def compare(before, after):
         count = sum(old[key].get(label) != new[key].get(label) for key in changed)
         if count:
             lines.append(f"{label}变化 {count} 单")
-    incomplete = plans_pending or not common or not (old_conflicts and new_conflicts)
+    incomplete = attempts_unknown or plans_pending or not common or not (old_conflicts and new_conflicts)
     return bool(incomplete or unresolved or added or missing or changed or old_events != new_events), lines
 
 
@@ -142,11 +155,19 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="只读比较同一台 Mac 升级前后的两份独立备份，按历史分区和原单统计差异")
     parser.add_argument("before", type=Path, help="升级前的备份目录")
     parser.add_argument("after", type=Path, help="升级后的备份目录")
+    parser.add_argument("--expect-sha256", nargs=2, action="append", metavar=("BEFORE", "AFTER"),
+                        help="按顺序核对升级前、升级后创建备份时另存的两个 SHA-256")
     options = parser.parse_args(args)
+    if options.expect_sha256 and len(options.expect_sha256) != 1:
+        print("只能指定一组升级前后的 SHA-256", file=sys.stderr)
+        return 2
     try:
-        pending, lines = compare(options.before, options.after)
+        expected = options.expect_sha256[0] if options.expect_sha256 else (None, None)
+        pending, lines = compare(options.before, options.after, expected=expected)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError):
         print("无法比较，请分别验证两份独立备份，确认使用不同的数据库文件。", file=sys.stderr)
+        if options.expect_sha256:
+            print("请核对另存的 SHA-256 和升级前后目录的顺序。", file=sys.stderr)
         return 2
     print(*lines, sep="\n")
     print("待核对" if pending else "已比较的开发单、共享事件和分工交接记录一致", "· 未核对成员备注和主题设置等其他记录，不能据此直接回退")
