@@ -233,10 +233,29 @@ def pair_summary(record):
     return f"两份收件箱记录一致 · {len(record['jobs'])} 单 · {result}"
 
 
-def compare_many(paths, expected):
+def count_issues(records, total, closed):
+    issues = []
+    for item in sorted(records, key=lambda entry: entry["side"]):
+        jobs = item["jobs"]
+        actual_closed = sum(row["closed"] for row in jobs.values())
+        if (len(jobs), actual_closed) != (total, closed):
+            issues.append(f"{item['side']} 端预期共 {total} 单、关闭 {closed} 单，"
+                          f"实际共 {len(jobs)} 单、关闭 {actual_closed} 单")
+    return issues
+
+
+def compare_many(paths, expected, baselines=None):
     """Group by full round, using short tags only for the local report."""
     require(2 <= expected <= 4 and 1 <= len(paths) <= 16,
             "请选择 2–4 组，每组 A、B 各一份，最多检查 16 份清单")
+    by_position = {}
+    if baselines is not None:
+        require(len(baselines) == expected, "请为每组清单各指定一份基线")
+        for position, total, closed in baselines:
+            require(1 <= position <= len(paths), "基线文件位置超出输入范围")
+            require(position not in by_position, "基线文件位置重复")
+            require(0 <= closed <= total, "预期总数和关闭数不能为负，关闭数不能超过总数")
+            by_position[position] = (total, closed)
     groups = {}
     for index, path in enumerate(paths, 1):
         try:
@@ -266,6 +285,12 @@ def compare_many(paths, expected):
                 problems = differences(*(item for _, item in group))
             except ValueError as error:
                 problems = [str(error)]
+        if by_position:
+            counts = [by_position[number] for number, _ in group if number in by_position]
+            if len(counts) != 1:
+                problems.append("同一轮次基线重复" if counts else "本轮缺少基线")
+            else:
+                problems.extend(count_issues((item for _, item in group), *counts[0]))
         # Report argument positions once per affected round, never local paths.
         if problems or len(groups) != expected:
             details.append(label + "输入位置 · " + "，".join(sources))
@@ -292,9 +317,12 @@ def main():
     compare.add_argument("second")
     compare.add_argument("--expect-counts", action=check_inbox.StoreOnce, nargs=2, type=int, metavar=("TOTAL", "CLOSED"),
                          help="分别核对 A、B 两端恢复前记下的总单数和已关闭单数")
-    batch = commands.add_parser("compare-many", help="按独立轮次核对 2–4 组连接的清单")
+    batch = commands.add_parser("compare-many", allow_abbrev=False, help="按独立轮次核对 2–4 组连接的清单")
     batch.add_argument("expected", type=int, choices=(2, 3, 4), help="预期组数")
     batch.add_argument("files", nargs="+", help="各组的 A、B 清单，顺序不限")
+    batch.add_argument("--expect-counts", action="append", nargs=3, type=int,
+                       metavar=("POSITION", "TOTAL", "CLOSED"),
+                       help="每组指定一份文件的位置（从 1 开始）、恢复前总单数和关闭数")
     args = parser.parse_args()
     if args.command == "export":
         record, local = snapshot(args.project, args.topic, args.side, args.round)
@@ -305,7 +333,7 @@ def main():
             print(label, "· 本机单号前缀", prefix)
         return 0
     if args.command == "compare-many":
-        matched, lines = compare_many(args.files, args.expected)
+        matched, lines = compare_many(args.files, args.expected, args.expect_counts)
         for line in lines:
             print(line)
         print("仅反映导出时的记录，成员身份、平台提交和 CI 仍需独立核对")
@@ -316,12 +344,7 @@ def main():
     first, second = load(args.first), load(args.second)
     issues = differences(first, second)
     if args.expect_counts is not None:
-        for item in sorted((first, second), key=lambda entry: entry["side"]):
-            jobs = item["jobs"]
-            actual_closed = sum(row["closed"] for row in jobs.values())
-            if (len(jobs), actual_closed) != (total, closed):
-                issues.append(f"{item['side']} 端预期共 {total} 单、关闭 {closed} 单，"
-                              f"实际共 {len(jobs)} 单、关闭 {actual_closed} 单")
+        issues.extend(count_issues((first, second), total, closed))
     if issues:
         for issue in issues:
             print("待核对 ·", issue)

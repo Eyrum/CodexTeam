@@ -268,6 +268,48 @@ class CompareInboxTests(unittest.TestCase):
             self.assertNotIn(private, " ".join(lines))
         self.assertEqual(before, [(p.read_bytes(), p.stat().st_mtime_ns) for p in files])
 
+    def test_batch_baselines_use_input_positions_and_full_rounds(self):
+        run = self.left["round"]
+        other = run[:12] + ("0" if run[12] != "0" else "1") + run[13:]
+        extra = [deepcopy(record) for record in (self.right, self.left)]
+        for record in extra:
+            record["round"] = other
+            record["jobs"][self.key]["closed"] = False
+        files = self.batch_files(extra[0], self.left, extra[1], self.right)
+        self.assertTrue(inbox.compare_many(files, 2, [(4, 1, 1), (3, 1, 0)])[0])
+        matched, lines = inbox.compare_many(files, 2, [(2, 6, 6), (1, 1, 0)])
+        self.assertFalse(matched)
+        report = " ".join(lines)
+        self.assertIn("2 个轮次中 1 组一致", report)
+        self.assertIn("A 端第 2 份，B 端第 4 份", report)
+        self.assertEqual(report.count("预期共 6 单、关闭 6 单"), 2)
+        self.assertNotIn(str(files[0]), report)
+        self.assertNotIn(run, report)
+
+    def test_batch_counts_cli_keeps_pending_receipts(self):
+        pending = deepcopy(self.right)
+        pending["jobs"][self.key]["sync"] = "pending"
+        files = self.batch_files(self.left, pending, dict(self.left, round="c"*64),
+                                 dict(self.right, round="c"*64))
+        argv = ["compare_inbox.py", "compare-many", "2", *map(str, files),
+                "--expect-counts", "1", "1", "1", "--expect-counts", "3", "1", "1"]
+        with patch("sys.argv", argv), patch("builtins.print") as output:
+            self.assertEqual(inbox.main(), 1)
+        self.assertIn("B 端待回执", str(output.call_args_list))
+        self.assertNotIn("缺少基线", str(output.call_args_list))
+
+    def test_batch_rejects_ambiguous_or_incomplete_baselines(self):
+        files = self.batch_files(self.left, self.right, dict(self.left, round="c"*64),
+                                 dict(self.right, round="c"*64))
+        matched, lines = inbox.compare_many(files, 2, [(1, 1, 1), (2, 1, 1)])
+        self.assertFalse(matched)
+        self.assertIn("同一轮次基线重复", " ".join(lines))
+        self.assertIn("本轮缺少基线", " ".join(lines))
+        for bad in [[], [(1, 1, 1)], [(1, 1, 1), (1, 1, 1)], [(0, 1, 1), (3, 1, 1)],
+                    [(1, 1, 1), (5, 1, 1)], [(1, 1, 1), (3, 1, 2)]]:
+            with self.subTest(baselines=bad), self.assertRaises(ValueError):
+                inbox.compare_many(files, 2, bad)
+
     def test_batch_missing_duplicate_and_unexpected_rounds(self):
         files = self.batch_files(self.left, self.right)
         for paths, labels in [(files, ["应有 2 个独立轮次，实际 1 个"]),
