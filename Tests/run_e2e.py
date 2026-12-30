@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import plistlib
 import signal
 import subprocess
 import sys
@@ -48,6 +49,20 @@ def run_stage(label, command, runner, env, markers=()):
     print(f"PASS E2E · {label}", flush=True)
 
 
+def upgrade_markers(previous, current):
+    # Bind both restored data sets to the actual builds, not just the phase names.
+    if not all(isinstance(n, str) and n.isascii() and n.isdecimal() and not n.startswith("0")
+               for n in (previous, current)) or int(previous) >= int(current):
+        raise RuntimeError("升级验收构建号异常，请核对解压应用和旧版")
+    markers = [f"PASS before · 构建 {previous}", "PASS backup lock", f"PASS upgrade · 构建 {current}",
+               f"PASS rollback · 构建 {previous} · 开发单 1 · 待同步 1",
+               f"PASS reopen · 构建 {current} · 开发单 2 · 待同步 1",
+               "PASS restore lock", "PASS upgrade rehearsal"]
+    if previous == "15":
+        markers.append("PASS build 15 snapshot")
+    return markers
+
+
 def interrupted(signum, _frame):
     raise InterruptedError(f"测试中断（信号 {signum}）")
 
@@ -92,11 +107,10 @@ def main():
              ["PASS new -> new", "PASS new -> legacy", "PASS legacy -> new"]),
             ("MCP 持续进程与版本切换", [*python, scripts / "mcp_versions.py", legacy / "69"], ["PASS persistent MCP"]),
         ])
+        with (runner / "Codex Team.app" / "Contents" / "Info.plist").open("rb") as info:
+            current = plistlib.load(info).get("CFBundleVersion")
         for number in ("14", "15", "29", "69"):
-            markers = [f"PASS before · 构建 {number}", "PASS backup lock", "PASS rollback",
-                       "PASS reopen", "PASS restore lock", "PASS upgrade rehearsal"]
-            if number == "15":
-                markers.append("PASS build 15 snapshot")
+            markers = upgrade_markers(number, current)
             stages.append((f"构建 {number} 升级、回退与双版本重开",
                            [*python, runner / "verify_upgrade.py", legacy / number], markers))
 
