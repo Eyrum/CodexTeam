@@ -129,13 +129,22 @@ def recovery_details(rows):
             if row["replaying"] != "true" or row.get("sync") != "pending":
                 raise ValueError("补发标记与待同步状态不符，请重新核对原单")
             fields.append("补发待确认，请等对端确认后再更新")
-        for key, label in (("questionCount", "提问"), ("reviewCount", "评审")):
+        for key, label in (("progressSeq", "进度序号"), ("questionCount", "提问"), ("reviewCount", "评审"),
+                           ("answerCount", "答复"), ("reviewReplyCount", "评审回应")):
             if key not in row:
                 continue
             count = row[key]
             if not (isinstance(count, str) and count.isascii() and count.isdecimal()
                     and (count == "0" or not count.startswith("0")) and len(count) <= 19):
-                raise ValueError("提问或评审轮数无效，请核对运行版本")
+                raise ValueError("进度序号或轮数无效，请核对运行版本")
+            if key == "progressSeq":
+                if count == "0":
+                    raise ValueError("进度序号无效，请核对原单")
+                fields.append(f"{label} {count}")
+                continue
+            parent = {"answerCount": "questionCount", "reviewReplyCount": "reviewCount"}.get(key)
+            if parent and (parent not in row or int(count) > int(row[parent])):
+                raise ValueError("回复轮数与提问或评审不符，请核对原单")
             fields.append(f"{label} {count} 轮")
         if fields:
             details.append(" · ".join([row["taskId"][:8], *fields]))
@@ -194,7 +203,7 @@ def check(project, conversation, *, require_ready=False, expect=None):
     print(summary)
     details = recovery_details(rows)
     if details:
-        print("本机原单核对 · 仅列已返回的补发标记和轮数，回复及正文请打开原单确认")
+        print("本机原单核对 · 仅列已返回的补发标记、进度序号和轮数，回复及正文请打开原单确认")
         for line in details:
             print(line)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")

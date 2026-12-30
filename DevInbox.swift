@@ -149,9 +149,16 @@ struct DevInboxItem: Identifiable {
         if job.cancelRequest != nil { fields["cancelRequested"] = "true" }
         if job.accepted == true { fields["accepted"] = "true" }
         if job.closed == true { fields["closed"] = "true" }
-        if let questions = job.questions { fields["questionCount"] = String(questions.count) }
+        if let progress = job.progress { fields["progressSeq"] = String(progress.seq) }
+        if let questions = job.questions {
+            fields["questionCount"] = String(questions.count)
+            fields["answerCount"] = String(job.answers?.count ?? 0)
+        }
         if job.canAnswer { fields["questionId"] = job.unanswered?.questionId.uuidString }
-        if let reviews = job.prReviews { fields["reviewCount"] = String(reviews.count) }
+        if let reviews = job.prReviews {
+            fields["reviewCount"] = String(reviews.count)
+            fields["reviewReplyCount"] = String(job.prReplies?.count ?? 0)
+        }
         fields["reviewId"] = job.pendingPRReview?.reviewId.uuidString
         fields["sync"] = sync?.rawValue
         if replaying { fields["replaying"] = "true" }

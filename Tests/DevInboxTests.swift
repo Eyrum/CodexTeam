@@ -62,6 +62,12 @@ func testDevInbox() throws {
     let reviewOnWorker = try reviewDelivery.receivingReview(reviewed.reviewPacket(),supportsPRReview:true)
     let replied = try reviewOnWorker.respondingToReview(DevPRReply(reviewId:roundID,text:"historical review reply",delivery:nil),
                                                         reviewedSHA:String(repeating:"a",count:40))
+    precondition(item(closed).summary["progressSeq"] == "1" && item(original).summary["progressSeq"] == nil)
+    precondition(item(asked).summary["answerCount"] == "0" && item(help).summary["answerCount"] == "1")
+    precondition(item(reviewed).summary["reviewReplyCount"] == "0" && item(replied).summary["reviewReplyCount"] == "1")
+    precondition(item(original).summary["answerCount"] == nil && item(original).summary["reviewReplyCount"] == nil)
+    precondition(!item(help).summary.values.contains("private answer") && !item(replied).summary.values.contains("historical review reply"))
+    print("PASS recovery counters · progress, answers and review replies without text")
     let prefix = roundID.uuidString.prefix(8).lowercased()
     for job in [asked,questionOwner,answered,seen,help] {
         let row = item(job)
@@ -137,7 +143,7 @@ func testDevInbox() throws {
     let summary = item(closed,.conflict).summary
     precondition(summary == ["taskId":original.id.uuidString,"repository":"org/Project","direction":"outgoing",
                             "state":"completed","closed":"true","accepted":"true","cancelRequested":"true",
-                            "sync":"conflict","attention":"conflict"])
+                            "sync":"conflict","attention":"conflict","progressSeq":"1"])
     print("Development inbox: \(cases.count) role, recovery, filter and summary checks passed")
 
     let number = "01234567-89AB-4CDE-8FAB-0123456789AB"
