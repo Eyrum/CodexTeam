@@ -209,7 +209,11 @@ struct InboxReplyComparison: Sendable {
     }
 
     struct Entry: Sendable {
-        let matched: Bool
+        enum Status: String, CaseIterable, Sendable {
+            case missing = "缺件", duplicate = "重复", different = "差异", matched = "一致"
+        }
+        let status: Status
+        var matched: Bool { status == .matched }
         let message: String
         // Local Finder selection only. Never include paths in messages or exports.
         let filesToInspect: [URL]
@@ -223,7 +227,14 @@ struct InboxReplyComparison: Sendable {
         if matched { return "本批 \(entries.count) 组导出记录一致" }
         let waiting = entries.values.filter { !$0.matched }.count
         let extra = foreign > 0 ? " · 另有 \(foreign) 份不属于本批，请重新选择" : ""
-        return "待核对 · \(entries.count - waiting)/\(entries.count) 组一致" + extra
+        var lines = ["待核对 · \(entries.count - waiting)/\(entries.count) 组一致" + extra]
+        for status in Entry.Status.allCases where status != .matched {
+            let members = entries.compactMap { $0.value.status == status ? $0.key : nil }.sorted()
+            if !members.isEmpty {
+                lines.append(status.rawValue + " · 成员 " + members.map(String.init).joined(separator:"、"))
+            }
+        }
+        return lines.joined(separator:"\n")
     }
 
     init(originals: [Original], replies: [URL]) throws {
@@ -257,16 +268,16 @@ struct InboxReplyComparison: Sendable {
             let files = responses[member] ?? []
             guard files.count == 1, let b = files.first else {
                 let message = files.isEmpty ? "缺少 B 端清单" : "B 端清单重复，共 \(files.count) 份"
-                result[member] = Entry(matched:false,message:message,filesToInspect:files.map(\.file))
+                result[member] = Entry(status:files.isEmpty ? .missing : .duplicate,message:message,filesToInspect:files.map(\.file))
                 continue
             }
             do {
                 let report = try InboxComparison(a,b.record)
-                result[member] = Entry(matched:report.matched,
+                result[member] = Entry(status:report.matched ? .matched : .different,
                                        message:report.matched ? report.summary : report.issues.joined(separator:"\n"),
                                        filesToInspect:report.matched ? [] : [b.file])
             } catch let problem as Problem {
-                result[member] = Entry(matched:false,message:problem.localizedDescription,filesToInspect:[b.file])
+                result[member] = Entry(status:.different,message:problem.localizedDescription,filesToInspect:[b.file])
             }
         }
         entries = result

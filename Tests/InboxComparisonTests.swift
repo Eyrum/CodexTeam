@@ -169,6 +169,12 @@ func testInboxComparison() throws {
     try check(selected.foreignFiles == [bFiles[2]])
     try check(selected.entries[1]?.filesToInspect == [secondCopy,bFiles[0]])
     try check(selected.entries[2]?.filesToInspect == [])
+    let disputed = try file(pending,other)
+    let mixedReplies = try InboxReplyComparison(originals:originals.reversed(),replies:[disputed,secondCopy,bFiles[0]])
+    try check(mixedReplies.summary == "待核对 · 0/4 组一致\n缺件 · 成员 3、4\n重复 · 成员 1\n差异 · 成员 2")
+    try check(selected.summary.contains("另有 1 份不属于本批") && selected.summary.hasSuffix("重复 · 成员 1"))
+    try check(try InboxReplyComparison(originals:pair,replies:Array(bFiles.prefix(2))).summary == "本批 2 组导出记录一致")
+    print("PASS reply member diagnostics · ordered missing, duplicate, differing and foreign replies")
     print("PASS reply locations · duplicate copies, unrelated rounds, mismatches and private filenames")
     for invalid in [[],[link],[aFiles[0]],[folder],Array(repeating:bFiles[0],count:17)] {
         try check((try? InboxReplyComparison(originals:pair,replies:invalid)) == nil)
