@@ -492,6 +492,11 @@ final class HistoryStore {
         _ = try run("UPDATE e SET p=0 WHERE s=? AND i=?", [scope,id])
     }
 
+    // Compare the entire pending set, not just the latest 30 displayed events.
+    func unconfirmedIDs(in scope: String) throws -> [String] {
+        try rows("SELECT json_quote(i) FROM e WHERE s=? AND p=1 ORDER BY i", [scope], String.self)
+    }
+
     func unconfirmed(_ id: String, in scope: String) throws -> SharedEvent? {
         try run("SELECT j FROM e WHERE s=? AND i=? AND p=1", [scope,id]).first
     }

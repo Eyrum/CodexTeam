@@ -647,18 +647,29 @@ struct RuntimeInfo: Encodable, Equatable {
         let revisions: [UUID:UUID]
         let conflicts: Set<UUID>
         let offlineRevision: UUID
+        let topic: Topic?
+        let impact: RemovalImpact?
+        fileprivate let eventIDs: [String]?
+        var unconfirmedCount: Int? { eventIDs?.count }
     }
 
     private var offlineRevision = UUID()
     var removalConfirmation: RemovalConfirmation {
-        RemovalConfirmation(binding:bindingID,inbox:inboxRevision,online:online,trusted:trustedMode,
-                            saved:savedLocally,jobs:jobs,revisions:pendingSync,conflicts:syncConflicts,
-                            offlineRevision:offlineRevision)
+        let impact = removalImpact
+        // Unknown is distinct from an empty list. Keep revocation available
+        // even when the history store is unreadable or the device is offline.
+        var eventIDs: [String]?
+        if impact != nil, let db, let scope {
+            eventIDs = try? db.unconfirmedIDs(in:scope)
+        }
+        return RemovalConfirmation(binding:bindingID,inbox:inboxRevision,online:online,trusted:trustedMode,
+                                   saved:savedLocally,jobs:jobs,revisions:pendingSync,conflicts:syncConflicts,
+                                   offlineRevision:offlineRevision,topic:topic,impact:impact,eventIDs:eventIDs)
     }
 
     func revokeTrust(confirming snapshot: RemovalConfirmation) async throws {
         guard !accessingKeychain else { throw Problem("钥匙串正在使用") }
-        guard snapshot == removalConfirmation else { throw Problem("设备绑定、开发单或待同步记录已变化，请重新核对并确认撤销") }
+        guard snapshot == removalConfirmation else { throw Problem("设备绑定、开发单、待同步记录或未确认事件已变化，请重新核对并确认撤销") }
         accessingKeychain = true
         defer { accessingKeychain = false }
         stop("已断开",reason:.revoking)

@@ -64,6 +64,32 @@ extension InviteLoopback {
             }
             throw Problem("旧确认被接受")
         }
+        do {
+            let history = try b.historyStore()
+            let active = topic.scope(key:key)
+            let unrelated = other.scope(key:key)
+            let initial = b.removalConfirmation
+            precondition(initial.unconfirmedCount == 0 && initial.topic == topic)
+            func insert(_ id: String, in partition: String) throws {
+                try history.put(SharedEvent(id:id,kind:"review",text:"private",parent:nil),
+                                in:partition,pending:true)
+            }
+            try insert("other",in:unrelated)
+            precondition(initial == b.removalConfirmation)
+            for n in 0..<31 { try insert("event-\(n)",in:active) }
+            let pending = b.removalConfirmation
+            precondition(pending.unconfirmedCount == 31 && pending.impact == initial.impact)
+            try await rejectStale(initial)
+            try history.confirm("event-0",in:active)
+            try insert("replacement",in:active)
+            precondition(b.removalConfirmation.unconfirmedCount == 31)
+            try await rejectStale(pending)
+            let replaced = b.removalConfirmation
+            for id in try history.unconfirmedIDs(in:active) { try history.confirm(id,in:active) }
+            try await rejectStale(replaced)
+            precondition(b.removalConfirmation.unconfirmedCount == 0 && b.online && a.online)
+            print("PASS removal events · full scope, equal-count replacement, receipt and stale confirmation")
+        }
         for id in [task, second] {
             let before = b.removalConfirmation
             _ = try await call(a,"dev_submit",id,["repository":repo,"text":"fixture"])
