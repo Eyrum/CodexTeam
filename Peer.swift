@@ -108,18 +108,25 @@ struct RuntimeInfo: Encodable, Equatable {
     struct ProjectBudget: Equatable {
         let version: UUID
         let usage: ModelQuota.Usage
+        let sessionRemaining: Int
     }
 
     var projectBudget: ProjectBudget? {
         guard let project = quotaProject else { return nil }
-        return ProjectBudget(version:intakeVersion,usage:quota.current(project))
+        return ProjectBudget(version:intakeVersion,usage:quota.current(project),sessionRemaining:sessionRemaining)
     }
 
     func setProjectLimit(_ value: Int, for budget: ProjectBudget) throws {
-        guard let project = quotaProject, budget == projectBudget, !invites.pending else {
+        guard let project = quotaProject, budget.version == intakeVersion,
+              budget.usage == quota.current(project), !invites.pending else {
             throw Problem("连接、主题或用量已变化，请重新核对")
         }
         guard value != budget.usage.limit else { return }
+        // A debit on another connection changes the shared balance without
+        // changing this project's usage. Still allow the owner to lower its cap.
+        if value > budget.usage.limit && budget.sessionRemaining != sessionRemaining {
+            throw Problem("其他连接已使用接单次数，请核对本次启动剩余次数后重新选择上限")
+        }
         try quota.setLimit(value,for:project)
         intakeVersion = UUID()
     }

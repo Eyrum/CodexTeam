@@ -124,9 +124,18 @@ extension InviteLoopback {
         try c.setProjectLimit(1,for:c.projectBudget!)
         precondition(c.intakeHistory?.map(\.change) == [.limit(from:8,to:1)])
         precondition(a.intakeHistory?.first?.change == .limit(from:0,to:3))
+        let beforeOtherDraft = a.projectBudget!
+        let previousChanges = a.intakeHistory!.map(\.id)
         let secondJob = try await requestHelp(c,d)
         _ = try await c.draftHelp(job:secondJob,binding:c.lifecycleBinding!) { _ in "local" }
         precondition(c.remaining == 0 && c.projectBudget?.usage.used == 1 && a.sessionRemaining == 5)
+        precondition(beforeOtherDraft.usage == a.projectBudget?.usage && beforeOtherDraft.sessionRemaining == 6)
+        precondition((try? a.setProjectLimit(8,for:beforeOtherDraft)) == nil)
+        precondition(a.intakeHistory!.map(\.id) == previousChanges && a.remaining == 1)
+        try a.setProjectLimit(0,for:beforeOtherDraft)
+        precondition(a.remaining == 0)
+        try a.setProjectLimit(3,for:a.projectBudget!)
+        precondition(a.remaining == 1 && shared.remaining == 5)
         let stale = a.projectBudget!
         try await bind(a,b,second)
         precondition(a.remaining == 1 && a.intake.isEmpty && (try? a.setProjectLimit(8,for:stale)) == nil)
