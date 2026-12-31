@@ -241,6 +241,32 @@ class TestCodeup(unittest.TestCase):
         with self.assertRaisesRegex(mr.Unverified, "没有可见"):
             mr.load_runs(lambda *a, **kw: ([], page_headers(1, 0)), "/repos", 73, self.args.sha)
 
+    def test_check_run_positions_and_changes_do_not_expose_names(self):
+        args = mr.arguments(self.argv + ["--checks-in", "target"])
+        rows = [run_item(i) for i in range(1, 103)]
+
+        def verify_pages(last, headers):
+            pages = iter([(rows[:100], page_headers(1, 102)), (rows[100:], page_headers(2, 102)),
+                          (rows[:100], page_headers(1, 102)), (last, headers)])
+
+            def get(path, *, paged=False):
+                return next(pages) if paged else self.responses[path]
+
+            with self.assertRaises(mr.Unverified) as caught:
+                mr.verify(args, get)
+            self.assertNotIn("private", str(caught.exception))
+            return str(caught.exception)
+
+        failed = run_item(102, name="private", conclusion="failure")
+        message = verify_pages([rows[100], failed], page_headers(2, 102))
+        self.assertIn("第 2 遍 · 第 2 页 · 页内第 2 项", message)
+        self.assertIn("重跑", message)
+        message = verify_pages(rows[100:], dict(page_headers(2, 102), **{"x-page": "private"}))
+        self.assertIn("第 2 遍 · 第 2 页", message)
+        self.assertNotIn("页内", message)
+        changed = [run_item(101, name="private"), run_item(103)]
+        self.assertIn("新增 1 项、缺少 1 项、明细变化 1 项", verify_pages(changed, page_headers(2, 102)))
+
     def test_check_runs_reject_unproven_results(self):
         cases = [dict(id=True), dict(repositoryId=42), dict(projectId=88), dict(headSha="b"*40),
                  dict(checkSuite={}), dict(writer={}), dict(writer=dict(id="who", type="unknown")),
