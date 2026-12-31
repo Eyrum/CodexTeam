@@ -220,8 +220,14 @@ def check_clarifications(job):
 def check_review(job):
     # Follow DevJob.requestingReview / respondingToReview in order. An
     # explanation leaves the commit unchanged. A repair advances it.
+    has_review = any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery"))
+    if not has_review and job.get("state") != "submitted":
+        return
+
     def require(condition):
         if not condition:
+            if not has_review:
+                raise ValueError("首次交付记录无效，请核对仓库、链接、提交和测试摘要")
             raise ValueError("评审、回应与修复交付记录不一致")
 
     def sha(value):
@@ -266,6 +272,9 @@ def check_review(job):
     require(url.startswith(prefix) and re.fullmatch(r"[1-9][0-9]{0,18}", url[len(prefix):]))
     if is_codeup:
         require(int(url[len(prefix):]) <= 2**63 - 1)
+    current = delivery(job)
+    if not has_review:
+        return
     require(job.get("state") == "submitted" and isinstance(reviews, list) and 1 <= len(reviews) <= 3)
     require(isinstance(replies, list) and len(reviews) - len(replies) in (0, 1))
     for field in ("accepted", "closed"):
@@ -273,7 +282,6 @@ def check_review(job):
     if len(reviews) != len(replies):
         require(not job.get("accepted") and not job.get("closed"))
     require(not job.get("closed") or job.get("accepted") is True)
-    current = delivery(job)
     expected = current if original is None else delivery(original)
     seen_ids, reviewed = set(), set()
     repaired = False
@@ -403,8 +411,7 @@ def check_jobs(db):
             raise ValueError("开发单编号与原记录不匹配")
         check_progress(job)
         check_clarifications(job)
-        if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
-            check_review(job)
+        check_review(job)
         check_lifecycle(job)
 
 

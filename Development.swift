@@ -177,9 +177,12 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     // Only complete local records have both sides of the review. Network
     // packets intentionally omit either the requests or the replies.
     var validStoredReview: Bool {
+        guard state == .submitted else { return !requiresPRReview }
+        // A first delivery can be accepted and closed without a review thread.
+        guard let prURL, matchesDelivery(prURL), let headSHA, Self.validSHA(headSHA),
+              let tests, Self.valid(tests) else { return false }
         guard requiresPRReview else { return true }
-        guard state == .submitted, let prURL, let headSHA, let tests,
-              let reviews = prReviews, (1...DevPRReview.limit).contains(reviews.count),
+        guard let reviews = prReviews, (1...DevPRReview.limit).contains(reviews.count),
               (0...1).contains(reviews.count - (prReplies?.count ?? 0)) else { return false }
         let original = originalDelivery ?? DevPRDelivery(headSHA:headSHA,tests:tests)
         var replay = self
@@ -314,8 +317,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
     // Compare only shared delivery data. Direction and local UI state differ
     // between peers. Keep field boundaries and the order of every review.
     func deliveryFields() throws -> (current: [[String]], history: [[String]]) {
-        guard state == .submitted, let prURL, matchesDelivery(prURL),
-              let headSHA, Self.validSHA(headSHA), let tests, Self.valid(tests),
+        guard state == .submitted, let prURL, let headSHA, let tests,
               validStoredReview else { throw Problem("交付或评审记录不完整，请核对原单") }
         var history: [[String]] = []
         if let originalDelivery {

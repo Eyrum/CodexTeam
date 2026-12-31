@@ -158,8 +158,23 @@ extension InviteLoopback {
             }
             throw Problem("异常记录未被拒绝 · " + label)
         }
+        // Acceptance and closure do not require a review thread. Keep those
+        // flags to exercise the same plan totals as a reviewed delivery.
+        let firstDelivery = "json_remove(j,'$.originalDelivery','$.prReviews','$.prReplies')"
+        try edit("json_set(\(firstDelivery),'$.tests','private-first' || char(10) || 'summary')")
+        guard let initial = try db.jobs(in:scope).first, !initial.requiresPRReview,
+              initial.tests == "private-first\nsummary", initial.closed == true,
+              try DevPlan.Progress(children:db.children(of:plan),conflicts:[]).accepted == 1
+        else { throw Problem("首次交付不能恢复") }
+        try edit(restore)
+        let wrongURL = codeup ? "https://codeup.aliyun.com/other/mobile/change/12" : "https://github.com/other/mobile/pull/12"
         let changed = "json_set(j,'$.tests','private-wrong')"
         let cases = [
+            "json_set(\(firstDelivery),'$.prURL','\(wrongURL)')",
+            "json_remove(\(firstDelivery),'$.headSHA')",
+            "json_set(\(firstDelivery),'$.headSHA','private-invalid')",
+            "json_set(\(firstDelivery),'$.tests','   ')",
+            "json_set(\(firstDelivery),'$.tests',printf('%06001d',1))",
             changed,
             "json_set(j,'$.prReplies[0].reviewId','\(UUID().uuidString)')",
             "json_set(j,'$.prReviews[1].reviewedSHA','\(original)')",

@@ -771,6 +771,69 @@ class HistorySnapshotTests(unittest.TestCase):
                                dict(reviewId=reviews[1], text="explanation"),
                                dict(reviewId=reviews[2], text="fix", delivery=dict(headSHA="c"*40, tests="third"))])
 
+    @staticmethod
+    def initial_delivery():
+        return dict(taskId=TASK, state="submitted", incoming=True, repository="private/Mobile",
+                    prURL="https://github.com/private/Mobile/pull/12", headSHA="Af"*20,
+                    tests="ok\n" + "汉"*1999)  # 6000 UTF-8 bytes, multiline summaries are valid.
+
+    def test_initial_delivery_round_trip_without_review(self):
+        github = self.initial_delivery()
+        codeup = dict(github, incoming=False, repository="codeup:private/group/Mobile",
+                      prURL="https://codeup.aliyun.com/private/group/Mobile/change/9223372036854775807",
+                      accepted=True, closed=True)
+        for index, job in enumerate((github, codeup)):
+            with self.subTest(provider=index):
+                self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+                self.db.commit()
+                backup, restored = self.root / f"backup-{index}", self.root / f"restore-{index}"
+                metadata = snapshot.backup(self.source, backup)
+                self.assertEqual(snapshot.verify(backup), metadata)
+                self.assertEqual(snapshot.restore(backup, restored), metadata)
+                with closing(sqlite3.connect(restored / snapshot.DATABASE)) as db:
+                    self.assertEqual(json.loads(db.execute("SELECT j FROM development").fetchone()[0]), job)
+
+    def test_invalid_initial_delivery_stops_backup(self):
+        job = self.initial_delivery()
+        invalid = [{k: v for k, v in job.items() if k != field}
+                   for field in ("repository", "prURL", "headSHA", "tests")]
+        invalid.extend(dict(job, **changes) for changes in [
+            dict(prURL=job["prURL"].lower()), dict(prURL=job["prURL"] + "?diff=1"),
+            dict(repository="codeup:private/Mobile"),
+            dict(headSHA="a"*39), dict(headSHA="a"*39 + "g"), dict(headSHA=None),
+            dict(tests=" \n\u3000"), dict(tests=job["tests"] + "x"), dict(tests=1),
+        ])
+        for index, row in enumerate(invalid):
+            with self.subTest(index=index):
+                self.db.execute("UPDATE development SET j=?", (json.dumps(row),))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "交付") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
+
+    def test_resealed_initial_codeup_delivery_stops_verify_and_restore(self):
+        prefix = "https://codeup.aliyun.com/private/group/Mobile/change/"
+        job = dict(self.initial_delivery(), repository="codeup:private/group/Mobile", prURL=prefix + "12")
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        metadata = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        for link in (prefix + "012", prefix + str(2**63), prefix.lower() + "12"):
+            with self.subTest(link=link):
+                with closing(sqlite3.connect(sealed)) as db:
+                    db.execute("UPDATE development SET j=?", (json.dumps(dict(job, prURL=link)),))
+                    db.commit()
+                metadata["sha256"] = snapshot.digest(sealed)
+                (self.copy / snapshot.MANIFEST).write_text(json.dumps(metadata))
+                with self.assertRaisesRegex(ValueError, "交付") as check:
+                    snapshot.verify(self.copy)
+                with self.assertRaisesRegex(ValueError, "交付") as restore:
+                    snapshot.restore(self.copy, self.destination)
+                for private in (TASK, "private", job["headSHA"], "汉"):
+                    self.assertNotIn(private, str(check.exception) + str(restore.exception))
+                self.assertFalse(self.destination.exists())
+
     def test_review_text_limits(self):
         job = self.reviewed_job()
         original = job["originalDelivery"]
