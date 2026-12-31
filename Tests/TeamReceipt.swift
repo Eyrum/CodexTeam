@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Only the standalone exercise exports these fields. Never encode DevJob,
@@ -136,10 +137,20 @@ struct TeamReceipt: AcceptanceReceipt {
             let host = records[0]
             let mode = host.mode == "lan" ? "多机局域网" : host.mode == "bonjour" ? "同机 Bonjour" : "本机回环"
             let next = host.mode == "lan" ? "请当面核实设备与各端结果" : "仍需跨机演练"
+            // checkedRound orders the full set by slot. Names and directory
+            // order must not change the comparison code for a copied set.
+            var code = ""
+            if host.mode == "lan" {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let digest = SHA256.hash(data:try encoder.encode(records))
+                let tag = digest.prefix(16).map { String(format:"%02x",$0) }.joined()
+                code = "\n演练核对码 lan1-\(host.build)-\(records.count)-\(tag)"
+            }
             exercise = """
             \(mode) · \(records.count) 份角色记录一致 · 启动会话 \(summary.distinctBoots) · \(next)
             模拟单回执前后 \(summary.beforeACK)/\(host.count) → \(summary.afterACK)/\(host.count) · 成员 \(summary.departed) 退出后保留 \(summary.retained.count) 条连接
-            \(host.responseReport)
+            \(host.responseReport)\(code)
             模拟中断后已核对两次启动会话，实际断网仍待验。
             """
         } else {

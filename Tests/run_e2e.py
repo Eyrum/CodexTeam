@@ -108,7 +108,7 @@ def main():
     verify = [*python, runner / "verify.py", "--offline"]
     checks = ["PASS inbox race", "PASS inbox takeover", "PASS concurrent claim", "PASS offline MCP"]
     rules = ["PASS inbox ownership", "PASS remembered NFC", "PASS import events", "PASS archive preflight", "PASS plan filters",
-             "PASS sync rebind", "PASS inbox search", "PASS submission draft", "PASS recovery overview",
+             "PASS team field code", "PASS sync rebind", "PASS inbox search", "PASS submission draft", "PASS recovery overview",
              "PASS offline inbox counts", "PASS reply locations", "PASS wake branch preflight",
              "PASS invitation deadlines", "PASS connection heartbeat", "PASS offline recovery counts",
              "PASS invitation recovery", "PASS crossed invitation deadline", "PASS sync diagnostics",

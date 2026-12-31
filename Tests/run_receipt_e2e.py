@@ -2,6 +2,7 @@
 
 import argparse
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -85,7 +86,7 @@ def check_checklist(output, version, build, private, *details):
     require(all(value not in output for value in private), "现场清单暴露了记录细节")
 
 
-def check_field_cli(exercise, output, build, *, roles=None, simulated_lan=False):
+def check_field_cli(exercise, output, build, *, roles=None, lan_code=None):
     # Only synthetic copies in the disposable workspace receive test verdicts.
     template = output[output.index(CHECKLIST):]
     filled = template.replace("____", "fixture").replace("| 待验 | |", "| 通过 | fixture-01 |")
@@ -97,25 +98,32 @@ def check_field_cli(exercise, output, build, *, roles=None, simulated_lan=False)
         (filled.replace("、撤销后拒绝新请求", "", 1), 1, "授权与撤销 · 核对内容与模板不符", None),
         (filled.replace("现场项目", "未知列", 1), 2, "无法检查", None),
     ]
-    if simulated_lan:
+    if lan_code:
+        require(template.count("演练核对码 " + lan_code) == 1, "核对码与本轮角色记录不符")
+        changed = lan_code[:-1] + ("1" if lan_code[-1] == "0" else "0")
         cases.extend([
             (template, 1, "物理设备 · 待验", roles),
             (filled, 0, "11 项均填写通过并附有记录号", roles),
+            (filled.replace(lan_code, changed), 1, "演练核对码缺失、重复或不符", roles),
             (filled, 1, "角色数或启动会话不符", 3 if roles != 3 else 4),
             (filled.replace("的响应记录", "的其他记录", 1), 1, "响应成员不符", roles),
             (filled + "\n本机回环 · 混入\n", 1, "唯一的多机局域网演练摘要", roles),
         ])
     elif roles:
+        require("演练核对码" not in template, "非局域网清单不应带核对码")
         cases.append((filled, 1, "唯一的多机局域网演练摘要", roles))
     for text, status, marker, expected_roles in cases:
         sheet.write_text(text, encoding="utf-8")
         args = ["--expect-lan-roles", str(expected_roles)] if expected_roles else []
+        if lan_code and expected_roles == roles:
+            args.extend(["--expect-lan-code", lan_code])
         result = subprocess.run(
             [sys.executable, "-I", "-B", Path(__file__).with_name("check_field.py"), sheet, "--expect-build", str(build), *args],
             cwd=exercise, capture_output=True, encoding="utf-8", timeout=10,
         )
         require(result.returncode == status and marker in (result.stderr if status == 2 else result.stdout),
                 f"现场清单检查结果不符，预期退出码 {status}")
+        require(not lan_code or lan_code not in result.stdout + result.stderr, "核对结果泄露演练核对码")
         if text == template:
             require(result.stdout.count(" · 待验") == 11, "现场清单必须保留全部待验项")
         if expected_roles:
@@ -370,7 +378,14 @@ def check_local_round(exercise, binary, kind, count, previous_member):
                 copies.append(data)
             directory = write_case(exercise, f"fixture-{mode}", copies)
             simulated = success(menu(kind, 6, directory), "合成演练摘要")
-            check_field_cli(exercise, simulated, record["build"], roles=expected, simulated_lan=mode == "lan")
+            code = None
+            if mode == "lan":
+                # Receipts are already in canonical JSON. Check the Swift code
+                # independently using the complete set ordered by member slot.
+                ordered = sorted(copies, key=lambda data: json.loads(data)["slot"])
+                digest = hashlib.sha256(b"[" + b",".join(ordered) + b"]").hexdigest()[:32]
+                code = f"lan1-{record['build']}-{expected}-{digest}"
+            check_field_cli(exercise, simulated, record["build"], roles=expected, lan_code=code)
         print(f"PASS E2E field roles · {expected} 份角色 · 合成摘要与菜单一致，非实机结论", flush=True)
         print(f"PASS E2E field CLI · {count} 名成员 · 待验、模拟填写与格式错误", flush=True)
     check_round_failures(
