@@ -75,3 +75,43 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(self.git("rev-parse", "HEAD"), last)
         # unittest writes progress dots without a newline to the same log.
         print("\nPASS batch CLI · nested invocation, overlap, clean continuation and original index", file=sys.stderr)
+
+    def test_cli_diagnoses_base_drift_batch_overlap_and_binary_without_merging(self):
+        original = "private-top\ncontext\nprivate-bottom\n"
+        parent = self.commit(a=original, binary="private-old\0")
+        base = self.commit(a=original.replace("top", "main"), binary="private-main\0")
+        self.git("checkout", "-q", parent)
+        drift = self.commit(a=original.replace("bottom", "candidate"))
+        self.git("checkout", "-q", parent)
+        binary = self.commit(binary="private-candidate\0")
+        self.git("checkout", "-q", base)
+        first = self.commit(b="private-first")
+        self.git("checkout", "-q", base)
+        overlap = self.commit(b="private-second")
+
+        (self.root / "a").write_text("private-staged")
+        self.git("add", "a")
+        (self.root / "a").write_text("private-working")
+        index = self.root / ".git/index"
+        before = index.read_bytes()
+        script = Path(__file__).resolve().with_name("check_pr_batch.py")
+        result = subprocess.run([sys.executable, "-I", "-B", script, "--diagnose", base,
+                                 first, drift, overlap, binary], cwd=self.root,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn("private-", result.stdout)
+        self.assertIn("可顺序应用 1 · 跳过待核对 3", result.stdout)
+        sections = [result.stdout.index(sha[:12] + " 无法直接应用") for sha in (drift, overlap, binary)]
+        drift_text, overlap_text, binary_text = (result.stdout[start:end] for start, end in
+                                                zip(sections, sections[1:] + [len(result.stdout)]))
+        self.assertIn("基线单独检查失败", drift_text)
+        self.assertIn("文本无冲突", drift_text)
+        self.assertIn("基线单独可应用", overlap_text)
+        self.assertIn("文本有冲突", overlap_text)
+        self.assertIn(first[:12], overlap_text)
+        self.assertIn("基线单独检查失败", binary_text)
+        self.assertIn("需人工核对", binary_text)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(self.git("rev-parse", "HEAD"), overlap)
+        self.assertEqual((self.root / "a").read_text(), "private-working")
