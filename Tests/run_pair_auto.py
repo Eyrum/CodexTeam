@@ -277,7 +277,7 @@ def verify(binary, records, peer, destination):
         print("已另存两份本轮脱敏回执")
 
 
-def verify_team(binary, records, mode, count, run, destination):
+def verify_team(binary, records, mode, count, run, destination, *, build):
     env = local_env(records.parent, records.parent / "box", records)
     command = [binary, "verify-team", records]
     if destination:
@@ -298,15 +298,21 @@ def verify_team(binary, records, mode, count, run, destination):
         kind = "本机回环记录一致 · 多机待验"
         label = "本机多人自测"
         boots = 1
-    report = (rf"{re.escape(kind)} · 构建 [0-9]+ · 轮次 {re.escape(run)}"
+    report = (rf"{re.escape(kind)} · 构建 {re.escape(build)} · 轮次 {re.escape(run)}"
               rf" · {count} 名成员 · 启动会话 {boots}")
-    summary = (rf"交接 [0-9A-F]{{8}} → [0-9A-F]{{8}} → [0-9A-F]{{8}}"
+    summary = (r"交接 ([0-9A-F]{8}) → ([0-9A-F]{8}) → ([0-9A-F]{8})"
                rf" · 回执前后 {count - 1}/{count} → {count}/{count} · 已归档"
                rf" · 成员 {count} 退出 · 保留 {count - 1} 条连接")
-    if (result.returncode or len(lines) != 4 or not re.fullmatch(report, lines[0])
-            or not re.fullmatch(summary, lines[1])
+    handoff = re.fullmatch(summary, lines[1]) if len(lines) == 4 else None
+    if (result.returncode or not handoff or len(set(handoff.groups())) != 3
+            or not re.fullmatch(report, lines[0])
             or lines[2] != "重连启动会话复核 · 进度补发与验收回执两端记录一致"):
         raise Failed("多人回执未通过完整核对")
+    # TeamSession.Phase.acceptance interrupts one member. All the others must reply.
+    interrupted_slot = 1 if count == 2 else 3
+    responders = "、".join(str(slot) for slot in range(1, count + 1) if slot != interrupted_slot)
+    if lines[3] != f"验收回执中断期间 · 成员 {responders} 的响应记录与协调者一致":
+        raise Failed("验收回执中断期间的响应成员不符，请核对本轮各成员记录")
     print(f"PASS {label} · {count} 名成员 · 启动会话 {boots} · 已验收 {count}/{count} · 交接 2 次 · 已归档",
           flush=True)
     if destination:
@@ -361,7 +367,8 @@ def main():
             records.mkdir(mode=0o700)
             if count:
                 run = asyncio.run(run_team_roles(binary, args.team, count, folder, records))
-                verify_team(binary, records, "lan" if args.team else "local", count, run, destination)
+                verify_team(binary, records, "lan" if args.team else "local", count, run, destination,
+                            build=version.split()[-1])
             else:
                 asyncio.run(run_roles(binary, args.peer, folder, records))
                 verify(binary, records, args.peer, destination)
