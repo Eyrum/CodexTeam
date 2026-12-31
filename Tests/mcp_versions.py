@@ -43,11 +43,13 @@ def client(binary, folder):
             request_id += 1
             request = dict(jsonrpc="2.0", id=request_id, method=method, params=params)
             tool.stdin.write((json.dumps(request) + "\n").encode())
-            response = json.loads(read_line(tool.stdout, time.monotonic() + 15, "MCP 回执"))
-            assert response["id"] == request_id
-            return response["result"]
+            raw = read_line(tool.stdout, time.monotonic() + 15, "MCP 回执")
+            return decode_reply(raw, request_id)
 
-        version = send("initialize", dict(protocolVersion="2025-06-18"))["serverInfo"]["version"]
+        server = send("initialize", dict(protocolVersion="2025-06-18")).get("serverInfo")
+        version = server.get("version") if isinstance(server, dict) else None
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError("MCP 初始化回执缺少版本")
 
         def status(stopped=False):
             result = send("tools/call", dict(name="connection_status", arguments={}))
@@ -71,17 +73,33 @@ def status_text(result, stopped):
     return content[0]["text"]
 
 
-def decode_status(text, version):
+def decode_json(raw, label):
     def unique(pairs):
         fields = dict(pairs)
         if len(fields) != len(pairs):
             raise ValueError("重复字段")
         return fields
 
+    def invalid_constant(value):
+        raise ValueError("JSON 常量无效")
+
     try:
-        info = json.loads(text, object_pairs_hook=unique)
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
     except (ValueError, RecursionError):
-        raise ValueError("MCP 状态 JSON 无效或有重复字段") from None
+        raise ValueError(f"{label} JSON 无效或有重复字段") from None
+
+
+def decode_reply(raw, request_id):
+    reply = decode_json(raw, "MCP 回执")
+    if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
+            or type(reply.get("id")) is not int or reply["id"] != request_id
+            or "error" in reply or not isinstance(reply.get("result"), dict)):
+        raise ValueError("MCP JSON-RPC 回执格式或编号异常")
+    return reply["result"]
+
+
+def decode_status(text, version):
+    info = decode_json(text, "MCP 状态")
     if (not isinstance(info, dict) or info.get("online") is not False
             or info.get("trusted") is not False or "remote" in info):
         raise ValueError("MCP 未确认应用离线且未配对")
@@ -91,7 +109,7 @@ def decode_status(text, version):
         node = info.get(key)
         build = node.get("build") if isinstance(node, dict) else None
         if (not isinstance(build, str) or not build.isascii() or not build.isdecimal()
-                or len(build) > 19 or not isinstance(node.get("version"), str)
+                or build.startswith("0") or len(build) > 19 or not isinstance(node.get("version"), str)
                 or not node["version"].strip() or (key == "mcp" and node["version"] != version)):
             raise ValueError(f"MCP 状态中的 {key} 版本或构建号异常")
     return info

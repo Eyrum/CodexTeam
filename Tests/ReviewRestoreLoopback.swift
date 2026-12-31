@@ -263,9 +263,13 @@ extension InviteLoopback {
                 throw Problem("评审回应后分工筛选未正确切换")
             }
             for node in [owner,worker] {
+                let expected = replies == 1 ? [id] : []
                 guard let overview = node.recoveryOverview(for:node.bindingID),
                       let row = overview.visible(.all).first, row.id == id, row.reviews == 2,
-                      row.replies == replies, overview.sync == 0 else {
+                      row.replies == replies, overview.sync == 0,
+                      overview.visible(.all,missingReplyOnly:true).map(\.id) == expected,
+                      overview.visible(.sync,missingReplyOnly:true).isEmpty,
+                      row.status.contains("评审未见回应") == (replies == 1) else {
                     throw Problem("恢复核对未保留双端的评审与回应轮数")
                 }
             }
@@ -274,6 +278,7 @@ extension InviteLoopback {
         let final = try review(worker,.respond(reply,reviewedSHA:fix.headSHA))
         try await settle()
         try checkCounts(2)
+        print("PASS inbox unanswered reviews · both peers, filter clears after reply")
         print("PASS plan review filters · response moves task back to acceptance")
         print("PASS E2E recovery review counts · two reviews, one then two replies on both peers")
         guard let current = owner.jobs.first, current.prURL == url, current.originalDelivery == original,

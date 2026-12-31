@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from Tests.progress_interop import check_saved
+from Tests.progress_interop import check_saved, wait_saved
 
 
 class SavedProgressTests(unittest.TestCase):
@@ -42,3 +42,18 @@ class SavedProgressTests(unittest.TestCase):
                     with self.subTest(change=change), self.assertRaises(RuntimeError) as caught:
                         verify()
                     self.assertNotIn("private", str(caught.exception))
+
+    def test_delivery_push_requires_persisted_submitted_state_and_progress(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "private.sqlite"
+            progress = dict(seq=2, phase="publishing", message="private", updatedAt=2)
+            job = dict(taskId="private-task", incoming=False, progress=progress, state="claimed")
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE development(i,j)")
+                db.execute("INSERT INTO development VALUES(?,?)", (job["taskId"], json.dumps(job)))
+                db.commit()
+                with self.assertRaisesRegex(RuntimeError, "交付状态未保存"):
+                    wait_saved(path, "a", job["taskId"], progress, submitted=True, timeout=0)
+                db.execute("UPDATE development SET j=?", (json.dumps(dict(job, state="submitted")),))
+                db.commit()
+            wait_saved(path, "a", job["taskId"], progress, submitted=True, timeout=0)

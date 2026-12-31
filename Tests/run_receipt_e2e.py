@@ -94,6 +94,7 @@ def check_field_cli(exercise, output, build, *, roles=None, simulated_lan=False)
         (template, 1, "物理设备 · 待验", None),
         (filled, 0, "11 项均填写通过并附有记录号", None),
         (filled.replace(f"（构建 {build}）", f"（构建 {build}0）", 1), 1, "构建号与预期不符", None),
+        (filled.replace("、撤销后拒绝新请求", "", 1), 1, "授权与撤销 · 核对内容与模板不符", None),
         (filled.replace("现场项目", "未知列", 1), 2, "无法检查", None),
     ]
     if simulated_lan:

@@ -2,6 +2,11 @@ import Foundation
 import CryptoKit
 
 extension InviteLoopback {
+    static func inboxCountLine(_ side: String, _ counts: InboxRecord.Counts) -> String {
+        "\(side) 端 · 全部 \(counts.total) · 已关闭 \(counts.closed) · 待同步 \(counts.syncing)"
+            + "（待发 \(counts.pending) · 冲突 \(counts.conflicts) · 重叠 \(counts.overlap)）"
+    }
+
     // The integration variant runs the shipped MCP executable and Python
     // checker against this test's temporary inbox, never the user's app.
     private static func auditInbox(_ peer: Peer, topic: Topic, expect: String, rebind: Bool = false) async throws {
@@ -52,9 +57,11 @@ extension InviteLoopback {
                 let second = try InboxRecord.load(URL(fileURLWithPath:arguments[3]))
                 // Read in reverse order to exercise A/B role normalization.
                 let report = try InboxComparison(second,first)
+                let (a,b) = first.side == .coordinator ? (first,second) : (second,first)
                 expected = report.matched
                     ? report.summary + " · 设备身份、平台提交和 CI 仍需独立核对"
-                    : report.issues.map { "待核对 · " + $0 }.joined(separator:"\n")
+                    : ([inboxCountLine("A",a.counts),inboxCountLine("B",b.counts)]
+                        + report.issues.map { "待核对 · " + $0 }).joined(separator:"\n")
             } catch let problem as Problem {
                 expected = "待核对 · " + problem.localizedDescription
             }
@@ -194,12 +201,14 @@ extension InviteLoopback {
         func export(_ peer: Peer, _ side: String, _ round: String) async throws -> String {
             try await exportInbox(peer,topic:topic,scope:scope,side:side,round:round)
         }
-        func compare(_ a: String, _ b: String, _ expected: [String] = []) async throws {
+        func compare(_ a: String, _ b: String, _ expected: [String] = [], counts: [String] = []) async throws {
             let args = ["Tests/compare_inbox.py","compare",a,b]
             let text = try await runInboxTool(owner,topic:topic,arguments:args,expectFailure:!expected.isEmpty)
             guard text.contains("两份收件箱记录一致") == expected.isEmpty,
                   text.contains("仅核对状态，无 PR/MR 交付") == expected.isEmpty,
-                  expected.allSatisfy({ text.contains($0) }) else { throw Problem("双端核对结果与原单不符") }
+                  expected.allSatisfy({ text.contains($0) }),
+                  text.components(separatedBy:"\n").filter({ $0.contains("端 · 全部") }) == counts,
+                  !text.contains(a), !text.contains(b) else { throw Problem("双端核对结果与原单不符") }
             print("PASS inbox compare · " + (expected.isEmpty ? "matched" : expected.joined(separator:" / ")))
         }
 
@@ -262,7 +271,13 @@ extension InviteLoopback {
             try await auditInbox(worker,topic:topic,expect:"待发 0 · 冲突 1 · 两项重叠 0")
             let a = try await export(owner,"A",staleRound)
             let b = try await export(worker,"B",staleRound)
-            try await compare(a,b,["A 端有冲突","B 端有冲突","关闭不一致"])
+            let counts = [
+                "A 端 · 全部 1 · 已关闭 0 · 待同步 1（待发 1 · 冲突 1 · 重叠 1）",
+                "B 端 · 全部 1 · 已关闭 1 · 待同步 1（待发 0 · 冲突 1 · 重叠 0）"
+            ]
+            try await compare(a,b,["A 端有冲突","B 端有冲突","关闭不一致"],counts:counts)
+            try await compare(b,a,["A 端有冲突","B 端有冲突","关闭不一致"],counts:counts)
+            print("PASS inbox conflict comparison · A/B summaries preserve overlap, ordering and issues")
             staleFile = a
         }
         guard owner.pendingSync[id] == acceptance, owner.jobs == [accepted], worker.jobs == [result],
@@ -312,13 +327,24 @@ extension InviteLoopback {
             try await auditInbox(owner,topic:topic,expect:"待发 0 · 冲突 0 · 两项重叠 0")
             let args = ["Tests/check_inbox.py",topic.projectId,topic.conversationId,"--require-ready","--expect"]
             for peer in [owner,worker] {
-                let counts = args + ["1","0","0","1","--expect-builds",AppVersion.build]
-                let passed = try await runInboxTool(peer,topic:topic,arguments:counts + [AppVersion.build])
-                let mismatch = try await runInboxTool(peer,topic:topic,arguments:counts + ["1"],expectFailure:true)
-                guard mismatch.contains("对端应用构建号"), !mismatch.contains("PASS 本机") else {
-                    throw Problem("错误对端构建号未被拦截")
+                let counts = args + ["1","0","0","1","--expect-builds"]
+                let build = AppVersion.build, alternate = AppVersion.build == "1" ? "2" : "1"
+                let passed = try await runInboxTool(peer,topic:topic,arguments:counts + [build,build])
+                let version = AppVersion.version
+                let versions = ["本机 \(version) \(build)","对端 \(version) \(build)",
+                                "本次脚本 MCP \(version) \(build) 与本机应用一致"]
+                for (local,remote,side) in [(alternate,build,"本机"),(build,alternate,"对端")] {
+                    let mismatch = try await runInboxTool(peer,topic:topic,arguments:counts + [local,remote],expectFailure:true)
+                    let failure = "未通过 · \(side)应用构建号缺失或与预期不符"
+                    let lines = mismatch.split(separator:"\n").map(String.init)
+                    // The launcher merges buffered stdout with stderr.
+                    guard lines == [failure] + versions || lines == versions + [failure] else {
+                        throw Problem("错误\(side)构建号未被拦截")
+                    }
                 }
-                guard passed.contains("PASS 本机"), passed.contains("全部 1 · 待我处理 0 · 待同步 0 · 已关闭 1") else {
+                guard passed.hasPrefix((versions + ["双方应用构建号符合预期，本次脚本 MCP 与本机应用一致"])
+                    .joined(separator:"\n") + "\n"), passed.contains("PASS 本机"),
+                    passed.contains("全部 1 · 待我处理 0 · 待同步 0 · 已关闭 1") else {
                     throw Problem("恢复后的双端清单计数不符")
                 }
                 let rejected = try await runInboxTool(peer,topic:topic,arguments:args + ["1","0","0","0"],expectFailure:true)
@@ -326,7 +352,7 @@ extension InviteLoopback {
                     throw Problem("已关闭计数不匹配却通过核对")
                 }
             }
-            print("PASS inbox build baseline · local MCP and both apps, wrong remote rejected")
+            print("PASS inbox build baseline · local MCP and both apps, wrong local and remote rejected")
             print("PASS inbox readiness and counts · both ends, waiting and wrong baseline blocked")
             let otherBinding = try await export(worker,"B",staleRound)
             try await compare(staleFile,otherBinding,["不同绑定"])

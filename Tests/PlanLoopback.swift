@@ -225,7 +225,10 @@ extension InviteLoopback {
                     let countIssues = ["A","B"].map {
                         "\($0) 端预期共 \(total) 单、关闭 \(closed) 单，实际共 \(total-1) 单、关闭 \(closed) 单"
                     }
-                    let expected = countIssues.map { "待核对 · " + $0 }.joined(separator:"\n") + "\n"
+                    let countLines = ["A","B"].map {
+                        "\($0) 端 · 全部 \(total-1) · 已关闭 \(closed) · 待同步 0（待发 0 · 冲突 0 · 重叠 0）"
+                    }
+                    let expected = (countLines + countIssues.map { "待核对 · " + $0 }).joined(separator:"\n") + "\n"
                     try check(blocked == expected)
                     print("PASS offline inbox baseline · exact counts and both sides missing the same job")
 
@@ -241,10 +244,13 @@ extension InviteLoopback {
                     let invalid = originalPair.checkingCounts(total:String(total),closed:String(total+1))
                     try check(!invalid.matched && invalid.issues.count == 1)
 
-                    let otherCounts = try InboxRecord.load(URL(fileURLWithPath:batchFiles[0])).counts
+                    let otherRecord = try InboxRecord.load(URL(fileURLWithPath:batchFiles[0]))
+                    let otherCounts = otherRecord.counts
                     try check(otherCounts.total != total)
                     let reducedBatch = Array(batchFiles.prefix(2)) + reduced
                     let batchCommand = ["Tests/compare_inbox.py","compare-many","2"]
+                    let rank = first.round < otherRecord.round ? 1 : 2
+                    let label = "第 \(rank) 组 · 轮次 \(first.round.prefix(12)) · "
                     for order in [[0,1,2,3],[3,0,1,2]] {
                         let otherA = order.firstIndex(of:0)! + 1
                         let recoveryA = order.firstIndex(of:2)! + 1
@@ -260,8 +266,10 @@ extension InviteLoopback {
                         let difference = try await runInboxTool(worker,topic:topic,
                             arguments:reducedCommand + expectations,expectFailure:true)
                         try check(difference.hasPrefix("待核对 · 2 个轮次中 1 组一致\n"))
-                        try check(difference.contains("输入位置 · A 端第 \(recoveryA) 份，B 端第 \(recoveryB) 份"))
-                        try check(countIssues.allSatisfy { difference.contains($0) })
+                        let expectedLines = ["输入位置 · A 端第 \(recoveryA) 份，B 端第 \(recoveryB) 份"]
+                            + countLines + countIssues.map { "待核对 · " + $0 }
+                        try check(difference.components(separatedBy:"\n").filter { $0.hasPrefix(label) }
+                            == expectedLines.map { label + $0 })
                         try check(!difference.contains(folder.path) && !difference.contains(first.round))
                     }
                     print("PASS E2E batch recovery counts · reordered exported records, shared omissions and Swift issue preservation")
@@ -311,6 +319,24 @@ extension InviteLoopback {
             mismatched[3] = wrongMember
             try await compareBatch(mismatched,4,"不同绑定",blocked:true)
             print("PASS batch inbox positions · exact input indices in both orders")
+            let invalidFile = folder.appendingPathComponent("private-malformed.json")
+            let missingFile = folder.appendingPathComponent("private-missing.json")
+            try Data("private-malformed".utf8).write(to:invalidFile,options:.withoutOverwriting)
+            let files = [invalidFile,URL(fileURLWithPath:batchFiles[0]),missingFile,
+                         URL(fileURLWithPath:batchFiles[1]),exports]
+            for (order,positions) in [(files,"1、3、5"),([files[1],files[2],files[0],files[3],files[4]],"2、3、5")] {
+                let expected = "第 \(positions) 份清单无法读取或格式无效，请检查原始文件"
+                do {
+                    _ = try InboxBatchComparison(files:order,expected:2)
+                    throw Problem("批量核对错误地接受了异常文件")
+                } catch let problem as Problem {
+                    try check(problem.localizedDescription == expected)
+                }
+                let args = ["Tests/compare_inbox.py","compare-many","2"] + order.map(\.path)
+                let text = try await runInboxTool(participant,topic:topic,arguments:args,expectFailure:true)
+                try check(text == "待核对 · \(expected)\n")
+            }
+            print("PASS batch invalid files · Swift and CLI report all input positions without file details")
             let selected = owners.compactMap { InboxSelection($0) }
             try check(selected.count == 4 && !beforeUpdate[1].isCurrent)
             let batches = folder.appendingPathComponent("batches")
@@ -357,6 +383,20 @@ extension InviteLoopback {
                 try check(!incomplete.matched && incomplete.entries[results[0].target.member]?.message.contains("缺少") == true)
                 let extra = try InboxReplyComparison(originals:originals,replies:responses + [URL(fileURLWithPath:wrongMember)])
                 try check(!extra.matched && extra.foreign == 1 && extra.entries.values.allSatisfy(\.matched))
+                if results.count == 4 {
+                    let b = try InboxRecord.load(responses[1])
+                    guard b.jobs.count > 1, let omitted = b.jobs.keys.sorted().first else { throw Problem("缺少可核对的回传单") }
+                    let different = InboxRecord(format:b.format,side:b.side,round:b.round,topic:b.topic,pair:b.pair,
+                                                state:b.state,overlap:b.overlap,jobs:b.jobs.filter { $0.key != omitted })
+                    let disputed = replies.appendingPathComponent("private-disputed.json")
+                    try different.encoded().write(to:disputed,options:.withoutOverwriting)
+                    let mixed = try InboxReplyComparison(originals:originals.reversed(),replies:[disputed,responses[0],responses[0]])
+                    try check(!mixed.matched && mixed.summary == "待核对 · 0/4 组一致\n缺件 · 成员 3、4\n重复 · 成员 1\n差异 · 成员 2")
+                    try check(mixed.entries[1]?.filesToInspect == [responses[0],responses[0]] &&
+                              mixed.entries[2]?.filesToInspect == [disputed] && mixed.entries[2]?.message.contains("B 端缺单") == true &&
+                              mixed.entries[3]?.filesToInspect.isEmpty == true && mixed.entries[4]?.filesToInspect.isEmpty == true)
+                    print("PASS batch reply diagnostics · ordered missing, duplicate and differing members")
+                }
                 print("PASS batch replies · members \(results.map(\.target.member)) · reversed, missing and foreign")
                 let args = ["Tests/compare_inbox.py","compare-many",String(indices.count)] + paths.reversed().map(\.path)
                 let text = try await runInboxTool(participant,topic:topic,arguments:args)

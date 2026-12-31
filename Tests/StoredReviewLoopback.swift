@@ -77,11 +77,12 @@ extension InviteLoopback {
         }
         func auditReviewRounds(_ peer: Peer, id: UUID, replaying: Bool) async throws {
             let output = try await runInboxTool(peer,topic:topic,arguments:[
-                "Tests/check_inbox.py",topic.projectId,topic.conversationId
+                "Tests/check_inbox.py",topic.projectId,topic.conversationId,
+                "--expect-rounds",String(id.uuidString.prefix(8)),"reviews","3"
             ])
             let replay = replaying ? "补发待确认，请等对端确认后再更新 · " : ""
-            let details = "\(id.uuidString.prefix(8)) · \(replay)评审 3 轮"
-            guard output.components(separatedBy:"\n").contains(details),
+            let details = "\(id.uuidString.prefix(8)) · \(replay)评审 3 轮 · 评审回应 3 轮"
+            guard output.components(separatedBy:"\n").filter({ $0.contains(" · 评审 ") }) == [details],
                   output.contains("补发待确认") == replaying, output.contains("PASS 本机"),
                   !output.contains("private-"), !output.contains(repo), !output.contains("retest-") else {
                 throw Problem("恢复时的评审轮数或补发提示与原单不符 · " + provider)
@@ -246,7 +247,7 @@ extension InviteLoopback {
         else { throw Problem("交付核对值未匹配两端或跨轮次复用") }
         if audit {
             for peer in [owner,worker] { try await auditReviewRounds(peer,id:id,replaying:false) }
-            print("PASS inbox recovery details · \(provider) · three review rounds preserved, replay cleared by receipt")
+            print("PASS inbox recovery details · \(provider) · three reviews and responses, replay cleared by receipt")
             // Keep both records individually valid, accepted and closed.
             // Reload just the owner's disposable copy without queuing a send.
             func reload(_ expression: String) async throws {

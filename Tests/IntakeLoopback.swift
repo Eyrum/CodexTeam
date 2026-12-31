@@ -63,17 +63,26 @@ extension InviteLoopback {
             let count = closedOrder == nil ? 0 : 1
             let summary = "全部 \(count) · 待我处理 0 · 待同步 0 · 已关闭 \(count)"
             for peer in peers {
-                let output = try await runInboxTool(peer,topic:topic,arguments:[
+                let args = [
                     "Tests/check_inbox.py",topic.projectId,topic.conversationId,
                     "--require-ready","--expect",String(count),"0","0",String(count)
-                ])
-                let rounds = output.components(separatedBy:"\n").filter { $0.contains(" · 提问 ") }
-                let expected = closedOrder.map { ["\($0.uuidString.prefix(8)) · 提问 2 轮"] } ?? []
+                ]
+                let prefix = closedOrder.map { String($0.uuidString.prefix(8)).lowercased() }
+                let roundArgs = prefix.map { ["--expect-rounds",$0,"questions"] } ?? []
+                let output = try await runInboxTool(peer,topic:topic,arguments:args + (prefix == nil ? [] : roundArgs + ["2"]))
+                let details = output.components(separatedBy:"\n").filter { $0.contains(" · 提问 ") }
+                let expected = closedOrder.map { ["\($0.uuidString.prefix(8)) · 进度序号 2 · 提问 2 轮 · 答复 2 轮"] } ?? []
                 guard output.contains("可信连接"), output.contains("与本机应用一致"),
-                      rounds == expected, output.contains("本机原单核对") == (closedOrder != nil),
+                      details == expected, output.contains("本机原单核对") == (closedOrder != nil),
                       output.contains("双方已绑定同一主题"), output.contains(summary),
-                      output.contains("PASS 本机筛选与全量摘要一致"), ready(topic)
+                      output.contains("PASS 本机筛选与全量摘要一致"), ready(topic),
+                      !output.contains("demo/project"), !output.contains("topic roundtrip fixture")
                 else { throw Problem("主题往返 · \(topic.conversationId) 清单不符") }
+                if let prefix {
+                    let failure = try await runInboxTool(peer,topic:topic,arguments:args + roundArgs + ["1"],expectFailure:true)
+                    guard failure.components(separatedBy:"\n").contains("未通过 · \(prefix) 提问轮数不符，预期 1，实际 2"),
+                          !failure.contains("PASS 本机") else { throw Problem("错误提问轮数未被拦截") }
+                }
             }
         }
 
@@ -223,10 +232,22 @@ extension InviteLoopback {
         func discuss(_ peer: Peer, _ name: String, _ item: DevClarification) async throws {
             try await mcp(peer,name,task.merging(["questionId":item.questionId.uuidString,"text":item.text]) { old,_ in old })
         }
+        func checkUnanswered(_ unanswered: Bool) throws {
+            for peer in peers {
+                guard let overview = peer.recoveryOverview(for:peer.bindingID), let row = overview.rows.first,
+                      overview.visible(.all,missingReplyOnly:true).map(\.id) == (unanswered ? [taskID] : []),
+                      overview.visible(.attention,missingReplyOnly:true).map(\.id) == (unanswered && peer === a ? [taskID] : []),
+                      overview.visible(.closed,missingReplyOnly:true).isEmpty,
+                      row.status.contains("提问未见回复") == unanswered else { throw Problem("恢复核对 · 未答提问筛选不符") }
+            }
+        }
         try await discuss(b,"dev_clarify",question)
         try await wait("topic roundtrip question") { ready(original) && a.jobs.first?.unanswered == question }
+        try checkUnanswered(true)
         try await discuss(a,"dev_answer",answer)
         try await wait("topic roundtrip answer") { ready(original) && b.jobs.first?.answers == [answer] }
+        try checkUnanswered(false)
+        print("PASS inbox unanswered questions · both peers, attention intersection and reply clears filter")
         try await discuss(b,"dev_request_help",help)
         try await wait("topic roundtrip help") { ready(original) && a.jobs.first?.helpToReview == help }
         let (helpJob,helpBinding) = try current(a)
@@ -326,6 +347,31 @@ extension InviteLoopback {
         try checkIntakeHistory(finalHistory)
         try checkOverview(expectOrder:true,staleBindings:emptyBindings)
         guard peers.map(\.jobs) == saved else { throw Problem("主题往返 · 原单恢复不符") }
+        let prefix = String(taskID.uuidString.prefix(8))
+        let collision = prefix + "-1234-4567-8000-000000000001"
+        let otherID = collision == taskID.uuidString ? prefix + "-1234-4567-8000-000000000002" : collision
+        b.setIntake(.development,enabled:true,version:b.intakeVersion)
+        try await mcp(a,"dev_submit",["taskId":otherID,"repository":repository,"text":"private-prefix-collision"])
+        try await wait("topic roundtrip prefix collision") {
+            ready(original) && peers.allSatisfy { $0.jobs.map(\.id.uuidString) == [otherID,taskID.uuidString] }
+        }
+        for peer in peers {
+            let args = ["Tests/check_inbox.py",original.projectId,original.conversationId,"--require-ready"]
+            let output = try await runInboxTool(peer,topic:original,arguments:args)
+            let lines = output.components(separatedBy:"\n")
+            let details = lines.filter { $0.hasPrefix(prefix + "#") }
+            let direction = peer === a ? "outgoing" : "incoming"
+            guard lines.contains("单号前缀重复，# 后为本次本机清单行号。跨端请打开原单核对完整编号。"),
+                  details.count == 3, details[0] == "\(prefix)#2 · 进度序号 2 · 提问 2 轮 · 答复 2 轮",
+                  details[1].hasPrefix("\(prefix)#1 \(direction) pending "),
+                  details[2].hasPrefix("\(prefix)#2 \(direction) completed "), !output.contains("private-prefix-collision")
+            else { throw Problem("恢复核对 · 重复前缀显示或脱敏不符") }
+            let failure = try await runInboxTool(peer,topic:original,arguments:args + ["--expect-rounds",prefix,"questions","2"],expectFailure:true)
+            guard failure.components(separatedBy:"\n").contains("未通过 · \(prefix) 未匹配唯一原单，请在本机核对完整单号"),
+                  !failure.contains("PASS 本机")
+            else { throw Problem("恢复核对 · 重复前缀被当作唯一原单") }
+        }
+        print("PASS inbox round baselines · positive, wrong count and ambiguous prefix on both peers")
         print("PASS E2E recovery overview · both peers, waiting gate, scoped search and restored order counts")
         print("PASS E2E recovery filters · both roles, overlapping groups, pending receipts and recovered original counts")
         print("PASS E2E topic roundtrip · stale intake, empty inbox, scoped refusal, reconnect and restored order")

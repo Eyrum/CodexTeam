@@ -41,8 +41,7 @@ def expect(proc, token):
 
 
 def check_saved(path, side, task, expected, *, submitted=False):
-    # A dev_status query can repair the sender's copy. Inspect stopped stores
-    # first, including progress kept only by a new receiver with an old sender.
+    # Read SQLite directly so a dev_status query cannot repair the sender's copy.
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         rows = db.execute("SELECT j FROM development WHERE i=?", (task,)).fetchall()
     if len(rows) != 1:
@@ -55,6 +54,19 @@ def check_saved(path, side, task, expected, *, submitted=False):
         raise RuntimeError(f"{side} 端进度序号无效")
     if submitted and job.get("state") != "submitted":
         raise RuntimeError(f"{side} 端交付状态未保存")
+
+
+def wait_saved(path, side, task, expected, *, submitted=False, timeout=5):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            check_saved(path, side, task, expected, submitted=submitted)
+            return
+        except RuntimeError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(.1, remaining))
 
 
 def scenario(sender, receiver):
@@ -94,6 +106,7 @@ def scenario(sender, receiver):
                 return json.loads(result["content"][0]["text"])
 
         progress = None
+        current_pair = sender == receiver == APP
 
         def check_both(submitted=False):
             check_saved(db_path("a"), "a", tid, progress if sender == APP else None, submitted=submitted)
@@ -114,20 +127,13 @@ def scenario(sender, receiver):
                 progress = call("b", "dev_progress", **args)["progress"]
                 assert progress["seq"] == 1
                 assert call("b", "dev_progress", **args)["progress"] == progress
-                if sender == APP:
+                if current_pair:
                     # Verify unsolicited push before issuing any query.
-                    for _ in range(50):
-                        with sqlite3.connect(db_path("a")) as db:
-                            row = db.execute("SELECT j FROM development WHERE i=?", (tid,)).fetchone()
-                        if json.loads(row[0]).get("progress") == progress:
-                            break
-                        time.sleep(.1)
-                    else:
-                        raise AssertionError("missing dev_update")
+                    wait_saved(db_path("a"), "a", tid, progress)
         check_both()
         with connected():
             refreshed = call("a", "dev_status", taskId=tid)
-            if receiver == sender == APP:
+            if current_pair:
                 assert refreshed["progress"] == progress
                 progress = call("b", "dev_progress", taskId=tid, phase="publishing",
                                 message="preparing PR")["progress"]
@@ -136,8 +142,18 @@ def scenario(sender, receiver):
                 assert "progress" not in refreshed
             call("b", "dev_report", taskId=tid, prURL="https://github.com/fixture/demo/pull/1",
                  headSHA="a"*40, tests="fixture")
-            assert call("a", "dev_status", taskId=tid)["state"] == "submitted"
+            if current_pair:
+                wait_saved(db_path("a"), "a", tid, progress, submitted=True)
+        check_saved(db_path("b"), "b", tid, progress, submitted=True)
+        if current_pair:
+            check_saved(db_path("a"), "a", tid, progress, submitted=True)
+        with connected():
+            refreshed = call("a", "dev_status", taskId=tid)
+            assert refreshed["state"] == "submitted"
+            assert refreshed.get("progress") == (progress if current_pair else None)
         check_both(submitted=True)
+        if current_pair:
+            print("PASS delivery push before status · both stores reopened")
         print("PASS", "new" if sender == APP else "legacy", "->", "new" if receiver == APP else "legacy")
 
 

@@ -110,12 +110,21 @@ def main():
     rules = ["PASS inbox ownership", "PASS remembered NFC", "PASS import events", "PASS archive preflight", "PASS plan filters",
              "PASS sync rebind", "PASS inbox search", "PASS submission draft", "PASS recovery overview",
              "PASS offline inbox counts", "PASS reply locations", "PASS wake branch preflight",
-             "PASS invitation deadlines", "PASS connection heartbeat", "PASS offline recovery counts"]
+             "PASS invitation deadlines", "PASS connection heartbeat", "PASS offline recovery counts",
+             "PASS invitation recovery", "PASS crossed invitation deadline", "PASS sync diagnostics",
+             "PASS recovery counters", "PASS recovery missing replies", "PASS atomic single inbox",
+             "PASS pending receipt search", "PASS batch invalid positions", "PASS reply member diagnostics",
+             "PASS pair checkpoint diagnostics", "PASS team receipt diagnostics", "PASS plan list reload",
+             "PASS archive restore guard", "PASS archive member groups", "PASS wake unfinished merge",
+             "PASS wake submodule"]
     restore = ["PASS U+E0101 · current · UTF-8 preserved", "PASS delayed trust load", "PASS discovery restart",
                "PASS import consent", "PASS receipt list", "PASS removal events", "PASS wake confirmation",
                "PASS intake audit", "PASS intake history", "PASS quota menu revision", "PASS quota detail",
                "PASS model quota", "PASS sync markers", "PASS sync diagnostics", "PASS trusted restore",
-               "PASS E2E recovery review counts"]
+               "PASS E2E recovery review counts", "PASS inbox unanswered reviews", "PASS plan review filters",
+               "PASS CI page diagnostics", "PASS import timeout", "PASS handshake deadline",
+               "PASS sync refill", "PASS sync capability hint", "PASS intake closure filter",
+               "PASS quota topic history", "PASS help draft conflict"]
     if legacy.is_dir():
         verify.extend(["--compat-dir", legacy])
         checks.extend(["PASS legacy 0.1", "PASS legacy 0.2", "PASS legacy 0.4", "PASS legacy inbox"])
@@ -128,6 +137,7 @@ def main():
         ("系统 Python 历史库兼容", ["/usr/bin/python3", "-B", "-m", "unittest", "Tests.test_history_snapshot"], ["OK"]),
         ("GitHub PR 与 Codeup MR 离线命令", [*python, scripts / "platform_cli_e2e.py"],
          ["PASS platform CLI loopback", "PASS platform CLI · GitHub recheck",
+          "PASS platform CLI · GitHub source branch", "PASS platform CLI · Codeup duplicate fields",
           "PASS platform CLI · Codeup Check Run pagination", "PASS platform CLI · Codeup CI recheck"]),
         ("离线项目唤醒、分支与进度", [runner / "wake"],
          ["PASS E2E wake branch collision", "PASS E2E wake launch failure", "PASS E2E wake interruption",
@@ -136,10 +146,12 @@ def main():
         ("邀请到期、心跳重连、双向文本、权限与主题恢复", [runner / "loopback", "--test-inbox-sync"],
          ["PASS E2E bidirectional text", "PASS E2E draft retry", "PASS E2E recovery overview", "PASS E2E topic roundtrip",
           "PASS E2E invitation timeout", "PASS E2E heartbeat reconnect", "PASS E2E refusal scope", "PASS E2E recovery filters",
+          "PASS reconnect sleep", "PASS recovery sync overlap", "PASS removal impact", "PASS inbox conflict comparison",
+          "PASS inbox build baseline", "PASS inbox round baselines", "PASS inbox unanswered questions",
           "PASS inbox readiness and counts", "PASS inbox recovery details · GitHub", "PASS inbox recovery details · Codeup"]),
         ("成员收件箱与批量清单", [runner / "loopback", "--test-member-inbox"],
          ["PASS member inbox isolation", "PASS batch inbox positions", "PASS batch selection", "PASS offline inbox baseline",
-          "PASS E2E batch recovery counts"]),
+          "PASS E2E batch recovery counts", "PASS batch invalid files", "PASS batch reply diagnostics"]),
         ("分派、交接与归档拒绝", [runner / "loopback", "--test-plan-blocks"], ["PASS plan controls · enforce"]),
         ("权限、同步、备份恢复及模拟交付", [runner / "loopback", "--test"], restore),
         ("双端菜单与记录核对", [*python, scripts / "run_receipt_e2e.py", binary, "pair"],
@@ -152,7 +164,7 @@ def main():
     if legacy.is_dir():
         stages.extend([
             ("新旧双向进度与断线恢复", [*python, scripts / "progress_interop.py", legacy / "030"],
-             ["PASS new -> new", "PASS new -> legacy", "PASS legacy -> new"]),
+             ["PASS new -> new", "PASS new -> legacy", "PASS legacy -> new", "PASS delivery push before status"]),
             ("MCP 持续进程与版本切换", [*python, scripts / "mcp_versions.py", legacy / "69"], ["PASS persistent MCP"]),
         ])
         with (runner / "Codex Team.app" / "Contents" / "Info.plist").open("rb") as info:

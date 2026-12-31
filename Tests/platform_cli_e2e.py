@@ -74,8 +74,9 @@ def serve_fixture(mode, args):
         return
 
     class Response:
-        def __init__(self, body, *, headers=None, status=200):
-            self.body = json.dumps(body).encode()
+        def __init__(self, body, *, headers=None, status=200, raw=False):
+            # Preserve duplicate keys in malformed fixture responses.
+            self.body = (body if raw else json.dumps(body)).encode()
             self.headers = headers or {}
             self.status = status
 
@@ -242,7 +243,9 @@ class PlatformCLI(unittest.TestCase):
         wrong_branch = github_pr()
         wrong_branch[0][1]["head"]["ref"] = "feature/other"
         self.rejected(self.invoke(command, recheck, wrong_branch), "来源分支缺失或不符")
-        self.checked_base(self.invoke(command, recheck, github_pr()), "PR 元数据匹配")
+        confirmed = self.invoke(command, recheck, github_pr())
+        self.checked_base(confirmed, "PR 元数据匹配")
+        self.assertIn("PR 来源分支名与约定一致", confirmed.stdout)
         self.rejected(self.invoke(command, recheck, github_pr(head=MOVED)), "head SHA 已变化或不符")
         self.rejected(self.invoke(command, recheck, github_pr(base=MOVED)), "基准提交已变化")
         revised = [MOVED if item == HEAD else item for item in args] + baseline
@@ -259,6 +262,7 @@ class PlatformCLI(unittest.TestCase):
         duplicate = '{"number": 8, ' + json.dumps(response)[1:]
         self.rejected(self.invoke(command, args, [[GH_REQUEST, duplicate]]), "重复字段")
         self.rejected(self.invoke(command, args, [[GH_REQUEST, "gh-error"]]), "无法读取 PR")
+        print("PASS platform CLI · GitHub source branch")
         print("PASS platform CLI · GitHub recheck")
 
     def test_codeup_delivery_ci_and_recheck(self):
@@ -309,6 +313,13 @@ class PlatformCLI(unittest.TestCase):
                 self.rejected(self.invoke(CODEUP_COMMAND, args, initial + pages[:1] + [last_page]), reason)
 
         self.rejected(self.invoke(CODEUP_COMMAND, CODEUP_ARGS, initial), "请用 --checks-in 指定")
+        # A normal JSON parser would silently retain the later success.
+        ambiguous = '[{"conclusion": "private-failure", ' + json.dumps(last_rows)[2:]
+        duplicate = [path, ambiguous, dict(options, raw=True)]
+        result = self.invoke(CODEUP_COMMAND, args, initial + pages + pages[:1] + [duplicate])
+        self.rejected(result, "Check Run 第 2 遍 · 第 2 页 · Codeup 响应含重复字段")
+        self.assertNotIn("private-failure", result.stderr)
+        print("PASS platform CLI · Codeup duplicate fields")
         print("PASS platform CLI · Codeup Check Run pagination")
 
     def test_codeup_source_check_runs_and_same_patch_ci_recheck(self):
@@ -334,7 +345,7 @@ class PlatformCLI(unittest.TestCase):
 
         changed = [rows[0], dict(rows[1], updatedAt="2026-01-02T00:00:00Z")]
         self.rejected(self.invoke(CODEUP_COMMAND, args, initial + pages + codeup_pages(42, changed)),
-                      "两次读取的 Check Run 已变化")
+                      "两次读取的 Check Run 已变化，新增 0 项、缺少 0 项、明细变化 1 项")
         new_patch = codeup_snapshot(patch="replacement")
         self.rejected(self.invoke(CODEUP_COMMAND, args, initial + pages * 2 + new_patch),
                       "核对期间 MR、版本或基准已变化")
