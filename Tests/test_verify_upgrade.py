@@ -7,7 +7,7 @@ import unittest
 from contextlib import closing
 
 import history_snapshot as snapshot
-from verify_upgrade import check_orders, check_rollback_cli, check_saved_orders, database
+from verify_upgrade import check_orders, check_rollback_cli, check_saved_orders, check_saved_review, database
 
 
 ORIGINAL = "AAAAAAAA-1234-4321-8000-000000000001"
@@ -51,6 +51,36 @@ class UpgradeChecks(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "a 端待同步"):
             check_orders(call, ORIGINAL)
+
+    def test_saved_review_both_sides(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            raw = json.dumps(dict(id="review", kind="review", text="升级前评审"))
+            for side in ("a", "b"):
+                path = database(root, side)
+                path.parent.mkdir(parents=True)
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("CREATE TABLE development(s,i)")
+                    db.execute("CREATE TABLE e(s,i,j,p)")
+                    db.execute("INSERT INTO development VALUES(?,?)", (side, ORIGINAL))
+                    db.execute("INSERT INTO e VALUES(?,'review',?,?)", (side, raw, int(side == "a")))
+                    db.commit()
+            baseline = check_saved_review(root, "review", ORIGINAL, unconfirmed=True)
+            with closing(sqlite3.connect(database(root, "a"))) as db:
+                db.execute("UPDATE e SET p=0")
+                db.commit()
+            check_saved_review(root, "review", ORIGINAL, unconfirmed=False, baseline=baseline)
+            for side in ("a", "b"):
+                for sql in ("DELETE FROM e", "INSERT INTO e SELECT * FROM e", "UPDATE e SET p=1",
+                            "UPDATE e SET j=replace(j,'review','other')", "UPDATE e SET s='other'",
+                            "UPDATE e SET s='other'; UPDATE development SET s='other'"):
+                    with self.subTest(side=side, sql=sql), tempfile.TemporaryDirectory() as copy:
+                        damaged = Path(copy).resolve() / "damaged"
+                        shutil.copytree(root, damaged)
+                        with closing(sqlite3.connect(database(damaged, side))) as db:
+                            db.executescript(sql)
+                        with self.assertRaisesRegex(ValueError, side + " 端"):
+                            check_saved_review(damaged, "review", ORIGINAL, unconfirmed=False, baseline=baseline)
 
     def test_saved_orders(self):
         with tempfile.TemporaryDirectory() as folder:
