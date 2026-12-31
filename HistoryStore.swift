@@ -6,10 +6,12 @@ final class HistoryStore {
         case record
         case review(UUID)
         case syncMarker
+        case updates(UUID)
 
         var errorDescription: String? {
             switch self {
             case .syncMarker: return "同步记录缺少对应原单或编号异常。请保留原库，核对原设备和备份后再绑定。"
+            case .updates(let id): return "开发单 \(id.uuidString.prefix(8)) 的进度或问答记录异常。请保留原库，核对原设备的进度、提问与回复。"
             case .record: return "开发单编号或记录格式异常。请保留原库，核对原设备和备份后再试。"
             case .review(let id): return "开发单 \(id.uuidString.prefix(8)) 的评审记录不一致。请保留原库，核对原设备的提交、回应和测试摘要。"
             }
@@ -29,6 +31,8 @@ final class HistoryStore {
 
     private func validate(_ job: DevJob) throws {
         guard job.validStoredReview else { throw InvalidJob.review(job.id) }
+        do { try job.validateStoredUpdates() }
+        catch { throw InvalidJob.updates(job.id) }
     }
 
     private let db: OpaquePointer

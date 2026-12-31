@@ -361,4 +361,60 @@ func testClarifications() throws {
     let fakeQuestion = try edited(help,"questions",[["questionId":id.uuidString,"text":"test","kind":"advice"]])
     try check((try? request.mirroring(fakeQuestion,supportsLifecycle:true,supportsClarification:true,supportsHelp:true)) == nil)
     print("Help request roles, refusal, capability negotiation and shared limit passed")
+    try testStoredProgressAndQuestions(later)
+}
+
+private func testStoredProgressAndQuestions(_ answered: DevJob) throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+    defer { try? FileManager.default.removeItem(at:folder) }
+    let url = folder.appendingPathComponent("history.sqlite")
+    let db = try HistoryStore(url:url)
+    let open = UUID(), revision = UUID(), scope = "private-scope"
+    let job = try answered.clarifying("dev_request_help",questionId:open,text:"private-question")
+    var invalid = try JSONSerialization.jsonObject(with:JSONEncoder().encode(job)) as! [String:Any]
+    invalid.removeValue(forKey:"answers")
+    let broken = try JSONDecoder().decode(DevJob.self,from:JSONSerialization.data(withJSONObject:invalid))
+    do {
+        try db.saveJob(broken,in:scope,pending:revision)
+        throw Problem("问答缺失仍登记了待发版本")
+    } catch HistoryStore.InvalidJob.updates(_) {}
+    guard try db.jobs(in:scope).isEmpty, try db.pendingJobs(in:scope).isEmpty
+    else { throw Problem("异常问答留下了部分记录") }
+    try db.saveJob(job,in:scope,pending:revision)
+    var handle: OpaquePointer?
+    guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("无法打开进度测试库") }
+    defer { sqlite3_close(handle) }
+    func sql(_ statement: String) throws {
+        guard sqlite3_exec(handle,statement,nil,nil,nil) == SQLITE_OK else { throw Problem("构造异常进度或问答失败") }
+    }
+    try sql("CREATE TEMP TABLE saved AS SELECT j FROM development")
+    for fields in [
+        "'$.progress.seq',0", "'$.progress.phase','private-phase'",
+        "'$.progress.message',printf('%0241d',1)",
+        "'$.state','approved','$.questions',NULL,'$.answers',NULL,'$.progress.answeredThrough',NULL",
+        "'$.answers[0].questionId','\(open.uuidString)'",
+        "'$.questions[1].questionId',json_extract(j,'$.questions[0].questionId')",
+        "'$.questions[0].kind','help'",
+        "'$.progress.answeredThrough','\(open.uuidString)'"
+    ] {
+        try sql("UPDATE development SET j=json_set(j,\(fields))")
+        let reopened = try HistoryStore(url:url)
+        do {
+            _ = try reopened.jobs(in:scope)
+            throw Problem("错误放行异常进度或问答")
+        } catch let issue as HistoryStore.InvalidJob {
+            let note = issue.localizedDescription
+            guard note.contains("保留原库"), note.contains(job.id.uuidString.prefix(8)),
+                  !note.contains(job.id.uuidString), !note.contains("private")
+            else { throw Problem("进度或问答提示未定位原单或泄漏正文") }
+        }
+        guard try reopened.pendingJobs(in:scope) == [job.id:revision] else { throw Problem("待同步版本改变") }
+        try sql("UPDATE development SET j=(SELECT j FROM saved)")
+    }
+    let restored = try HistoryStore(url:url)
+    guard try restored.jobs(in:scope) == [job], job.unanswered?.questionId == open,
+          try restored.pendingJobs(in:scope) == [job.id:revision]
+    else { throw Problem("恢复后进度、问答或待同步版本不符") }
+    print("PASS stored progress and questions · invalid state, reply pairing, pending revision and recovery")
 }
