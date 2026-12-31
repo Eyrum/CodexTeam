@@ -303,12 +303,18 @@ def valid_remembered_name(name, category):
     if not isinstance(name, str) or not name:
         return False
     letters_and_numbers = (1, 2, 3, 4, 5, 9, 10, 11)
-    if len(name) <= 64 and all(category(ord(c)) in letters_and_numbers or (i and c in "_.-")
-                               for i, c in enumerate(name)):
-        return True
 
-    # Swift can store one letter as several scalars, e.g. U+0958 in NFC.
-    # Walk the system's character boundaries instead of counting code points.
+    def allowed(index, char):
+        return category(ord(char[0])) in letters_and_numbers or (index and char in "_.-")
+
+    if len(name) <= 64 and all(allowed(i, c) for i, c in enumerate(name)):
+        return True
+    return valid_characters(name, 64, allowed)
+
+
+def valid_characters(name, limit, allowed=None):
+    # Swift counts extended grapheme clusters. One letter can span multiple
+    # scalars (e.g. U+0958 in NFC), as can a member's emoji or accented name.
     try:
         data = name.encode("utf-16-le")
         icu = ctypes.CDLL("/usr/lib/libicucore.dylib")
@@ -329,19 +335,42 @@ def valid_remembered_name(name, category):
         if error.value > 0:
             return False
         start = 0
-        for index in range(64):
+        for index in range(limit):
             end = advance(iterator)
             if end == -1:
                 return start == len(data) // 2
             if not start < end <= len(data) // 2:
                 return False
             char = data[start*2:end*2].decode("utf-16-le")
-            if category(ord(char[0])) not in letters_and_numbers and not (index and char in "_.-"):
+            if allowed is not None and not allowed(index, char):
                 return False
             start = end
         return start == len(data) // 2
     finally:
         close(iterator)
+
+
+def valid_device_key(device):
+    if not isinstance(device, str) or len(device) != 44:
+        return False
+    try:
+        key = base64.b64decode(device, validate=True)
+    except ValueError:
+        return False
+    return len(key) == 32 and base64.b64encode(key).decode("ascii") == device
+
+
+def check_member_aliases(db):
+    # A trusted device may have an alias without a remembered topic.
+    # Clearing the name deletes the row in HistoryStore.setAlias.
+    invalid = "成员备注或设备标记无效，请在原应用核对成员备注"
+    if db.execute("SELECT 1 FROM member_alias GROUP BY device COLLATE BINARY HAVING count(*) > 1 LIMIT 1").fetchone():
+        raise ValueError(invalid)
+    for device, name in db.execute("SELECT device,name FROM member_alias"):
+        if (not valid_device_key(device) or not valid_single_line(name)
+                or is_whitespace(name[0]) or is_whitespace(name[-1])
+                or (len(name) > 20 and not valid_characters(name, 20))):
+            raise ValueError(invalid)
 
 
 def check_remembered_topics(db):
@@ -351,12 +380,10 @@ def check_remembered_topics(db):
     category = None
     for device, raw in db.execute("SELECT device,j FROM remembered_topic"):
         try:
-            key = base64.b64decode(device, validate=True)
             topic = json.loads(raw, object_pairs_hook=unique_fields)
         except (ValueError, TypeError, RecursionError):
             raise ValueError(invalid) from None
-        if (len(key) != 32 or base64.b64encode(key).decode("ascii") != device or
-                not isinstance(raw, str) or not isinstance(topic, dict)):
+        if not valid_device_key(device) or not isinstance(raw, str) or not isinstance(topic, dict):
             raise ValueError(invalid)
         if category is None:
             # Match Topic.init's ICU letter and number categories on this Mac,
@@ -453,6 +480,8 @@ def describe(path):
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
         check_remembered_topics(db)
+        if "member_alias" in schema:
+            check_member_aliases(db)
         # Older or rebuilt tables may have the expected columns but no primary key.
         for table, label in (("development", "开发单"), ("development_pending", "待同步记录"),
                              (INBOUND, "接收冲突记录")):
@@ -756,7 +785,7 @@ def main(args=None):
           f" · 求助起草尝试 {counts.get('help_draft_attempt', '旧库未记录')}"
           f" · 未确认事件 {counts['unconfirmed']} · 父任务 {counts.get('dev_plan', '旧库未记录')}"
           f" · 分工单 {counts.get('dev_child', '旧库未记录')} · 交接 {counts.get('dev_handoff', '旧库未记录')}"
-          f" · 记忆主题 {counts['remembered_topic']}"
+          f" · 记忆主题 {counts['remembered_topic']} · 成员备注 {counts.get('member_alias', '旧库未记录')}"
           f" · SHA-256 {result['sha256']}")
 
 

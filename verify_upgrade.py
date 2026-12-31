@@ -244,7 +244,8 @@ def check_legacy_snapshot(root, source):
         line = subprocess.check_output([sys.executable, "-B", snapshot.__file__, action, *paths],
                                        text=True, timeout=20).strip()
         require(line.startswith(f"PASS {action} · 开发单 1 · 待同步 1 · ") and
-                "父任务 旧库未记录 · 分工单 旧库未记录 · 交接 旧库未记录" in line,
+                "父任务 旧库未记录 · 分工单 旧库未记录 · 交接 旧库未记录" in line and
+                "成员备注 旧库未记录" in line,
                 f"构建 15 的 {action} 旧库统计异常")
         digests.append(line.rpartition(" · SHA-256 ")[2])
     require(digests == [snapshot.describe(restored / snapshot.DATABASE)["sha256"]] * 3,
@@ -252,7 +253,7 @@ def check_legacy_snapshot(root, source):
     print("PASS build 15 snapshot · 旧库统计与还原一致", flush=True)
 
 
-def check_rollback_cli(root, before, after, before_sha256, after_sha256):
+def check_rollback_cli(root, before, after, before_sha256, after_sha256, *, alias_before=False):
     report_script = Path(snapshot.__file__).with_name("rollback_diff.py")
     for side in ("a", "b"):
         old_copy, new_copy = before / side, after / side
@@ -268,6 +269,9 @@ def check_rollback_cli(root, before, after, before_sha256, after_sha256):
         require(report.returncode == 1 and not report.stderr and lines
                 and lines[0].startswith("升级后新增 1 单 · 缺少 0 单 · ")
                 and lines[-1].startswith("待核对 · "), f"{side} 端回退比较未报告新增开发单")
+        expected = ("成员备注新增 0 台 · 缺少 0 台 · 变化 1 台" if alias_before
+                    else "旧库未记录成员备注，无法完整比较")
+        require(expected in lines and "演练备注" not in report.stdout, f"{side} 端成员备注统计或脱敏异常")
         if side == "a":
             require("未确认共享事件 · 升级前 1 条 · 升级后 0 条" in lines,
                     "a 端回退比较未报告原评审确认变化")
@@ -311,6 +315,9 @@ def rehearse(root, previous):
     # explicitly: ordinary invitations cannot generate trusted sync traffic.
     revision = str(uuid.uuid4()).upper()
     before_sha256 = {}
+    # Seed only the stopped fixtures. The invitation has no real trusted device.
+    device = base64.b64encode(os.urandom(32)).decode("ascii")
+    alias_before = None
     for side in ("a", "b"):
         with closing(sqlite3.connect(database(live, side))) as db:
             db.execute("PRAGMA wal_autocheckpoint=0")
@@ -320,6 +327,8 @@ def rehearse(root, previous):
                 change = db.execute("INSERT INTO development_pending SELECT s,i,? FROM development WHERE i=?",
                                     (revision, task))
             require(change.rowcount == 1, "未找到原单或评审")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_alias'").fetchone():
+                db.execute("INSERT INTO member_alias VALUES(?,?)", (device, "演练备注-旧-" + side))
             db.commit()
             require(Path(str(database(live, side)) + "-wal").stat().st_size > 32, "未生成 WAL")
             saved = snapshot.backup(database(live, side), before / side)
@@ -327,6 +336,9 @@ def rehearse(root, previous):
             counts = saved["counts"]
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
+            if alias_before is None:
+                alias_before = "member_alias" in counts
+            require(counts.get("member_alias") == (1 if alias_before else None), "升级前双端成员备注统计不符")
     check_saved_orders(live, task, revision)
     original_review = check_saved_review(live, review, task, unconfirmed=True)
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
@@ -367,10 +379,16 @@ def rehearse(root, previous):
     check_saved_review(live, review, task, unconfirmed=False, baseline=original_review)
     after_sha256 = {}
     for side in ("a", "b"):
+        with closing(sqlite3.connect(database(live, side))) as db:
+            original = [("演练备注-旧-" + side,)] if alias_before else []
+            require(db.execute("SELECT name FROM member_alias WHERE device=?", (device,)).fetchall() == original,
+                    f"{side} 端升级后成员备注异常")
+            db.execute("INSERT OR REPLACE INTO member_alias VALUES(?,?)", (device, "演练备注-新-" + side))
+            db.commit()
         after_sha256[side] = snapshot.backup(database(live, side), after / side)["sha256"]
     print("PASS backup lock · 备份持锁时拒绝启动 · 应用运行时拒绝备份 · 独立副本可校验 · 退出后可备份", flush=True)
     print(f"PASS upgrade · 构建 {new} · 新单 {extra[:8]} · 原评审回执恢复 · 待同步版本保留", flush=True)
-    check_rollback_cli(root, before, after, before_sha256, after_sha256)
+    check_rollback_cli(root, before, after, before_sha256, after_sha256, alias_before=alias_before)
 
     # Simulate an incompatible migration after both builds have been saved.
     # Neither the old app nor the recovery tool may overwrite this database.
@@ -407,6 +425,12 @@ def rehearse(root, previous):
             require(len(rows) == 1 and rows[0]["text"] == "升级前评审", "原评审丢失或重复")
             state = call("b", "dev_status", taskId=task)
             require(state["syncPending"] and state["text"] == "升级前原单", "原单内容或同步标记变化")
+        if alias_before or added is not None:
+            for side in ("a", "b"):
+                with closing(sqlite3.connect(database(restored, side).as_uri() + "?mode=ro", uri=True)) as db:
+                    name = ("演练备注-旧-" if added is None else "演练备注-新-") + side
+                    require(db.execute("SELECT device,name FROM member_alias").fetchall() == [(device, name)],
+                            f"{side} 端重开后成员备注与对应版本不符")
         check_saved_orders(restored, task, revision, added)
         check_saved_review(restored, review, task, unconfirmed=added is None, baseline=original_review)
         print(f"PASS {label} · 构建 {build} · 开发单 {1 + int(added is not None)} · 待同步 1", flush=True)
