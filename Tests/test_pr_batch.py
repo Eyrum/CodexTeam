@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,3 +49,28 @@ class BatchTest(unittest.TestCase):
         for heads in ([stacked], [self.first, self.first], [self.base], []):
             with self.subTest(heads=heads), self.assertRaises(ValueError):
                 check(self.base, heads, self.root)
+
+    def test_cli_from_subdirectory_checks_whole_tree(self):
+        self.git("checkout", "-q", self.base)
+        conflict = self.commit(a="other", b="other")
+        self.git("checkout", "-q", self.base)
+        last = self.commit(b="last")
+        nested = self.root / "nested"
+        nested.mkdir()
+        script = Path(__file__).resolve().with_name("check_pr_batch.py")
+        index = self.root / ".git/index"
+        before = index.read_bytes()
+        for noprefix in ("false", "true"):
+            self.git("config", "diff.noprefix", noprefix)
+            result = subprocess.run([sys.executable, "-I", "-B", script, self.base,
+                                     self.first, conflict, last], cwd=nested,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertIn("可顺序应用 2 · 跳过待核对 1", result.stdout)
+            self.assertIn(conflict[:12] + " 无法直接应用", result.stdout)
+            self.assertIn('"a" ' + self.first[:12], result.stdout)
+            self.assertNotIn('"b"', result.stdout)
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual(self.git("rev-parse", "HEAD"), last)
+        print("PASS batch CLI · nested invocation, overlap, clean continuation and original index")

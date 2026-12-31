@@ -21,6 +21,10 @@ def check(base, revisions, cwd="."):
     def resolve(ref):
         return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").stdout.decode().strip()
 
+    # git apply silently skips files outside the current subdirectory, even
+    # with --cached. Keep every diff, literal pathspec and apply at the root.
+    if git("rev-parse", "--show-prefix").stdout != b"\n":
+        cwd = os.fsdecode(git("rev-parse", "--show-toplevel").stdout[:-1])
     base = resolve(base)
     heads = [resolve(ref) for ref in revisions]
     if not heads or len(set(heads)) != len(heads):
@@ -42,7 +46,8 @@ def check(base, revisions, cwd="."):
             if (len(parents) != 1 or git("merge-base", "--is-ancestor", parents[0], base, optional=True).returncode
                     or not git("merge-base", "--is-ancestor", head, base, optional=True).returncode):
                 raise ValueError(f"{head[:12]} 不是基线之外的独立单提交")
-            diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
+            diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+                    "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short")
             patch = git(*diff, "--binary", parents[0], head).stdout
             if not patch:
                 raise ValueError(f"{head[:12]} 没有文件变化")
