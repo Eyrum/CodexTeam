@@ -413,12 +413,14 @@ def check_help_attempts(db):
     # fails. Answered requests remain in the history after the task is closed.
     invalid = "求助起草记录与本机发单或求助编号不匹配"
     if db.execute("""SELECT 1 FROM help_draft_attempt
-                     GROUP BY s,i,q HAVING count(*) > 1 LIMIT 1""").fetchone():
+                     GROUP BY s COLLATE BINARY,i COLLATE BINARY,q COLLATE BINARY
+                     HAVING count(*) > 1 LIMIT 1""").fetchone():
         raise ValueError(invalid)
-    for task, question, raw in db.execute("""
-            SELECT a.i,a.q,d.j FROM help_draft_attempt a
-            LEFT JOIN development d ON d.s=a.s AND d.i=a.i"""):
-        if raw is None or not all(canonical_uuid(key) for key in (task, question)):
+    for scope, task, question, raw in db.execute("""
+            SELECT a.s,a.i,a.q,d.j FROM help_draft_attempt a
+            LEFT JOIN development d ON d.s COLLATE BINARY=a.s AND d.i COLLATE BINARY=a.i"""):
+        if (raw is None or not isinstance(scope, str) or "\x00" in scope
+                or not all(canonical_uuid(key) for key in (task, question))):
             raise ValueError(invalid)
         job = json.loads(raw)  # check_jobs already checked the JSON and task ID.
         questions = job.get("questions")

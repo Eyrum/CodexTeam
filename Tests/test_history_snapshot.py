@@ -696,6 +696,40 @@ class HistorySnapshotTests(unittest.TestCase):
             snapshot.restore(self.copy, target)
         self.assertFalse(target.exists())
 
+    def test_help_attempt_requires_exact_text_scope_on_backup_and_restore(self):
+        task, question = self.add_help_attempt()
+        # A rebuilt table may compare distinct scope keys as equal by default.
+        self.db.executescript("""
+            ALTER TABLE development RENAME TO old_development;
+            CREATE TABLE development(s COLLATE NOCASE,i,j);
+            INSERT INTO development SELECT * FROM old_development;
+            DROP TABLE old_development;
+        """)
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        cases = [("private-scope", "PRIVATE-SCOPE"), ("private\0scope", "private\0scope"),
+                 (b"private-scope", b"private-scope"), (73, 73)]
+        for index, (original, attempt) in enumerate(cases):
+            with self.subTest(original=original, attempt=attempt):
+                with closing(sqlite3.connect(sealed)) as db:
+                    for connection in (self.db, db):
+                        connection.execute("UPDATE development SET s=? WHERE s!='scope'", (original,))
+                        connection.execute("UPDATE help_draft_attempt SET s=?", (attempt,))
+                        connection.commit()
+                saved["sha256"] = snapshot.digest(sealed)
+                (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+                target = self.root / f"invalid-{index}"
+                restored = self.root / f"restored-{index}"
+                with self.assertRaisesRegex(ValueError, "求助起草") as backup_error:
+                    snapshot.backup(self.source, target)
+                with self.assertRaisesRegex(ValueError, "求助起草") as restore_error:
+                    snapshot.restore(self.copy, restored)
+                for error in (backup_error, restore_error):
+                    for private in (task, question, "private", "PRIVATE"):
+                        self.assertNotIn(private, str(error.exception))
+                self.assertFalse(target.exists())
+                self.assertFalse(restored.exists())
+
     def test_help_attempt_invalid_links(self):
         self.add_help_attempt()
         for sql in [
