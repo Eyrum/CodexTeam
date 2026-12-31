@@ -531,6 +531,24 @@ final class HistoryStore {
     struct PendingReceipt: Decodable, Identifiable, Equatable {
         let id: String
         let kind: String
+
+        enum Filter: String, CaseIterable {
+            case all, ask, delegate, review
+
+            var label: String {
+                switch self {
+                case .all: "全部"
+                case .ask: "提问"
+                case .delegate: "委派"
+                case .review: "评审"
+                }
+            }
+
+            func select(_ receipts: [PendingReceipt], prefix: String) -> [PendingReceipt] {
+                let query = prefix.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
+                return receipts.filter { (self == .all || $0.kind == rawValue) && $0.id.hasPrefix(query) }
+            }
+        }
     }
 
     func pendingReceipts(in scope: String) throws -> [PendingReceipt] {

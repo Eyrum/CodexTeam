@@ -62,6 +62,12 @@ func testDevInbox() throws {
     let reviewOnWorker = try reviewDelivery.receivingReview(reviewed.reviewPacket(),supportsPRReview:true)
     let replied = try reviewOnWorker.respondingToReview(DevPRReply(reviewId:roundID,text:"historical review reply",delivery:nil),
                                                         reviewedSHA:String(repeating:"a",count:40))
+    precondition(item(closed).summary["progressSeq"] == "1" && item(original).summary["progressSeq"] == nil)
+    precondition(item(asked).summary["answerCount"] == "0" && item(help).summary["answerCount"] == "1")
+    precondition(item(reviewed).summary["reviewReplyCount"] == "0" && item(replied).summary["reviewReplyCount"] == "1")
+    precondition(item(original).summary["answerCount"] == nil && item(original).summary["reviewReplyCount"] == nil)
+    precondition(!item(help).summary.values.contains("private answer") && !item(replied).summary.values.contains("historical review reply"))
+    print("PASS recovery counters · progress, answers and review replies without text")
     let prefix = roundID.uuidString.prefix(8).lowercased()
     for job in [asked,questionOwner,answered,seen,help] {
         let row = item(job)
@@ -122,7 +128,20 @@ func testDevInbox() throws {
     let question = try claimed.clarifying("dev_clarify",questionId:UUID(),text:"private question")
     let openRound = RecoveryOverview([item(question)])
     precondition(openRound.rows.first?.questions == 1 && openRound.rows.first?.answers == 0)
+    precondition(openRound.visible(.all,missingReplyOnly:true).first?.id == question.id)
+    let rounds = RecoveryOverview([item(help,.pending),item(reviewed)])
+    let missing = rounds.visible(.all,missingReplyOnly:true)
+    precondition(missing.map(\.id) == [help.id,reviewed.id])
+    precondition(missing[0].status.contains("提问未见回复") && missing[1].status.contains("评审未见回应"))
+    precondition(rounds.visible(.sync,missingReplyOnly:true).map(\.id) == [help.id])
+    precondition(rounds.visible(.closed,missingReplyOnly:true).isEmpty)
+    precondition(RecoveryOverview([item(seen),item(replied)]).visible(.all,missingReplyOnly:true).isEmpty)
+    print("PASS recovery missing replies · questions, help, reviews and intersecting filters")
     print("PASS recovery overview · overlapping counts, progress and open questions")
+    let mixed = RecoveryOverview([item(closed,.conflict),item(replied,.pending)],
+                                 pendingIDs:[closed.id,replied.id,UUID()])
+    precondition(mixed.pending == 2 && mixed.conflicts == 1 && mixed.sync == 2)
+    precondition(mixed.alsoPending == [closed.id] && recovered.alsoPending.isEmpty && recovered.pending == 0)
     let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
         (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
     ]
@@ -137,7 +156,7 @@ func testDevInbox() throws {
     let summary = item(closed,.conflict).summary
     precondition(summary == ["taskId":original.id.uuidString,"repository":"org/Project","direction":"outgoing",
                             "state":"completed","closed":"true","accepted":"true","cancelRequested":"true",
-                            "sync":"conflict","attention":"conflict"])
+                            "sync":"conflict","attention":"conflict","progressSeq":"1"])
     print("Development inbox: \(cases.count) role, recovery, filter and summary checks passed")
 
     let number = "01234567-89AB-4CDE-8FAB-0123456789AB"
@@ -188,6 +207,21 @@ func testDevInbox() throws {
     try fm.createDirectory(at:owner,withIntermediateDirectories:false)
     let target = owner.appendingPathComponent("batch")
     let data = Data(raw.utf8)
+    let single = owner.appendingPathComponent("单份 清单.json")
+    try PrivateExport.publishFile(data,to:single)
+    let attributes = try fm.attributesOfItem(atPath:single.path)
+    precondition(attributes[.posixPermissions] as? Int == 0o600)
+    do {
+        try PrivateExport.publishFile(Data("different".utf8),to:single)
+        preconditionFailure("替换了已有清单")
+    } catch PrivateExport.Failure.occupied {}
+    let unchanged = try Data(contentsOf:single)
+    let names = try fm.contentsOfDirectory(atPath:owner.path)
+    precondition(unchanged == data && names == [single.lastPathComponent])
+    try fm.removeItem(at:single)
+    precondition((try? PrivateExport.publishFile(Data(),to:single)) == nil)
+    precondition(!fm.fileExists(atPath:single.path))
+    print("PASS atomic single inbox · verified bytes, private mode, no replacement and failure cleanup")
     let docs = [("a.json",data),("b.json",data)]
     for invalid in [[docs[0],docs[0]], [docs[0],("../escape.json",data)], [docs[0],("bad\0.json",data)]] {
         precondition((try? PrivateExport.publish(invalid,to:target)) == nil)

@@ -125,6 +125,13 @@ func testInboxComparison() throws {
     for invalid in [[],files + [link],files + [folder],Array(repeating:path,count:17)] {
         try check((try? InboxBatchComparison(files:invalid,expected:2)) == nil)
     }
+    do {
+        _ = try InboxBatchComparison(files:[link,files[0],folder,files[1],link],expected:2)
+        try check(false)
+    } catch let error as Problem {
+        try check(error.localizedDescription == "第 1、3、5 份清单无法读取或格式无效，请检查原始文件")
+    }
+    print("PASS batch invalid positions · all unreadable files, no paths or partial comparison")
     for count in [1,5] { try check((try? InboxBatchComparison(files:files,expected:count)) == nil) }
     print("PASS batch inbox files · full rounds, ordering, missing, duplicates, mixed results and strict loading")
 

@@ -233,6 +233,20 @@ def pair_summary(record):
     return f"两份收件箱记录一致 · {len(record['jobs'])} 单 · {result}"
 
 
+def recovery_counts(records):
+    """Summarize one validated pair without exposing task or binding identifiers."""
+    for record in sorted(records, key=lambda item: item["side"]):
+        jobs = record["jobs"].values()
+        closed = sum(row["closed"] for row in jobs)
+        conflicts = sum(row["sync"] == "conflict" for row in jobs)
+        # A conflict hides a pending revision in the row. The export retains
+        # only the intersection size, so never attribute overlap to a task.
+        overlap = record["overlap"]
+        pending = sum(row["sync"] == "pending" for row in jobs) + overlap
+        yield (f"{record['side']} 端 · 全部 {len(jobs)} · 已关闭 {closed} · 待同步 {pending + conflicts - overlap}"
+               f"（待发 {pending} · 冲突 {conflicts} · 重叠 {overlap}）")
+
+
 def count_issues(records, total, closed):
     issues = []
     for item in sorted(records, key=lambda entry: entry["side"]):
@@ -257,12 +271,16 @@ def compare_many(paths, expected, baselines=None):
             require(0 <= closed <= total, "预期总数和关闭数不能为负，关闭数不能超过总数")
             by_position[position] = (total, closed)
     groups = {}
+    invalid = []
     for index, path in enumerate(paths, 1):
         try:
             record = load(path)
         except (OSError, ValueError, TypeError, RecursionError, KeyError):
-            raise ValueError(f"第 {index} 份清单无法读取或格式无效，请检查原始文件") from None
+            invalid.append(str(index))
+            continue
         groups.setdefault(record["round"], []).append((index, record))
+    if invalid:
+        raise ValueError(f"第 {'、'.join(invalid)} 份清单无法读取或格式无效，请检查原始文件")
     details = []
     valid = 0
     if len(groups) != expected:
@@ -280,9 +298,11 @@ def compare_many(paths, expected, baselines=None):
                 problems.append(f"缺少 {side} 端清单")
             elif count > 1:
                 problems.append(f"轮次重复，{side} 端有 {count} 份清单")
+        compared = False
         if not problems:
             try:
                 problems = differences(*(item for _, item in group))
+                compared = True
             except ValueError as error:
                 problems = [str(error)]
         if by_position:
@@ -297,6 +317,8 @@ def compare_many(paths, expected, baselines=None):
         if not problems:
             valid += 1
             details.append(label + pair_summary(group[0][1]))
+        elif compared:
+            details.extend(label + line for line in recovery_counts(item for _, item in group))
         details.extend(label + "待核对 · " + problem for problem in problems)
     matched = len(groups) == expected and valid == expected
     summary = (f"{expected} 组清单分别一致" if matched else f"待核对 · {len(groups)} 个轮次中 {valid} 组一致")
@@ -346,6 +368,8 @@ def main():
     if args.expect_counts is not None:
         issues.extend(count_issues((first, second), total, closed))
     if issues:
+        for line in recovery_counts((first, second)):
+            print(line)
         for issue in issues:
             print("待核对 ·", issue)
         return 1

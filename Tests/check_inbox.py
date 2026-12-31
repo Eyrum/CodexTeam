@@ -1,5 +1,6 @@
 """Compare the running Mac app's read-only development lists without invoking a model."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -120,25 +121,42 @@ def read_lists(project, conversation, round_id=None):
     return start, before, *replies, after, finish
 
 
+def task_labels(rows):
+    # Keep the eight-character disclosure limit even when prefixes collide.
+    prefixes = [row["taskId"][:8] for row in rows]
+    counts = Counter(prefix.upper() for prefix in prefixes)
+    return [prefix if counts[prefix.upper()] == 1 else f"{prefix}#{index}"
+            for index, prefix in enumerate(prefixes, 1)]
+
+
 def recovery_details(rows):
     # dev_list is local. dev_status could refresh an outgoing job from the peer.
     details = []
-    for row in rows:
+    for label_id, row in zip(task_labels(rows), rows):
         fields = []
         if "replaying" in row:
             if row["replaying"] != "true" or row.get("sync") != "pending":
                 raise ValueError("补发标记与待同步状态不符，请重新核对原单")
             fields.append("补发待确认，请等对端确认后再更新")
-        for key, label in (("questionCount", "提问"), ("reviewCount", "评审")):
+        for key, label in (("progressSeq", "进度序号"), ("questionCount", "提问"), ("reviewCount", "评审"),
+                           ("answerCount", "答复"), ("reviewReplyCount", "评审回应")):
             if key not in row:
                 continue
             count = row[key]
             if not (isinstance(count, str) and count.isascii() and count.isdecimal()
                     and (count == "0" or not count.startswith("0")) and len(count) <= 19):
-                raise ValueError("提问或评审轮数无效，请核对运行版本")
+                raise ValueError("进度序号或轮数无效，请核对运行版本")
+            if key == "progressSeq":
+                if count == "0":
+                    raise ValueError("进度序号无效，请核对原单")
+                fields.append(f"{label} {count}")
+                continue
+            parent = {"answerCount": "questionCount", "reviewReplyCount": "reviewCount"}.get(key)
+            if parent and (parent not in row or int(count) > int(row[parent])):
+                raise ValueError("回复轮数与提问或评审不符，请核对原单")
             fields.append(f"{label} {count} 轮")
         if fields:
-            details.append(" · ".join([row["taskId"][:8], *fields]))
+            details.append(" · ".join([label_id, *fields]))
     return details
 
 
@@ -168,7 +186,11 @@ def checked_lists(project, conversation, round_id=None):
     start, before, rows, attention, sync, closed, end, after, finish = read_lists(project, conversation, round_id)
     if start != finish or not start["online"] or rows != end or before != after:
         raise ValueError("核对期间连接、主题绑定或开发单发生变化，请等回执稳定后重试")
-    if len({row["taskId"] for row in rows}) != len(rows):
+    identifiers = [row.get("taskId") for row in rows]
+    if not all(isinstance(value, str) and re.fullmatch(
+            r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", value) for value in identifiers):
+        raise ValueError("任务 ID 格式无效，请核对本机应用和 MCP 版本")
+    if len({UUID(value) for value in identifiers}) != len(rows):
         raise ValueError("同一主题出现重复任务 ID")
     if any(row.get("sync") not in (None, "pending", "conflict") for row in rows):
         raise ValueError("开发单同步标记未知，请核对运行版本")
@@ -181,7 +203,46 @@ def checked_lists(project, conversation, round_id=None):
     return start, before, rows, attention, sync, closed, summary
 
 
-def check(project, conversation, *, require_ready=False, expect=None):
+def check_rounds(rows, expectations):
+    seen = set()
+    for prefix, kind, count in expectations:
+        if (not re.fullmatch(r"[a-fA-F0-9]{8}", prefix) or kind not in ("questions", "reviews")
+                or not re.fullmatch(r"0|[1-9][0-9]{0,18}", count)):
+            raise ValueError("请指定八位十六进制单号前缀、questions 或 reviews 和非负整数轮数")
+        key = (prefix.upper(), kind)
+        if key in seen:
+            raise ValueError("同一原单的同类轮数只能指定一次")
+        seen.add(key)
+        matches = [row for row in rows if row["taskId"][:8].upper() == key[0]]
+        if len(matches) != 1:
+            raise ValueError(f"{prefix} 未匹配唯一原单，请在本机核对完整单号")
+        field, label = ("questionCount", "提问") if kind == "questions" else ("reviewCount", "评审")
+        actual = matches[0].get(field)
+        if actual is None:
+            raise ValueError(f"{prefix} 未返回{label}轮数，请打开原单核对")
+        if actual != count:
+            raise ValueError(f"{prefix} {label}轮数不符，预期 {count}，实际 {actual}")
+
+
+def build_number(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", value):
+        raise argparse.ArgumentTypeError("构建号须为 1–9 位半角正整数，不能有前导零")
+    return value
+
+
+def check_builds(status, expected):
+    local, remote = expected
+    app, tool = status["local"], status.get("mcp", {})
+    if app.get("build") != local:
+        raise ValueError("本机应用构建号缺失或与预期不符")
+    if status.get("remote", {}).get("build") != remote:
+        raise ValueError("对端应用构建号缺失或与预期不符")
+    if (tool.get("state") != "matched" or tool.get("build") != local
+            or not app.get("version") or tool.get("version") != app["version"]):
+        raise ValueError("无法确认本次脚本 MCP 与本机应用版本及构建号一致，请核对应用路径")
+
+
+def check(project, conversation, *, require_ready=False, expect=None, expect_rounds=None, expect_builds=None):
     start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start.get(side, {})
@@ -190,23 +251,30 @@ def check(project, conversation, *, require_ready=False, expect=None):
     comparison = {"matched": "与本机应用一致", "different": "与本机应用不同，请检查 MCP 路径并重启 Codex"}
     print("本次脚本 MCP", tool.get("version", "未知"), tool.get("build", "未知"),
           comparison.get(tool.get("state"), "版本信息不全，请核对本机应用与 MCP 配置"))
+    if expect_builds is not None:
+        check_builds(start, expect_builds)
+        print("双方应用构建号符合预期，本次脚本 MCP 与本机应用一致")
     print("可信连接" if start["trusted"] else "普通邀请")
     print(summary)
+    labels = task_labels(rows)
+    if any("#" in label for label in labels):
+        print("单号前缀重复，# 后为本次本机清单行号。跨端请打开原单核对完整编号。")
     details = recovery_details(rows)
     if details:
-        print("本机原单核对 · 仅列已返回的补发标记和轮数，回复及正文请打开原单确认")
+        print("本机原单核对 · 仅列已返回的补发标记、进度序号和轮数，回复及正文请打开原单确认")
         for line in details:
             print(line)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")
     print("ID 前缀   方向      状态       待办 / 同步 / 执行 / 验收 / 关闭")
-    for row in rows:
+    for label_id, row in zip(labels, rows):
         flags = " / ".join(row.get(key, "-") for key in ("attention", "sync", "execution", "accepted", "closed"))
-        print(row["taskId"][:8], row["direction"], row["state"], flags)
+        print(label_id, row["direction"], row["state"], flags)
     if require_ready and (snapshot is None or snapshot["state"] != "ready"):
         raise ValueError("无法确认双方已就绪，请核对可信连接、版本和主题绑定")
     counts = [len(rows), len(attention), len(sync), len(closed)]
     if expect is not None and counts != list(expect):
         raise ValueError(f"清单计数不符，预期 {list(expect)}，实际 {counts}")
+    check_rounds(rows, expect_rounds or [])
     print("PASS 本机筛选与全量摘要一致 · 双机仍需独立核对")
 
 
@@ -214,11 +282,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="只读核对当前绑定主题的开发单筛选", allow_abbrev=False)
     parser.add_argument("projectId")
     parser.add_argument("conversationId")
+    parser.add_argument("--expect-builds", action=StoreOnce, nargs=2, type=build_number, metavar=("LOCAL", "REMOTE"),
+                        help="核对本机、对端构建号，并要求本次脚本 MCP 与本机应用一致")
     parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
     parser.add_argument("--expect", action=StoreOnce, nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
                         help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
+    parser.add_argument("--expect-rounds", action="append", nargs=3, metavar=("PREFIX", "KIND", "COUNT"),
+                        help="按八位单号前缀核对 questions 或 reviews 轮数，可重复指定")
     args = parser.parse_args()
     try:
-        check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect)
+        check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect,
+              expect_rounds=args.expect_rounds, expect_builds=args.expect_builds)
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError) as exc:
         sys.exit(f"未通过 · {exc}")

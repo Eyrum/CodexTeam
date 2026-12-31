@@ -7,6 +7,14 @@ enum PrivateExport {
     enum Failure: Error { case invalid, occupied, write }
 
     static func publish(_ files: [(String,Data)], to target: URL) throws {
+        try stageAndPublish(files,to:target,single:false)
+    }
+
+    static func publishFile(_ data: Data, to target: URL) throws {
+        try stageAndPublish([(target.lastPathComponent,data)],to:target,single:true)
+    }
+
+    private static func stageAndPublish(_ files: [(String,Data)], to target: URL, single: Bool) throws {
         let invalid = Failure.invalid, failed = Failure.write
         guard target.isFileURL, !target.path.utf8.contains(0), !files.isEmpty else { throw invalid }
         let parent = target.deletingLastPathComponent()
@@ -30,12 +38,13 @@ enum PrivateExport {
         defer {
             if !published {
                 for file in written { unlinkat(dir,file,0) }
-                unlinkat(fd,stage,AT_REMOVEDIR)
             }
+            // A single-file rename leaves the empty staging directory behind.
+            if !published || single { unlinkat(fd,stage,AT_REMOVEDIR) }
             close(dir)
         }
         for (filename,data) in files {
-            guard filename.hasSuffix(".json"), !filename.contains("/"), !filename.utf8.contains(0)
+            guard !data.isEmpty, filename.hasSuffix(".json"), !filename.contains("/"), !filename.utf8.contains(0)
             else { throw failed }
             let file = openat(dir,filename,O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,0o600)
             guard file >= 0 else { throw failed }
@@ -52,7 +61,9 @@ enum PrivateExport {
                 throw failed
             }
         }
-        guard renameatx_np(fd,stage,fd,name,UInt32(RENAME_EXCL)) == 0 else {
+        let source = single ? dir : fd
+        let entry = single ? name : stage
+        guard renameatx_np(source,entry,fd,name,UInt32(RENAME_EXCL)) == 0 else {
             if errno == EEXIST || errno == ENOTEMPTY {
                 throw Failure.occupied
             }

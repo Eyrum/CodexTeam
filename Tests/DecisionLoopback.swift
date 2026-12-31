@@ -244,6 +244,12 @@ extension InviteLoopback {
         try await waitFor("stale acceptance") { worker.syncConflicts == [id] && owner.syncConflicts == [id] }
         try checkSyncStatus(owner,topic:topic,state:"ready",pending:1,conflicts:1,overlap:1)
         try checkSyncStatus(worker,topic:topic,state:"ready",conflicts:1)
+        guard let ownerReport = owner.recoveryOverview(for:owner.bindingID),
+              let workerReport = worker.recoveryOverview(for:worker.bindingID),
+              ownerReport.sync == 1, ownerReport.pending == 1, ownerReport.conflicts == 1, ownerReport.alsoPending == [id],
+              workerReport.sync == 1, workerReport.pending == 0, workerReport.conflicts == 1, workerReport.alsoPending.isEmpty
+        else { throw Problem("旧副本恢复后待发与冲突重叠统计不符") }
+        print("PASS recovery sync overlap · outgoing conflict counted once, inbound conflict separate")
         let staleRound = UUID().uuidString
         var staleFile: String?
         if audit {
@@ -301,7 +307,12 @@ extension InviteLoopback {
             try await auditInbox(owner,topic:topic,expect:"待发 0 · 冲突 0 · 两项重叠 0")
             let args = ["Tests/check_inbox.py",topic.projectId,topic.conversationId,"--require-ready","--expect"]
             for peer in [owner,worker] {
-                let passed = try await runInboxTool(peer,topic:topic,arguments:args + ["1","0","0","1"])
+                let counts = args + ["1","0","0","1","--expect-builds",AppVersion.build]
+                let passed = try await runInboxTool(peer,topic:topic,arguments:counts + [AppVersion.build])
+                let mismatch = try await runInboxTool(peer,topic:topic,arguments:counts + ["1"],expectFailure:true)
+                guard mismatch.contains("对端应用构建号"), !mismatch.contains("PASS 本机") else {
+                    throw Problem("错误对端构建号未被拦截")
+                }
                 guard passed.contains("PASS 本机"), passed.contains("全部 1 · 待我处理 0 · 待同步 0 · 已关闭 1") else {
                     throw Problem("恢复后的双端清单计数不符")
                 }
@@ -310,6 +321,7 @@ extension InviteLoopback {
                     throw Problem("已关闭计数不匹配却通过核对")
                 }
             }
+            print("PASS inbox build baseline · local MCP and both apps, wrong remote rejected")
             print("PASS inbox readiness and counts · both ends, waiting and wrong baseline blocked")
             let otherBinding = try await export(worker,"B",staleRound)
             try await compare(staleFile,otherBinding,["不同绑定"])

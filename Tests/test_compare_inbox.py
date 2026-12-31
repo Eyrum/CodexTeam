@@ -122,6 +122,32 @@ class CompareInboxTests(unittest.TestCase):
         self.assertIn("B 端有冲突", issues)
         self.assertIn("同时待发", issues)
 
+    def test_offline_counts_include_hidden_pending_once(self):
+        other = "f" * 64
+        clean = [dict(item, round=other) for item in deepcopy([self.left, self.right])]
+        row = self.left["jobs"][self.key]
+        row["sync"] = "conflict"
+        self.left["jobs"]["1" * 64] = dict(row, sync="pending")
+        self.left["jobs"]["2" * 64] = dict(row, closed=False)
+        self.left["overlap"] = 1
+        files = self.batch_files(self.right, self.left, *clean)
+        expected = ["A 端 · 全部 3 · 已关闭 2 · 待同步 3（待发 2 · 冲突 2 · 重叠 1）",
+                    "B 端 · 全部 1 · 已关闭 1 · 待同步 0（待发 0 · 冲突 0 · 重叠 0）"]
+        with patch("sys.argv", ["compare_inbox.py", "compare", *map(str, files[:2])]), redirect_stdout(StringIO()) as out:
+            self.assertEqual(inbox.main(), 1)
+        self.assertEqual(out.getvalue().splitlines()[:2], expected)
+        matched, lines = inbox.compare_many(files, 2)
+        self.assertFalse(matched)
+        self.assertEqual([line.split(" · ", 2)[2] for line in lines if "端 · 全部" in line], expected)
+        self.assertNotIn(self.key, out.getvalue() + " ".join(lines))
+
+    def test_no_pair_counts_for_mixed_bindings(self):
+        files = self.batch_files(self.left, dict(self.right, pair="e" * 64))
+        matched, lines = inbox.compare_many(files, 2)
+        self.assertFalse(matched)
+        self.assertIn("不同绑定", " ".join(lines))
+        self.assertNotIn("端 · 全部", " ".join(lines))
+
     def test_round_topic_and_binding_must_match(self):
         different_run, _ = self.make("B", run=str(uuid4()))
         different_topic, _ = self.make("B", topic="another")
@@ -387,3 +413,5 @@ class CompareInboxTests(unittest.TestCase):
         files[1].write_bytes(b'{"private":"text"}')
         with self.assertRaisesRegex(ValueError, "^第 2 份清单无法读取或格式无效，请检查原始文件$"):
             inbox.compare_many(files, 2)
+        with self.assertRaisesRegex(ValueError, "^第 1、3、5 份清单无法读取或格式无效，请检查原始文件$"):
+            inbox.compare_many([link, files[0], files[1], files[0], link.parent], 2)

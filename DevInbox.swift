@@ -149,9 +149,16 @@ struct DevInboxItem: Identifiable {
         if job.cancelRequest != nil { fields["cancelRequested"] = "true" }
         if job.accepted == true { fields["accepted"] = "true" }
         if job.closed == true { fields["closed"] = "true" }
-        if let questions = job.questions { fields["questionCount"] = String(questions.count) }
+        if let progress = job.progress { fields["progressSeq"] = String(progress.seq) }
+        if let questions = job.questions {
+            fields["questionCount"] = String(questions.count)
+            fields["answerCount"] = String(job.answers?.count ?? 0)
+        }
         if job.canAnswer { fields["questionId"] = job.unanswered?.questionId.uuidString }
-        if let reviews = job.prReviews { fields["reviewCount"] = String(reviews.count) }
+        if let reviews = job.prReviews {
+            fields["reviewCount"] = String(reviews.count)
+            fields["reviewReplyCount"] = String(job.prReplies?.count ?? 0)
+        }
         fields["reviewId"] = job.pendingPRReview?.reviewId.uuidString
         fields["sync"] = sync?.rawValue
         if replaying { fields["replaying"] = "true" }
@@ -169,6 +176,7 @@ struct RecoveryOverview {
         let questions: Int
         let answers: Int
         let reviews, replies: Int
+        let missingReply: Bool
         let groups: Set<DevInboxItem.Filter>
         let status: String
 
@@ -179,10 +187,13 @@ struct RecoveryOverview {
             answers = item.job.answers?.count ?? 0
             reviews = item.job.prReviews?.count ?? 0
             replies = item.job.prReplies?.count ?? 0
+            missingReply = item.job.unanswered != nil || item.job.pendingPRReview != nil
             groups = Set(DevInboxItem.Filter.allCases.filter { item.matches($0) })
             var labels = [item.job.incoming ? "接单方" : "发单方"]
             if groups.contains(.closed) { labels.append("已关闭") }
             if groups.contains(.attention) { labels.append("待我处理") }
+            if item.job.unanswered != nil { labels.append("提问未见回复") }
+            if item.job.pendingPRReview != nil { labels.append("评审未见回应") }
             switch item.sync {
             case .conflict: labels.append("同步冲突")
             case .pending: labels.append(item.replaying ? "补发待确认" : "等待回执")
@@ -195,15 +206,24 @@ struct RecoveryOverview {
     let rows: [Row]
     let attention, sync, closed: Int
 
-    init(_ items: [DevInboxItem]) {
+    let conflicts: Int
+    let alsoPending: Set<UUID>
+    var pending: Int { sync - conflicts + alsoPending.count }
+
+    init(_ items: [DevInboxItem], pendingIDs: Set<UUID> = []) {
+        // A conflict masks the pending marker in the list, but the local
+        // revision can still be awaiting confirmation for that same task.
+        let conflicted = items.filter { $0.sync == .conflict }
+        conflicts = conflicted.count
+        alsoPending = pendingIDs.intersection(conflicted.map(\.id))
         rows = items.map(Row.init)
         attention = rows.filter { $0.groups.contains(.attention) }.count
         sync = rows.filter { $0.groups.contains(.sync) }.count
         closed = rows.filter { $0.groups.contains(.closed) }.count
     }
 
-    func visible(_ filter: DevInboxItem.Filter) -> [Row] {
-        rows.filter { $0.groups.contains(filter) }
+    func visible(_ filter: DevInboxItem.Filter, missingReplyOnly: Bool = false) -> [Row] {
+        rows.filter { $0.groups.contains(filter) && (!missingReplyOnly || $0.missingReply) }
     }
 }
 
