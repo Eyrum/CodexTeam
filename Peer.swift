@@ -246,7 +246,14 @@ struct RuntimeInfo: Encodable, Equatable {
         remoteBinding = value
         lifecycleBinding = value != nil && supportsLifecycle ? UUID() : nil
     }
-    @Published private(set) var invites = TopicInvites()
+    @Published private(set) var invites = TopicInvites() {
+        didSet {
+            // A declined, expired or same-topic invitation can end without
+            // resetting the binding. Discard queued switch and quota actions
+            // from before the pause, preserving the user's actual choices.
+            if oldValue.pending && !invites.pending { intakeVersion = UUID() }
+        }
+    }
     @Published private(set) var waking: UUID?
     @Published private(set) var wakeNotes: [UUID:String] = [:]
     var runningJob: UUID? { wakeProcess?.isRunning == true && !wakeCancelled ? waking : nil }
