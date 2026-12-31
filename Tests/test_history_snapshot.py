@@ -44,6 +44,29 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
 
+    def test_duplicate_sync_keys_are_scoped_and_rejected(self):
+        self.db.execute("CREATE TABLE development_inbound_conflict(s,i)")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope',?)", (TASK,))
+        for table in ("development", "development_pending", snapshot.INBOUND):
+            self.db.execute(f"INSERT INTO {table} SELECT * FROM {table}")
+            self.db.execute(f"UPDATE {table} SET s='Scope' WHERE rowid=2")
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        snapshot.verify(self.copy)
+        for table in ("development", "development_pending", snapshot.INBOUND):
+            with self.subTest(table=table):
+                self.db.execute(f"INSERT INTO {table} SELECT * FROM {table} WHERE s='scope'")
+                if table == "development_pending":
+                    self.db.execute("UPDATE development_pending SET r=? WHERE rowid=3", (TASK,))
+                self.db.commit()
+                target = self.root / table
+                with self.assertRaisesRegex(ValueError, "同一分区.*重复") as error:
+                    snapshot.backup(self.source, target)
+                self.assertNotIn(TASK, str(error.exception))
+                self.assertFalse(target.exists())
+                self.db.execute(f"DELETE FROM {table} WHERE rowid=3")
+                self.db.commit()
+
     def test_remembered_topic_restore(self):
         device = base64.b64encode(bytes(32)).decode()
         raw = json.dumps(dict(projectId="𠀀²Ⅲ._-", conversationId="A" * 64))

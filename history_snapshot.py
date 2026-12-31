@@ -386,6 +386,13 @@ def describe(path):
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
         check_remembered_topics(db)
+        # Older or rebuilt tables may have the expected columns but no primary key.
+        for table, label in (("development", "开发单"), ("development_pending", "待同步记录"),
+                             (INBOUND, "接收冲突记录")):
+            if table in schema and db.execute(
+                    f"SELECT 1 FROM {table} GROUP BY s COLLATE BINARY,i COLLATE BINARY "
+                    "HAVING count(*) > 1 LIMIT 1").fetchone():
+                raise ValueError(f"同一分区内的{label}重复，请核对原库")
         # The app acknowledges by exact scope, task UUID and revision UUID.
         for scope, task, revision, original in db.execute("""
                 SELECT p.s,p.i,p.r,d.i FROM development_pending p
