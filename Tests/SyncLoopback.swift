@@ -96,13 +96,41 @@ extension InviteLoopback {
             try await rejectStale(before)
             precondition(b.online && a.online)
             let received = b.jobs.first { $0.id == id }!
-            try b.decide(received,approve:true)
+            if id == second {
+                let old = b.inboxRevision
+                try a.bind(nil)
+                try await wait("approval paused") { b.waitingForTopic }
+                precondition((try? b.decide(received,approve:true)) == nil)
+                try a.bind(topic)
+                try await wait("approval renewed") { a.wakeBinding != nil && b.wakeBinding != nil }
+                for approve in [true,false] {
+                    precondition((try? b.decide(received,approve:approve,binding:old)) == nil)
+                }
+                guard b.jobs.contains(received), b.intake.isEmpty else { throw Problem("旧确认更改了原单或权限") }
+            }
+            try b.decide(received,approve:true,binding:b.inboxRevision)
+            if id == second {
+                try await wait("approval synced") { a.tick(); b.tick(); return b.pendingSync.isEmpty }
+                try a.invite(topic)
+                try await wait("claim invite") { b.invites.incoming != nil }
+                _ = try await call(b,"dev_claim",id,["repository":repo],succeeds:false)
+                b.respond(to:b.invites.incoming!.id,accept:false)
+                try await wait("claim decline") { !a.invites.pending }
+                try a.bind(nil)
+                try await wait("claim paused") { b.waitingForTopic }
+                _ = try await call(b,"dev_claim",id,["repository":repo],succeeds:false)
+                let saved = try await call(b,"dev_status",id)
+                guard saved?.state == .approved, b.pendingSync.isEmpty else { throw Problem("等待重绑时原单被提前领取") }
+                try a.bind(topic)
+                try await wait("claim renewed") { a.wakeBinding != nil && b.wakeBinding != nil }
+            }
             _ = try await call(b,"dev_claim",id,["repository":repo])
         }
         try await wait("claimed and confirmed") {
             a.tick(); b.tick()
             return b.pendingSync.isEmpty && a.jobs.count == 2 && a.jobs.allSatisfy { $0.state == .claimed }
         }
+        print("PASS bound claim · stale approval and rejection, pending invitation, remote rebind and fresh claim")
         try await drop()
         let start = ["phase":"developing","message":"started"]
         _ = try await call(b,"dev_progress",task,start,bound:other,succeeds:false)
