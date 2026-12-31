@@ -123,7 +123,7 @@ def main():
                "PASS model quota", "PASS sync markers", "PASS sync diagnostics", "PASS trusted restore",
                "PASS E2E recovery review counts", "PASS inbox unanswered reviews", "PASS plan review filters",
                "PASS CI page diagnostics", "PASS CI binding preflight", "PASS import timeout", "PASS handshake deadline",
-               "PASS sync refill", "PASS sync capability hint", "PASS intake closure filter",
+               "PASS sync refill", "PASS removal topics", "PASS sync capability hint", "PASS intake closure filter",
                "PASS quota topic history", "PASS help draft conflict", "PASS invitation intake revision",
                "PASS bound claim", "Encrypted recovery, migration and endpoint switch passed"]
     if legacy.is_dir():

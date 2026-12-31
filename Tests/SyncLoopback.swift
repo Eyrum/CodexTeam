@@ -73,6 +73,7 @@ extension InviteLoopback {
         precondition(a.jobs.count == ids.count && Set(a.jobs.map(\.id)) == Set(ids))
         try a.bind(nil)
         try b.bind(nil)
+        precondition(b.removalConfirmation.otherTopics == nil)
         print("PASS sync refill · nine orders, four slots, no timer and durable acknowledgements")
         try a.bind(topic)
         try b.bind(topic)
@@ -111,6 +112,49 @@ extension InviteLoopback {
             try await rejectStale(replaced)
             precondition(b.removalConfirmation.unconfirmedCount == 0 && b.online && a.online)
             print("PASS removal events · full scope, equal-count replacement, receipt and stale confirmation")
+
+            let prior = batch.scope(key:key)
+            let version = b.intakeVersion
+            guard let totals = initial.otherTopics, totals.checked == 1, totals.unavailable == 0,
+                  totals.open == ids.count, totals.affected == ids.count, totals.unsynced == 0,
+                  totals.unconfirmed == 0, let job = try history.jobs(in:prior).first else {
+                throw Problem("撤销前未正确区分已访问与未访问主题")
+            }
+            try insert("prior-1",in:prior)
+            let first = b.removalConfirmation
+            try history.confirm("prior-1",in:prior)
+            try insert("prior-2",in:prior)
+            precondition(first.otherTopics?.unconfirmed == 1 && b.removalConfirmation.otherTopics?.unconfirmed == 1)
+            try await rejectStale(first)
+            try history.confirm("prior-2",in:prior)
+            try history.saveJob(job,replacing:job,in:prior,pending:UUID())
+            let queued = b.removalConfirmation
+            let revision = UUID()
+            try history.saveJob(job,replacing:job,in:prior,pending:revision)
+            try await rejectStale(queued)
+            let beforeConflict = b.removalConfirmation
+            try history.recordInboundConflict(job.id,in:prior)
+            let conflict = b.removalConfirmation
+            precondition(conflict.otherTopics?.unsynced == 1 && conflict.otherTopics?.affected == ids.count)
+            try await rejectStale(beforeConflict)
+            guard try history.acknowledge(job.id,revision:revision,in:prior) else { throw Problem("旧主题待发版本丢失") }
+            precondition(b.removalConfirmation.otherTopics?.unsynced == 1)
+            try history.reconcileInbound(job,replacing:job,in:prior)
+            precondition(b.removalConfirmation == initial && a.online && b.online && b.jobs.isEmpty
+                         && b.intake == [.development] && b.intakeVersion == version)
+            var writer: OpaquePointer?
+            guard sqlite3_open(url.path,&writer) == SQLITE_OK else { throw Problem("打开旧主题测试库失败") }
+            defer { sqlite3_close(writer) }
+            let corrupt = "INSERT INTO development VALUES('\(prior)','invalid','{}')"
+            guard sqlite3_exec(writer,corrupt,nil,nil,nil) == SQLITE_OK else { throw Problem("构造异常旧主题失败") }
+            let unreadable = b.removalConfirmation
+            precondition(unreadable.otherTopics?.unavailable == 1 && unreadable.otherTopics?.checked == 0)
+            try await rejectStale(initial)
+            let repair = "DELETE FROM development WHERE s='\(prior)' AND i='invalid'"
+            guard sqlite3_exec(writer,repair,nil,nil,nil) == SQLITE_OK else { throw Problem("恢复旧主题测试库失败") }
+            try await rejectStale(unreadable)
+            precondition(b.removalConfirmation == initial)
+            print("PASS removal topics · visited scope, replaced event and revision, overlapping conflict, intake unchanged")
         }
         for id in [task, second] {
             let before = b.removalConfirmation
@@ -198,6 +242,7 @@ extension InviteLoopback {
         try await wait("new sync listener") { !a.trustedAddress.isEmpty }
         try await paired()
         try await recover()
+        precondition(b.removalConfirmation.otherTopics?.checked == 0)
         guard let result = a.jobs.first(where: { $0.id == task }), result.state == .submitted,
               result.progress?.seq == 2, result.prURL == report["prURL"] else { throw Problem("lost terminal result") }
         try await drop()
