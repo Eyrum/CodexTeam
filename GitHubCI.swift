@@ -234,7 +234,7 @@ struct GitHubCI: Equatable, Sendable {
     }
 
     private static func pages(checks: Bool, sha: String, load: Load) async throws -> [Item] {
-        let incomplete = Problem("CI 返回的提交或检查列表不完整，无法确认。请重新核对。")
+        let source = checks ? "检查运行" : "提交状态"
         var result = [Item]()
         var total: Int?
         var combined: String?
@@ -244,12 +244,17 @@ struct GitHubCI: Equatable, Sendable {
             try Task.checkCancellation()
             let data = try await load(checks ? .checks(page) : .statuses(page))
             try Task.checkCancellation()
+            // Report only local labels and page numbers, never the response payload.
+            func issue(_ reason: String) -> Problem {
+                Problem("CI \(source)第 \(page) 页 · \(reason)。请重新核对。")
+            }
             let count: Int
             let items: [Item]
             if checks {
-                guard let value = try? decoder.decode(Checks.self,from:data),
-                      value.check_runs.allSatisfy({ $0.head_sha.lowercased() == sha.lowercased() && $0.id > 0 })
-                else { throw incomplete }
+                guard let value = try? decoder.decode(Checks.self,from:data) else { throw issue("响应格式无效") }
+                guard value.check_runs.allSatisfy({ $0.head_sha.lowercased() == sha.lowercased() })
+                else { throw issue("与交付提交不符") }
+                guard value.check_runs.allSatisfy({ $0.id > 0 }) else { throw issue("记录编号无效") }
                 count = value.total_count
                 items = value.check_runs.map {
                     Item(id:"check-\($0.id)",name:$0.name,state:$0.outcome,
@@ -257,31 +262,36 @@ struct GitHubCI: Equatable, Sendable {
                          timestamp:$0.completed_at,run:$0.run)
                 }
             } else {
-                guard let value = try? decoder.decode(Statuses.self,from:data),
-                      value.sha.lowercased() == sha.lowercased(),
-                      combined == nil || combined == value.state,
-                      value.statuses.allSatisfy({ $0.id > 0 }) else { throw incomplete }
+                guard let value = try? decoder.decode(Statuses.self,from:data) else { throw issue("响应格式无效") }
+                guard value.sha.lowercased() == sha.lowercased() else { throw issue("与交付提交不符") }
+                guard combined == nil || combined == value.state else { throw issue("读取期间汇总状态变化") }
+                guard value.statuses.allSatisfy({ $0.id > 0 }) else { throw issue("记录编号无效") }
                 combined = value.state
                 count = value.total_count
                 items = value.statuses.map {
                     Item(id:"status-\($0.id)",name:$0.context,state:$0.outcome,detail:$0.state,timestamp:$0.updated_at)
                 }
             }
-            guard (0...1000).contains(count), total == nil || count == total,
-                  items.count == min(100,count - result.count),
-                  items.allSatisfy({ seen.insert($0.id).inserted && DevLifecycle.validText($0.name) && DevLifecycle.validText($0.detail) })
-            else { throw incomplete }
+            guard count >= 0 else { throw issue("记录总数无效") }
+            guard count <= 1000 else { throw issue("超过 1000 项读取上限，请到平台核对全部记录") }
+            guard total == nil || count == total else { throw issue("读取期间记录总数变化") }
+            guard items.count == min(100,count - result.count) else { throw issue("分页条数与总数不符") }
+            for item in items {
+                guard seen.insert(item.id).inserted else { throw issue("记录编号重复") }
+                guard DevLifecycle.validText(item.name), DevLifecycle.validText(item.detail)
+                else { throw issue("名称或状态格式无效") }
+            }
             total = count
             result.append(contentsOf:items)
             if result.count == count {
                 if let combined {
                     let failed = result.contains { $0.state == .failed }
                     let pending = result.isEmpty || result.contains { $0.state == .pending }
-                    guard combined == (failed ? "failure" : pending ? "pending" : "success") else { throw incomplete }
+                    guard combined == (failed ? "failure" : pending ? "pending" : "success") else { throw issue("汇总状态与明细不符") }
                 }
                 return result
             }
         }
-        throw incomplete
+        throw Problem("CI \(source)分页未完成，请重新核对。")
     }
 }
