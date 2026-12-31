@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import base64
 import errno
 import fcntl
@@ -43,6 +43,53 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
         self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
         self.db.commit()
+
+    def test_duplicate_sync_keys_are_scoped_and_rejected(self):
+        self.db.execute("CREATE TABLE development_inbound_conflict(s,i)")
+        self.db.execute("INSERT INTO development_inbound_conflict VALUES('scope',?)", (TASK,))
+        for table in ("development", "development_pending", snapshot.INBOUND):
+            self.db.execute(f"INSERT INTO {table} SELECT * FROM {table}")
+            self.db.execute(f"UPDATE {table} SET s='Scope' WHERE rowid=2")
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        snapshot.verify(self.copy)
+        for table in ("development", "development_pending", snapshot.INBOUND):
+            with self.subTest(table=table):
+                self.db.execute(f"INSERT INTO {table} SELECT * FROM {table} WHERE s='scope'")
+                if table == "development_pending":
+                    self.db.execute("UPDATE development_pending SET r=? WHERE rowid=3", (TASK,))
+                self.db.commit()
+                target = self.root / table
+                with self.assertRaisesRegex(ValueError, "同一分区.*重复") as error:
+                    snapshot.backup(self.source, target)
+                self.assertNotIn(TASK, str(error.exception))
+                self.assertFalse(target.exists())
+                self.db.execute(f"DELETE FROM {table} WHERE rowid=3")
+                self.db.commit()
+
+    def test_event_receipt_storage(self):
+        for column, value in (("p", None), ("p", 2), ("p", -1), ("p", "1"), ("p", 0.0),
+                              ("s", None), ("s", "a\0b"), ("i", ""), ("i", "a\0b"),
+                              ("j", b"private"), ("j", "")):
+            with self.subTest(column=column, value=value):
+                self.db.execute(f"UPDATE e SET {column}=?", (value,))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "共享事件") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(self.copy.exists())
+                self.db.execute("UPDATE e SET s='scope',i='review',j='private',p=1")
+
+    def test_receipt_identity_includes_scope(self):
+        self.db.execute("INSERT INTO e VALUES('other','review','private',0)")
+        self.db.commit()
+        result = snapshot.backup(self.source, self.copy)
+        self.assertEqual(result["counts"]["unconfirmed"], 1)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), result)
+        self.db.execute("INSERT INTO e VALUES('scope','review','private',0)")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "共享事件编号重复"):
+            snapshot.backup(self.source, self.root / "duplicate")
 
     def test_remembered_topic_restore(self):
         device = base64.b64encode(bytes(32)).decode()
@@ -137,9 +184,10 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertNotEqual(before["sha256"], after["sha256"])
         self.assertEqual(snapshot.verify(other), after)
         for command in (["verify", str(other)], ["restore", str(other), str(self.destination)]):
-            with patch.object(snapshot, "new_directory") as stage:
+            with patch.object(snapshot, "new_directory") as stage, patch.object(snapshot, "describe") as inspect:
                 with self.assertRaisesRegex(SystemExit, "另存的 SHA-256 不一致") as error:
                     snapshot.main(command + ["--expect-sha256", before["sha256"]])
+                inspect.assert_not_called()
                 stage.assert_not_called()
                 for private in (str(other), before["sha256"], after["sha256"]):
                     self.assertNotIn(private, str(error.exception))
@@ -150,6 +198,21 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertIn("PASS verify", output.getvalue())
         self.assertIn("PASS restore", output.getvalue())
         self.assertEqual(snapshot.describe(self.destination / snapshot.DATABASE), before)
+
+    def test_duplicate_digest_never_overrides_first_selection(self):
+        saved = snapshot.backup(self.source, self.copy)["sha256"]
+        for command in (["verify", str(self.copy)], ["restore", str(self.copy), str(self.destination)]):
+            for first in (saved, "0" * 64):
+                args = command + ["--expect-sha256", first, "--expect-sha256=" + saved]
+                with patch.object(snapshot, "verify") as verify, redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as failure:
+                        snapshot.main(args)
+                    self.assertEqual(failure.exception.code, 2)
+                    verify.assert_not_called()
+                    self.assertIn("只能指定一次", err.getvalue())
+                    for private in (saved, first, str(self.copy)):
+                        self.assertNotIn(private, err.getvalue())
+        self.assertFalse(self.destination.exists())
 
     def test_invalid_expected_digest_stops_before_reading_backup(self):
         for value in ("", "f" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"):
@@ -203,6 +266,52 @@ class HistorySnapshotTests(unittest.TestCase):
                 box.rename(self.root / "moved")
                 self.inbox_store()
         snapshot.backup(source, self.copy)
+
+    def test_source_replaced_after_verification_prevents_publication(self):
+        source = self.inbox_store()
+        verify = snapshot.verify
+        moved = self.root / "moved"
+
+        def replace_after_verify(directory):
+            metadata = verify(directory)
+            source.parent.parent.rename(moved)
+            self.inbox_store()
+            return metadata
+
+        with patch.object(snapshot, "verify", replace_after_verify):
+            with self.assertRaisesRegex(ValueError, "收件箱路径已改变"):
+                snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
+        self.assertTrue((moved / "History" / snapshot.DATABASE).is_file())
+        self.assertTrue(source.is_file())
+        snapshot.backup(source, self.copy)
+
+    def test_detached_source_alias_changed_before_publish(self):
+        alias = self.root / "selected"
+        original = self.root / "original"
+        original.mkdir()
+        alias.symlink_to(original, target_is_directory=True)
+        source = alias / snapshot.DATABASE
+        with closing(sqlite3.connect(source)) as db:
+            self.db.backup(db)
+            db.execute("PRAGMA journal_mode=DELETE").fetchone()
+        other = self.root / "other"
+        other.mkdir()
+        shutil.copyfile(source, other / snapshot.DATABASE)
+        verify = snapshot.verify
+
+        def switch_alias(directory):
+            metadata = verify(directory)
+            alias.unlink()
+            alias.symlink_to(other, target_is_directory=True)
+            return metadata
+
+        with patch.object(snapshot, "verify", switch_alias):
+            with self.assertRaisesRegex(ValueError, "路径已改变"):
+                snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
 
     def test_closed_wal_reader_requires_stable_file_without_sidecars(self):
         source = self.inbox_store()
@@ -503,7 +612,7 @@ class HistorySnapshotTests(unittest.TestCase):
     def add_help_attempt(self):
         task = "AAAAAAAA-1234-4321-8000-000000000001"
         question = "BBBBBBBB-1234-4321-8000-000000000002"
-        job = dict(taskId=task, incoming=False, state="completed", closed=True,
+        job = dict(taskId=task, incoming=False, state="completed", accepted=True, closed=True,
                    questions=[dict(questionId=question, kind="help", text="private-question")],
                    answers=[dict(questionId=question, kind="advice", text="private-advice")])
         self.db.execute("INSERT INTO development VALUES('private-scope',?,?)", (task, json.dumps(job)))
@@ -625,6 +734,89 @@ class HistorySnapshotTests(unittest.TestCase):
         original["tests"] += "x"
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
+
+    def test_lifecycle_without_pr_review(self):
+        snapshot.check_lifecycle(dict(state="pending"))
+        for state in ("submitted", "completed"):
+            snapshot.check_lifecycle(dict(state=state, accepted=True, closed=True))
+            snapshot.check_lifecycle(dict(state=state, accepted=True))
+            with self.assertRaisesRegex(ValueError, "关闭"):
+                snapshot.check_lifecycle(dict(state=state, closed=True))
+        for state in ("blocked", "rejected", "cancelled"):
+            snapshot.check_lifecycle(dict(state=state, closed=True))
+            with self.assertRaisesRegex(ValueError, "验收"):
+                snapshot.check_lifecycle(dict(state=state, accepted=True))
+        for state in ("sending", "pending", "approved", "claimed"):
+            for flags in (dict(accepted=True), dict(closed=True), dict(closed=0), dict(accepted="true")):
+                with self.subTest(state=state, flags=flags), self.assertRaises(ValueError):
+                    snapshot.check_lifecycle(dict(state=state, **flags))
+        snapshot.check_lifecycle(dict(state="claimed", cancelRequest="汉" * 200))
+        for request in ("", "   ", "private\ntext", "汉" * 201, 1):
+            with self.assertRaisesRegex(ValueError, "取消请求"):
+                snapshot.check_lifecycle(dict(state="claimed", cancelRequest=request))
+
+    def test_invalid_closure_blocks_backup_and_restore(self):
+        job = dict(taskId=TASK, state="completed", accepted=True, closed=True, text="private")
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        del job["accepted"]
+        with closing(sqlite3.connect(sealed)) as db:
+            for connection in (self.db, db):
+                connection.execute("UPDATE development SET j=?", (json.dumps(job),))
+                connection.commit()
+        saved["sha256"] = snapshot.digest(sealed)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "关闭"):
+            snapshot.backup(self.source, self.root / "invalid")
+        with self.assertRaisesRegex(ValueError, "关闭") as error:
+            snapshot.restore(self.copy, self.destination)
+        self.assertNotIn("private", str(error.exception))
+        self.assertFalse(self.destination.exists())
+
+    def test_progress_matches_dev_progress(self):
+        progress = dict(seq=1, phase="testing", message="汉" * 80, updatedAt=0.25)
+        job = dict(state="claimed", progress=progress)
+        snapshot.check_progress({})
+        for phase in ("developing", "testing", "waiting_approval", "publishing", "network_issue"):
+            for state in ("claimed", "submitted", "blocked", "completed", "cancelled"):
+                snapshot.check_progress(dict(state=state, progress=dict(progress, phase=phase)))
+        snapshot.check_progress(dict(job, progress=dict(progress, seq=2**63-1, updatedAt=0)))
+        for change in (dict(seq=0), dict(seq=True), dict(seq=1.5), dict(seq=2**63),
+                       dict(phase="private"), dict(message="汉" * 80 + "a"), dict(message="  "),
+                       dict(message="a\u2028b"), dict(message="a\x00b"), dict(updatedAt=True),
+                       dict(updatedAt="private"), dict(updatedAt=float("inf")), dict(updatedAt=float("nan"))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "进度"):
+                snapshot.check_progress(dict(job, progress=dict(progress, **change)))
+        for field in progress:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "进度"):
+                snapshot.check_progress(dict(job, progress={k:v for k,v in progress.items() if k != field}))
+        with self.assertRaisesRegex(ValueError, "进度"):
+            snapshot.check_progress(dict(job, state="pending"))
+
+    def test_damaged_progress_blocks_create_verify_and_restore(self):
+        job = dict(taskId=TASK, state="completed",
+                   progress=dict(seq=1, phase="testing", message="private", updatedAt=1))
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        metadata = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        job["progress"]["seq"] = -1
+        with closing(sqlite3.connect(sealed)) as db:
+            for connection in (self.db, db):
+                connection.execute("UPDATE development SET j=?", (json.dumps(job),))
+                connection.commit()
+        metadata["sha256"] = snapshot.digest(sealed)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(metadata))
+        target = self.root / "damaged"
+        for action, args in ((snapshot.backup, (self.source, target)), (snapshot.verify, (self.copy,)),
+                             (snapshot.restore, (self.copy, self.destination))):
+            with self.subTest(action=action.__name__), self.assertRaisesRegex(ValueError, "进度") as error:
+                action(*args)
+            self.assertNotIn("private", str(error.exception))
+        self.assertFalse(target.exists())
+        self.assertFalse(self.destination.exists())
 
     def test_clarification_pairing_and_progress(self):
         question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="范围")
@@ -798,6 +990,10 @@ class HistorySnapshotTests(unittest.TestCase):
                 ("UPDATE dev_plan SET j='{}' WHERE id='work'", "父任务"),
                 ("DELETE FROM development WHERE i='old'", "分工"),
                 ("UPDATE development SET j='{}' WHERE i='old'", "分工"),
+                ("INSERT INTO dev_plan SELECT * FROM dev_plan", "父任务"),
+                ("INSERT INTO dev_child SELECT * FROM dev_child", "分工"),
+                ("UPDATE dev_child SET member=NULL WHERE i='old'", "分工"),
+                ("UPDATE dev_child SET member=1.5 WHERE i='old'", "分工"),
                 ("UPDATE dev_child SET member=5 WHERE i='old'", "分工"),
                 ("UPDATE dev_child SET member=2 WHERE i='old'", "原成员"),
                 ("DELETE FROM dev_child WHERE i='old'", "交接"),
@@ -811,6 +1007,30 @@ class HistorySnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, reason):
                     snapshot.check_plans(db)
                 db.rollback()
+
+    def test_linear_handoff_and_ambiguous_links(self):
+        self.add_handoff()
+        # All three members have different scopes. Each individual edge is valid.
+        self.db.execute("UPDATE development SET j=json_set(j,'$.state','blocked','$.accepted',json('false')) WHERE i='new'")
+        job = json.dumps(dict(taskId="last", incoming=False, state="pending"))
+        self.db.execute("INSERT INTO development VALUES('three','last',?)", (job,))
+        self.db.execute("INSERT INTO dev_child VALUES('work',3,'three','last')")
+        self.db.execute("INSERT INTO dev_handoff VALUES('new','last')")
+        self.db.commit()
+        snapshot.backup(self.source, self.copy)
+        self.assertEqual(snapshot.verify(self.copy)["counts"]["dev_handoff"], 2)
+        for removed, reason in (("new", "交接原单"), ("old", "交接接续单")):
+            with self.subTest(removed=removed):
+                self.db.execute("DELETE FROM dev_handoff WHERE previous=?", (removed,))
+                self.db.execute("INSERT INTO dev_handoff VALUES('old','last')")
+                with self.assertRaisesRegex(ValueError, reason):
+                    snapshot.check_plans(self.db)
+                self.db.rollback()
+        self.db.execute("INSERT INTO dev_handoff VALUES('old','new')")
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "交接原单"):
+            snapshot.backup(self.source, self.destination)
+        self.assertFalse(self.destination.exists())
 
     def test_detached_handoff_stops_backup_and_restore(self):
         self.add_handoff()

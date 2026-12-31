@@ -44,14 +44,24 @@ def run_stage(label, command, runner, env, markers=()):
                         stop_stage(process)
             if markers:
                 log.seek(0)
+                # Only the migration rehearsal promises a single ordered sequence.
+                # Read to EOF so an appended stale retry cannot pass unnoticed.
+                ordered = "PASS upgrade rehearsal" in markers
+                phases = []
                 missing = set(markers)
                 for line in log:
                     value = line.decode("utf-8", errors="replace").rstrip("\r\n")
                     missing = {name for name in missing if value != name and not value.startswith(name + " · ")}
-                    if not missing:
+                    if ordered:
+                        phase = value.partition(" · ")[0]
+                        if phase in UPGRADE_PHASES:
+                            phases.append(phase)
+                    elif not missing:
                         break
                 if missing:
                     raise RuntimeError(f"{label}缺少验收标记（{'、'.join(sorted(missing))}）")
+                if ordered and phases != [marker.partition(" · ")[0] for marker in markers]:
+                    raise RuntimeError(f"{label}升级演练阶段重复、顺序错误或混入其他构建记录")
         except (OSError, RuntimeError, KeyboardInterrupt):
             end = log.seek(0, os.SEEK_END)
             if end:
@@ -62,17 +72,23 @@ def run_stage(label, command, runner, env, markers=()):
     print(f"PASS E2E · {label}", flush=True)
 
 
+UPGRADE_PHASES = {"PASS before", "PASS build 15 snapshot", "PASS backup lock", "PASS upgrade",
+                  "PASS rollback diff", "PASS rollback digest", "PASS rollback", "PASS reopen",
+                  "PASS restore lock", "PASS upgrade rehearsal"}
+
+
 def upgrade_markers(previous, current):
     # Bind both restored data sets to the actual builds, not just the phase names.
     if not all(isinstance(n, str) and n.isascii() and n.isdecimal() and not n.startswith("0")
                for n in (previous, current)) or int(previous) >= int(current):
         raise RuntimeError("升级验收构建号异常，请核对解压应用和旧版")
     markers = [f"PASS before · 构建 {previous}", "PASS backup lock", f"PASS upgrade · 构建 {current}",
+               "PASS rollback diff", "PASS rollback digest",
                f"PASS rollback · 构建 {previous} · 开发单 1 · 待同步 1",
                f"PASS reopen · 构建 {current} · 开发单 2 · 待同步 1",
-               "PASS rollback diff", "PASS rollback digest", "PASS restore lock", "PASS upgrade rehearsal"]
+               "PASS restore lock", "PASS upgrade rehearsal"]
     if previous == "15":
-        markers.append("PASS build 15 snapshot")
+        markers.insert(1, "PASS build 15 snapshot")
     return markers
 
 

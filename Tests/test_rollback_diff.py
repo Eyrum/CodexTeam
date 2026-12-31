@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+import base64
 import io
 import json
 from pathlib import Path
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import history_snapshot as snapshot
 import rollback_diff
@@ -53,6 +55,26 @@ class RollbackDiffTests(unittest.TestCase):
     def run_cli(self, args):
         return subprocess.run([sys.executable, "-B", rollback_diff.__file__, *args],
                               capture_output=True, text=True, timeout=20)
+
+    def test_remembered_topics_by_device(self):
+        first, second = [base64.b64encode(bytes([i]) * 32).decode() for i in (1, 2)]
+        topic = dict(projectId="private-project", conversationId="private-inbox")
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (first, json.dumps(topic)))
+        saved = self.save("bound")
+        self.assertIn("记忆主题新增 1 台", self.report(saved, 1))
+        self.before = saved
+        self.db.execute("UPDATE remembered_topic SET j=?", (json.dumps(topic, sort_keys=True),))
+        self.assertIn("记录一致", self.report(self.save("reordered"), 0))
+        self.db.execute("UPDATE remembered_topic SET device=?", (second,))
+        result = self.report(self.save("different-device"), 1)
+        self.assertIn("记忆主题新增 1 台 · 缺少 1 台 · 变化 0 台", result)
+        self.assertNotIn(first, result)
+        self.assertNotIn(second, result)
+        topic["conversationId"] = "private-other"
+        self.db.execute("UPDATE remembered_topic SET device=?,j=?", (first, json.dumps(topic)))
+        result = self.report(self.save("rebound"), 1)
+        self.assertIn("记忆主题新增 0 台 · 缺少 0 台 · 变化 1 台", result)
+        self.assertIn("原单变化 0 单", result)
 
     def help_job(self):
         self.job.update(incoming=False, questions=[
@@ -127,6 +149,23 @@ class RollbackDiffTests(unittest.TestCase):
         self.before = self.save("conflict")
         self.assertIn("升级后待发 0 单 · 接收冲突 1 单", self.report(self.save("conflict-again"), 1))
 
+    def test_event_order_is_local_to_each_scope(self):
+        self.db.executemany("INSERT INTO e VALUES(?,?,'private-content',0)",
+                            [(scope, event) for scope in ("private-a", "private-b")
+                             for event in ("first", "second", "third")])
+        self.before = self.save("ordered")
+        self.db.execute("UPDATE e SET rowid=rowid+20 WHERE s='private-a'")
+        self.report(self.save("interleaved"), 0)
+        self.db.execute("UPDATE e SET rowid=rowid+50 WHERE i='first'")
+        result = self.report(self.save("reversed"), 1)
+        self.assertIn("原有共享事件相对顺序变化 2 个分区", result)
+        self.assertIn("存储内容或确认标记变化 0 条", result)
+        self.db.execute("DELETE FROM e WHERE i='first' AND s='private-a'")
+        self.assertIn("相对顺序变化 1 个分区", self.report(self.save("partial"), 1))
+        self.db.execute("DELETE FROM e WHERE i='first'")
+        self.db.execute("INSERT INTO e VALUES('private-a','new','private-content',0)")
+        self.assertNotIn("相对顺序变化", self.report(self.save("replacement"), 1))
+
     def test_confirmed_event_content_and_scope_changes(self):
         self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',0)")
         self.before = self.save("original-events")
@@ -136,11 +175,18 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertIn("共享事件新增 1 条 · 缺少 1 条", self.report(self.save("moved"), 1))
 
     def test_duplicate_event_or_invalid_flag_blocks_comparison(self):
-        self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',2)")
-        self.report(self.save("bad-flag"), 2)
-        self.db.execute("UPDATE e SET p=0")
-        self.db.execute("INSERT INTO e SELECT * FROM e")
-        self.report(self.save("duplicate"), 2)
+        # Reproduce old snapshots with valid checksums and invalid receipts.
+        with patch.object(snapshot, "check_event_receipts"):
+            self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',2)")
+            invalid = self.save("bad-flag")
+            self.db.execute("UPDATE e SET p=0")
+            self.db.execute("INSERT INTO e SELECT * FROM e")
+            duplicate = self.save("duplicate")
+        for path in (invalid, duplicate):
+            self.report(path, 2)
+            with self.assertRaisesRegex(ValueError, "共享事件"):
+                snapshot.restore(path, self.root / "restore")
+            self.assertFalse((self.root / "restore").exists())
 
     def test_unconfirmed_events_require_review_even_without_job_changes(self):
         self.db.execute("INSERT INTO e VALUES('private-scope','private-event','private-content',1)")

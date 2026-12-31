@@ -5,11 +5,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import select
+import time
 import subprocess
 import tempfile
 
-from progress_interop import APP, expect
+from progress_interop import APP, expect, read_line
 
 
 @contextmanager
@@ -43,9 +43,7 @@ def client(binary, folder):
             request_id += 1
             request = dict(jsonrpc="2.0", id=request_id, method=method, params=params)
             tool.stdin.write((json.dumps(request) + "\n").encode())
-            if not select.select([tool.stdout], [], [], 15)[0]:
-                raise RuntimeError("MCP 回执超时")
-            response = json.loads(tool.stdout.readline())
+            response = json.loads(read_line(tool.stdout, time.monotonic() + 15, "MCP 回执"))
             assert response["id"] == request_id
             return response["result"]
 
@@ -53,20 +51,50 @@ def client(binary, folder):
 
         def status(stopped=False):
             result = send("tools/call", dict(name="connection_status", arguments={}))
-            assert result["isError"] is stopped
-            text = result["content"][0]["text"]
+            text = status_text(result, stopped)
             assert str(folder) not in text
             if stopped:
                 assert "请启动 Codex Team" in text and version in text
                 assert not list((folder / "inbox").glob("*.request"))
                 return
-            info = json.loads(text)
-            assert not info["online"] and not info["trusted"] and "remote" not in info
-            if "mcp" in info:
-                assert info["mcp"]["version"] == version
-            return info
+            return decode_status(text, version)
 
         yield status
+
+
+def status_text(result, stopped):
+    content = result.get("content") if isinstance(result, dict) else None
+    if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+            or content[0].get("type") != "text" or result.get("isError") is not stopped
+            or not isinstance(content[0].get("text"), str) or not content[0]["text"].strip()):
+        raise ValueError("MCP 状态回执格式异常")
+    return content[0]["text"]
+
+
+def decode_status(text, version):
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("重复字段")
+        return fields
+
+    try:
+        info = json.loads(text, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ValueError("MCP 状态 JSON 无效或有重复字段") from None
+    if (not isinstance(info, dict) or info.get("online") is not False
+            or info.get("trusted") is not False or "remote" in info):
+        raise ValueError("MCP 未确认应用离线且未配对")
+    for key in ("local", "mcp"):
+        if key == "mcp" and key not in info:  # Older tools omit their own version.
+            continue
+        node = info.get(key)
+        build = node.get("build") if isinstance(node, dict) else None
+        if (not isinstance(build, str) or not build.isascii() or not build.isdecimal()
+                or len(build) > 19 or not isinstance(node.get("version"), str)
+                or not node["version"].strip() or (key == "mcp" and node["version"] != version)):
+            raise ValueError(f"MCP 状态中的 {key} 版本或构建号异常")
+    return info
 
 
 def check(previous):

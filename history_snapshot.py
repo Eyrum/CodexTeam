@@ -71,13 +71,22 @@ def check_schema(db):
 def check_plans(db):
     # These links have no foreign keys in version 1. A valid SQLite file can
     # still have a missing assignment or join two unrelated pieces of work.
+    # Check the logical keys even when a rebuilt table lacks its unique indexes.
+    # A middle job may be both successor and predecessor, once on each side.
+    for table, column, label in (("dev_plan", "id", "父任务"), ("dev_child", "i", "分工原单"),
+                                 ("dev_handoff", "previous", "交接原单"),
+                                 ("dev_handoff", "successor", "交接接续单")):
+        if db.execute(f"SELECT 1 FROM {table} GROUP BY {column} COLLATE BINARY "
+                      f"HAVING count(*) > 1 OR typeof({column}) != 'text' OR {column} = '' LIMIT 1").fetchone():
+            raise ValueError(f"{label}编号重复或无效")
     if db.execute("""SELECT 1 FROM dev_plan
                      WHERE json_extract(j,'$.id') IS NOT id LIMIT 1""").fetchone():
         raise ValueError("父任务与原记录不匹配")
     if db.execute("""SELECT 1 FROM dev_child c
                      LEFT JOIN dev_plan p ON p.id=c.parent
                      LEFT JOIN development d ON d.s=c.s AND d.i=c.i
-                     WHERE p.id IS NULL OR d.i IS NULL OR c.member NOT BETWEEN 1 AND 4
+                     WHERE p.id IS NULL OR d.i IS NULL
+                        OR typeof(c.member) != 'integer' OR c.member NOT BETWEEN 1 AND 4
                         OR json_extract(d.j,'$.taskId') IS NOT c.i
                         OR json_type(d.j,'$.incoming') IS NOT 'false' LIMIT 1""").fetchone():
         raise ValueError("分工缺少父任务或与原开发单不匹配")
@@ -152,6 +161,25 @@ def valid_uuid(value):
 
 def canonical_uuid(value):
     return valid_uuid(value) and value == value.upper()
+
+
+def check_progress(job):
+    # Match DevProgress.validate and the lifecycle states that retain progress.
+    # JSONEncoder stores Date as seconds relative to the Foundation reference date.
+    progress = job.get("progress")
+    if progress is None:
+        return
+    invalid = "开发单进度的状态、序号、阶段、摘要或时间无效"
+    if not isinstance(progress, dict):
+        raise ValueError(invalid)
+    seq, stamp = progress.get("seq"), progress.get("updatedAt")
+    message = progress.get("message")
+    if not (job.get("state") in ("claimed", "submitted", "blocked", "completed", "cancelled")
+            and type(seq) is int and 0 < seq <= 2**63 - 1
+            and progress.get("phase") in ("developing", "testing", "waiting_approval", "publishing", "network_issue")
+            and type(stamp) in (int, float) and abs(stamp) <= sys.float_info.max
+            and valid_single_line(message) and len(message.encode("utf-8")) <= 240):
+        raise ValueError(invalid)
 
 
 def check_clarifications(job):
@@ -343,6 +371,27 @@ def check_remembered_topics(db):
                 raise ValueError(invalid)
 
 
+def check_lifecycle(job):
+    # Match DevLifecycle.validReview even when no PR review thread exists.
+    accepted, closed = job.get("accepted"), job.get("closed")
+    request = job.get("cancelRequest")
+    if request is not None and not valid_single_line(request):
+        raise ValueError("开发单取消请求无效")
+    if accepted is None and closed is None and request is None:
+        return
+    if any(value is not None and type(value) is not bool for value in (accepted, closed)):
+        raise ValueError("开发单验收或关闭标记类型无效")
+    state = job.get("state")
+    if state in ("completed", "submitted"):
+        valid = not closed or accepted
+    elif state in ("cancelled", "rejected", "blocked"):
+        valid = not accepted
+    else:
+        valid = state in ("sending", "pending", "approved", "claimed") and not accepted and not closed
+    if not valid:
+        raise ValueError("开发单状态与验收或关闭标记不符")
+
+
 def check_jobs(db):
     for task, raw in db.execute("SELECT i,j FROM development"):
         try:
@@ -351,9 +400,11 @@ def check_jobs(db):
             raise ValueError("开发单记录格式无效或字段重复") from None
         if not isinstance(job, dict) or job.get("taskId") != task:
             raise ValueError("开发单编号与原记录不匹配")
+        check_progress(job)
         check_clarifications(job)
         if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
             check_review(job)
+        check_lifecycle(job)
 
 
 def check_help_attempts(db):
@@ -378,6 +429,21 @@ def check_help_attempts(db):
             raise ValueError(invalid)
 
 
+def check_event_receipts(db):
+    # Older snapshots can lack the primary key. Confirmation must still
+    # address exactly one event within the scope, independent of payload format.
+    if db.execute("""SELECT 1 FROM e WHERE typeof(p) != 'integer' OR p NOT IN (0,1)
+                     LIMIT 1""").fetchone():
+        raise ValueError("共享事件确认标记无效")
+    if db.execute("""SELECT 1 FROM e WHERE typeof(s) != 'text' OR typeof(i) != 'text'
+                     OR typeof(j) != 'text' OR i = '' OR j = ''
+                     OR instr(s,char(0)) OR instr(i,char(0)) LIMIT 1""").fetchone():
+        raise ValueError("共享事件分区、编号或内容无效")
+    if db.execute("""SELECT 1 FROM e GROUP BY s COLLATE BINARY,i COLLATE BINARY
+                     HAVING count(*) > 1 LIMIT 1""").fetchone():
+        raise ValueError("同一分区的共享事件编号重复")
+
+
 def describe(path):
     # Only sealed, single-file copies are opened immutable. A source may have
     # committed transactions in WAL and must always use SQLite's normal reader.
@@ -386,6 +452,14 @@ def describe(path):
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("历史库完整性检查失败")
         check_remembered_topics(db)
+        # Older or rebuilt tables may have the expected columns but no primary key.
+        for table, label in (("development", "开发单"), ("development_pending", "待同步记录"),
+                             (INBOUND, "接收冲突记录")):
+            if table in schema and db.execute(
+                    f"SELECT 1 FROM {table} GROUP BY s COLLATE BINARY,i COLLATE BINARY "
+                    "HAVING count(*) > 1 LIMIT 1").fetchone():
+                raise ValueError(f"同一分区内的{label}重复，请核对原库")
+        check_event_receipts(db)
         # The app acknowledges by exact scope, task UUID and revision UUID.
         for scope, task, revision, original in db.execute("""
                 SELECT p.s,p.i,p.r,d.i FROM development_pending p
@@ -438,6 +512,11 @@ def open_directory(path, *, lock):
         os.close(fd)
 
 
+def check_source(source, resolved, original):
+    if source.resolve(strict=True) != resolved or not os.path.samestat(original, resolved.lstat()):
+        raise ValueError("收件箱路径已改变，请重新核对后再试")
+
+
 @contextmanager
 def exclusive_source(source):
     """Match InboxOwner for <inbox>/History/events.sqlite, including inbox aliases."""
@@ -452,18 +531,20 @@ def exclusive_source(source):
     inbox = resolved.parent.parent
     original = resolved.stat()
     with open_directory(inbox, lock=True):
-        def check_path():
-            if source.resolve(strict=True) != resolved or not os.path.samestat(original, resolved.lstat()):
-                raise ValueError("收件箱路径已改变，请重新核对后再试")
-
-        check_path()
+        check_source(source, resolved, original)
         yield resolved
-        check_path()
+        check_source(source, resolved, original)
 
 
 def backup(source, directory):
-    with exclusive_source(source) as locked, new_directory(directory) as staged:
-        return _copy_history(locked, staged)
+    with exclusive_source(source) as locked:
+        original = locked.stat()
+        with new_directory(directory) as staged:
+            metadata = _copy_history(locked, staged)
+            # The directory is published on context exit. The outer lock's
+            # final path check alone would leave a misleading copy on failure.
+            check_source(source, locked, original)
+        return metadata
 
 
 def closed_wal_stamp(source):
@@ -565,10 +646,10 @@ def verify(directory, *, expected_sha256=None):
         raise ValueError("备份清单版本和计数必须为整数")
     if metadata.get("sha256") != digest(data):
         raise ValueError("历史库与备份清单的 SHA-256 不一致")
-    if metadata != describe(data):
-        raise ValueError("备份清单与历史库不一致")
     if expected_sha256 is not None and metadata["sha256"] != expected_sha256.lower():
         raise ValueError("备份与另存的 SHA-256 不一致，请核对回退版本和目录")
+    if metadata != describe(data):
+        raise ValueError("备份清单与历史库不一致")
     return metadata
 
 
@@ -617,6 +698,13 @@ def restore(directory, destination, *, expected_sha256=None):
     return metadata
 
 
+class ExpectedDigest(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error("--expect-sha256 只能指定一次，请核对回退版本")
+        setattr(namespace, self.dest, values)
+
+
 def main(args=None):
     parser = argparse.ArgumentParser(description="本机历史库备份与恢复演练。请先退出应用，副本含明文。")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -629,7 +717,7 @@ def main(args=None):
     stage.add_argument("directory", type=Path)
     stage.add_argument("destination", type=Path)
     for command in (check, stage):
-        command.add_argument("--expect-sha256", metavar="HEX", help="核对备份时另行保存的 64 位 SHA-256")
+        command.add_argument("--expect-sha256", action=ExpectedDigest, metavar="HEX", help="核对备份时另行保存的 64 位 SHA-256")
     options = parser.parse_args(args)
     try:
         if options.action == "create":

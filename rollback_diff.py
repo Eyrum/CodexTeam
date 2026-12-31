@@ -27,7 +27,7 @@ def fingerprint(fields):
 def read_events(db):
     # Compare the stored payload verbatim, including legacy event formats.
     events = {}
-    for scope, event, raw, pending in db.execute("SELECT s,i,j,p FROM e"):
+    for scope, event, raw, pending in db.execute("SELECT s,i,j,p FROM e ORDER BY rowid"):
         key = (scope, event)
         if key in events or not all(isinstance(v, str) for v in (scope, event, raw)):
             raise ValueError("invalid event")
@@ -35,6 +35,22 @@ def read_events(db):
             raise ValueError("invalid confirmation flag")
         events[key] = (hashlib.sha256(raw.encode("utf-8")).digest(), pending)
     return events
+
+
+def reordered_scopes(before, after):
+    # HistoryStore displays events by rowid within a scope. Compare only
+    # surviving IDs, ignoring renumbering and interleaving across scopes.
+    ranks = {key: position for position, key in enumerate(before)}
+    last = {}
+    changed = set()
+    for key in after:
+        if key not in ranks:
+            continue
+        scope = key[0]
+        if ranks[key] < last.get(scope, -1):
+            changed.add(scope)
+        last[scope] = ranks[key]
+    return len(changed)
 
 
 def read_plans(db):
@@ -59,6 +75,8 @@ def read_records(directory, expected_sha256=None):
     jobs = {}
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         events = read_events(db)
+        topics = {device: fingerprint(json.loads(raw, object_pairs_hook=snapshot.unique_fields))
+                  for device, raw in db.execute("SELECT device,j FROM remembered_topic")}
         attempts = None
         if "help_draft_attempt" in metadata["counts"]:
             attempts = set(db.execute("SELECT s,i,q FROM help_draft_attempt"))
@@ -84,14 +102,14 @@ def read_records(directory, expected_sha256=None):
                 jobs[key]["接收冲突"] = True
     if snapshot.digest(path) != metadata["sha256"]:
         raise ValueError("backup changed")
-    return jobs, snapshot.INBOUND in metadata["counts"], events, plans, attempts
+    return jobs, snapshot.INBOUND in metadata["counts"], events, plans, attempts, topics
 
 
 def compare(before, after, *, expected=(None, None)):
     if (before / snapshot.DATABASE).samefile(after / snapshot.DATABASE):
         raise ValueError("same database")
-    old, old_conflicts, old_events, old_plans, old_attempts = read_records(before, expected[0])
-    new, new_conflicts, new_events, new_plans, new_attempts = read_records(after, expected[1])
+    old, old_conflicts, old_events, old_plans, old_attempts, old_topics = read_records(before, expected[0])
+    new, new_conflicts, new_events, new_plans, new_attempts, new_topics = read_records(after, expected[1])
     added = len(new.keys() - old.keys())
     missing = len(old.keys() - new.keys())
     common = old.keys() & new.keys()
@@ -106,6 +124,10 @@ def compare(before, after, *, expected=(None, None)):
         affected = {(scope, task) for scope, task, _ in old_attempts ^ new_attempts} & common
         changed.update(affected)
     lines = [f"升级后新增 {added} 单 · 缺少 {missing} 单 · 原单变化 {len(changed)} 单"]
+    if old_topics != new_topics:
+        edits = sum(old_topics[k] != new_topics[k] for k in old_topics.keys() & new_topics.keys())
+        lines.append(f"记忆主题新增 {len(new_topics.keys() - old_topics.keys())} 台 · "
+                     f"缺少 {len(old_topics.keys() - new_topics.keys())} 台 · 变化 {edits} 台")
     if attempts_unknown:
         lines.append("旧库未记录求助起草尝试，无法完整比较")
     elif old_attempts != new_attempts:
@@ -127,8 +149,11 @@ def compare(before, after, *, expected=(None, None)):
                 lines.append(f"{label}新增 {len(right.keys() - left.keys())} 条 · 缺少 {len(left.keys() - right.keys())} 条 · 变化 {edits} 条")
     old_unconfirmed = sum(flag for _, flag in old_events.values())
     new_unconfirmed = sum(flag for _, flag in new_events.values())
-    unresolved = bool(old_unconfirmed or new_unconfirmed)
-    if unresolved:
+    reordered = reordered_scopes(old_events, new_events)
+    if reordered:
+        lines.append(f"原有共享事件相对顺序变化 {reordered} 个分区")
+    unresolved = bool(reordered or old_unconfirmed or new_unconfirmed)
+    if old_unconfirmed or new_unconfirmed:
         lines.append(f"未确认共享事件 · 升级前 {old_unconfirmed} 条 · 升级后 {new_unconfirmed} 条")
     for title, jobs, has_conflicts in (("升级前", old, old_conflicts), ("升级后", new, new_conflicts)):
         pending = sum("待发版本" in fields for fields in jobs.values())
@@ -148,7 +173,8 @@ def compare(before, after, *, expected=(None, None)):
         if count:
             lines.append(f"{label}变化 {count} 单")
     incomplete = attempts_unknown or plans_pending or not common or not (old_conflicts and new_conflicts)
-    return bool(incomplete or unresolved or added or missing or changed or old_events != new_events), lines
+    return bool(incomplete or unresolved or added or missing or changed or old_events != new_events
+                or old_topics != new_topics), lines
 
 
 def main(args=None):
@@ -170,7 +196,7 @@ def main(args=None):
             print("请核对另存的 SHA-256 和升级前后目录的顺序。", file=sys.stderr)
         return 2
     print(*lines, sep="\n")
-    print("待核对" if pending else "已比较的开发单、共享事件和分工交接记录一致", "· 未核对成员备注和主题设置等其他记录，不能据此直接回退")
+    print("待核对" if pending else "已比较的开发单、共享事件、分工交接和记忆主题记录一致", "· 未核对成员备注和实时绑定等其他记录，不能据此直接回退")
     return int(pending)
 
 

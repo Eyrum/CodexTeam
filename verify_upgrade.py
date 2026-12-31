@@ -162,13 +162,27 @@ def restore_pair(copies, root, key):
             snapshot.restore(copies / side, database(root, side).parent)
 
 
-def check_orders(call, original, extra=None):
+def check_orders(call, original, extra=None, *, require_replay=False):
     expected = {original} if extra is None else {original, extra}
     for side in ("a", "b"):
         rows = call(side, "dev_list")
         require(len(rows) == len(expected) and {row["taskId"] for row in rows} == expected
                 and all(row["state"] == "pending" for row in rows),
                 f"{side} 端 dev_list 开发单丢失、重复或状态改变")
+        direction = "outgoing" if side == "a" else "incoming"
+        require(all(row.get("direction") == direction and row.get("repository") == "fixture/demo"
+                    for row in rows), f"{side} 端 dev_list 方向或仓库不符")
+        # Neither fixture has been acted on. A pending state alone does not
+        # rule out a stray cancellation request or local execution marker.
+        unexpected = {"cancelRequested", "accepted", "closed", "execution"}
+        require(not any(unexpected.intersection(row) for row in rows),
+                f"{side} 端 dev_list 待接单出现额外操作标记")
+        # New builds mark the restored B revision for replay. Build 14
+        # exposes only the sync marker, even when the same revision is saved.
+        for row in rows:
+            replay = side == "b" and row["taskId"] == original
+            if "replaying" in row or (replay and require_replay):
+                require(replay and row.get("replaying") == "true", f"{side} 端 dev_list 补发标记不符")
         # Build 14 exposes sync on each row but has no sync filter.
         pending = [(row["taskId"], row["sync"]) for row in rows if row.get("sync") is not None]
         require(pending == ([(original, "pending")] if side == "b" else []),
@@ -188,13 +202,38 @@ def check_saved_orders(root, task, revision, extra=None):
                     and len({row[0] for row in rows}) == 1, f"{side} 端本机开发单或分区不符")
             for _, identifier, payload in rows:
                 job = json.loads(payload)
-                require(isinstance(job, dict) and job.get("taskId") == identifier
+                require(isinstance(job, dict) and job.get("cancelRequest") is None
+                        and all(job.get(key) is None or job[key] is False for key in ("accepted", "closed")),
+                        f"{side} 端本机待接单的取消、验收或关闭标记异常")
+                require(job.get("taskId") == identifier
                         and job.get("incoming") is (side == "b") and job.get("state") == "pending"
                         and job.get("repository") == "fixture/demo" and job.get("text") == expected[identifier],
                         f"{side} 端本机单号、方向、状态或内容不符")
             pending = db.execute("SELECT s,i,r FROM development_pending").fetchall()
             require(pending == ([(rows[0][0], task, revision)] if side == "b" else []),
                     f"{side} 端待同步分区、单号或版本不符")
+
+
+def check_saved_review(root, review, task, *, unconfirmed, baseline=None):
+    # A conversation query can hide a changed sender copy or a second partition.
+    # Inspect both stopped stores and keep the pre-upgrade evidence in memory.
+    evidence = {}
+    for side in ("a", "b"):
+        with closing(sqlite3.connect(database(root, side).as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT s,j,p FROM e WHERE i=?", (review,)).fetchall()
+            require(len(rows) == 1, f"{side} 端原评审丢失或重复")
+            scope, raw, flag = rows[0]
+            require(db.execute("SELECT s FROM development WHERE i=?", (task,)).fetchall() == [(scope,)],
+                    f"{side} 端原评审和原单分区不一致")
+            require(type(flag) is int and flag == int(side == "a" and unconfirmed),
+                    f"{side} 端原评审确认标记不符")
+            event = json.loads(raw, object_pairs_hook=snapshot.unique_fields)
+            require(isinstance(event, dict) and event.get("id") == review and event.get("text") == "升级前评审",
+                    f"{side} 端原评审编号或正文不符")
+            evidence[side] = (scope, event)
+            if baseline is not None:
+                require(evidence[side] == baseline[side], f"{side} 端原评审分区或内容变化")
+    return evidence
 
 
 def check_legacy_snapshot(root, source):
@@ -289,6 +328,7 @@ def rehearse(root, previous):
             require(counts["development"] == 1 and counts["development_pending"] == int(side == "b")
                     and counts["unconfirmed"] == int(side == "a"), "备份遗漏 WAL 中的变更")
     check_saved_orders(live, task, revision)
+    original_review = check_saved_review(live, review, task, unconfirmed=True)
     print(f"PASS before · 构建 {old} · 原单 {task[:8]} · 未确认评审 1 · 待同步 1", flush=True)
     if old == 15:
         check_legacy_snapshot(root, database(live, "b"))
@@ -313,7 +353,7 @@ def rehearse(root, previous):
         else:
             raise ValueError("应用运行时错误放行还原")
         snapshot.verify(before / "a")
-        check_orders(call, task)
+        check_orders(call, task, require_replay=True)
         error = call("a", "receipt_recover", parentTaskId=review, refused=True)
         require("未开启" in error, "升级后应保持接单关闭")
     with paired(live, APP, key, allow=True) as (call, build):
@@ -322,8 +362,9 @@ def rehearse(root, previous):
                 "原评审回执未恢复")
         extra = call("a", "dev_submit", repository=repo, text="升级后新增")["taskId"]
         require(extra != task, "新旧单号相同")
-        check_orders(call, task, extra)
+        check_orders(call, task, extra, require_replay=True)
     check_saved_orders(live, task, revision, extra)
+    check_saved_review(live, review, task, unconfirmed=False, baseline=original_review)
     after_sha256 = {}
     for side in ("a", "b"):
         after_sha256[side] = snapshot.backup(database(live, side), after / side)["sha256"]
@@ -361,15 +402,13 @@ def rehearse(root, previous):
         restore_pair(copies, restored, key)
         with paired(restored, binary, key) as (call, build):
             require(build == expected, "恢复时运行版本不符")
-            check_orders(call, task, added)
+            check_orders(call, task, added, require_replay=build == new)
             rows = call("b", "conversation_history", reviewId=review)
             require(len(rows) == 1 and rows[0]["text"] == "升级前评审", "原评审丢失或重复")
             state = call("b", "dev_status", taskId=task)
             require(state["syncPending"] and state["text"] == "升级前原单", "原单内容或同步标记变化")
         check_saved_orders(restored, task, revision, added)
-        with closing(sqlite3.connect(database(restored, "a").as_uri() + "?mode=ro", uri=True)) as db:
-            require(db.execute("SELECT p FROM e WHERE i=?", (review,)).fetchall() == [(int(added is None),)],
-                    "未确认评审状态与对应版本不符")
+        check_saved_review(restored, review, task, unconfirmed=added is None, baseline=original_review)
         print(f"PASS {label} · 构建 {build} · 开发单 {1 + int(added is not None)} · 待同步 1", flush=True)
     with closing(sqlite3.connect(database(live, "b").as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA user_version").fetchone() == (2,), "恢复时覆盖了异常库")
