@@ -1888,7 +1888,18 @@ extension Peer {
             guard let filter = DevInboxItem.Filter(rawValue:fields["filter"] ?? "all") else {
                 throw Problem("开发单筛选须为 all、attention、sync 或 closed")
             }
-            let list = inbox.filter { $0.matches(filter) }.map(\.summary)
+            let list = inbox.filter { $0.matches(filter) }.map { item in
+                var row = item.summary
+                if item.sync == .conflict {
+                    // A rejected send and a failed incoming merge are independent.
+                    // Pending alone cannot tell which direction failed.
+                    let inbound = inboundConflicts.contains(item.id)
+                    let outbound = rejectedSync.contains(item.id)
+                    row["conflictDirection"] = inbound && outbound ? "both" : (inbound ? "inbound" : "outbound")
+                    row["alsoPending"] = String(pendingSync[item.id] != nil)
+                }
+                return row
+            }
             reply(true,String(decoding:try JSONEncoder().encode(list),as:UTF8.self))
             return
         }
