@@ -254,6 +254,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private var wakeCancelled = false
     private var db: HistoryStore?
     private var scope: String?
+    @Published private var recoveryBaselines = [String:RecoveryBaseline]()
     var testing = false
     var testIntakeOnConnect = false
 #if LOOPBACK_TEST
@@ -679,6 +680,7 @@ struct RuntimeInfo: Encodable, Equatable {
         accessingKeychain = true
         defer { accessingKeychain = false }
         try await store.save(candidate.key)
+        recoveryBaselines.removeAll()
         guard online, code == trustCode else { throw Problem("密钥已保存，连接已变化，请与对方核对保存结果") }
         savedLocally = true
         send(Packet(id: UUID(), kind: "trust_saved", text: code))
@@ -736,6 +738,7 @@ struct RuntimeInfo: Encodable, Equatable {
         defer { accessingKeychain = false }
         stop("已断开",reason:.revoking)
         try await store.remove()
+        recoveryBaselines.removeAll()
         status = "已撤销本机信任"
     }
 
@@ -1373,10 +1376,31 @@ struct RuntimeInfo: Encodable, Equatable {
 }
 
 extension Peer {
-    func recoveryOverview(for binding: UUID) -> RecoveryOverview? {
+    private func recoveryScope(for binding: UUID) -> String? {
         guard binding == bindingID, online, supportsSync, topic != nil, !waitingForTopic,
               !invites.pending else { return nil }
+        return scope
+    }
+
+    func recoveryOverview(for binding: UUID) -> RecoveryOverview? {
+        guard recoveryScope(for:binding) != nil else { return nil }
         return RecoveryOverview(inbox,pendingIDs:Set(pendingSync.keys))
+    }
+
+    func rememberRecovery(for binding: UUID) throws {
+        guard let scope = recoveryScope(for:binding) else { throw Problem("请等双方就绪后重新打开核对") }
+        guard recoveryBaselines[scope] == nil else { throw Problem("已有本机参照，请核对后再清除") }
+        recoveryBaselines[scope] = try RecoveryBaseline(inbox,pendingIDs:Set(pendingSync.keys))
+    }
+
+    func recoveryReference(for binding: UUID) -> RecoveryBaseline? {
+        guard let scope = recoveryScope(for:binding) else { return nil }
+        return recoveryBaselines[scope]
+    }
+
+    func clearRecovery(for binding: UUID, id: UUID) {
+        guard let scope = recoveryScope(for:binding), recoveryBaselines[scope]?.id == id else { return }
+        recoveryBaselines[scope] = nil
     }
 
     var inbox: [DevInboxItem] {

@@ -279,6 +279,13 @@ extension InviteLoopback {
         try await mcp(a,"context_publish",["text":"original review"])
         let oldVersion = b.intakeVersion
         let originalBindings = peers.map(\.bindingID)
+        let baselineIDs = try peers.map { peer -> UUID in
+            try peer.rememberRecovery(for:peer.bindingID)
+            guard let reference = peer.recoveryReference(for:peer.bindingID),
+                  (try? peer.rememberRecovery(for:peer.bindingID)) == nil
+            else { throw Problem("本机恢复基线未记下或允许重复覆盖") }
+            return reference.id
+        }
 
         try a.bind(nil)
         try a.bind(empty)
@@ -288,6 +295,9 @@ extension InviteLoopback {
         guard peers.allSatisfy({ !$0.canRecoverReceipt && $0.recoveryOverview(for:$0.bindingID) == nil }) else {
             throw Problem("恢复核对 · 对端尚未就绪时可以取回回执或查看摘要")
         }
+        guard b.recoveryReference(for:b.bindingID) == nil,
+              (try? b.rememberRecovery(for:b.bindingID)) == nil
+        else { throw Problem("等待对方绑定时仍可查看或记下本机恢复基线") }
         let waitingVersion = b.intakeVersion
         b.setIntake(.review,enabled:true,version:waitingVersion)
         guard b.intake.isEmpty else { throw Problem("主题往返 · 等待对端时允许接单") }
@@ -311,6 +321,11 @@ extension InviteLoopback {
         try checkIntakeHistory(closedHistory)
         try await checkLists(empty)
         try checkOverview(expectOrder:false,staleBindings:originalBindings)
+        for peer in peers {
+            guard peer.recoveryReference(for:peer.bindingID) == nil,
+                  (try? peer.rememberRecovery(for:peer.bindingID)) == nil
+            else { throw Problem("空主题读取了原主题基线或允许记下空清单") }
+        }
 
         for peer in peers {
             try await mcp(peer,"dev_list",[:],rejection:"项目或主题未绑定或不匹配，已拒绝请求")
@@ -343,6 +358,18 @@ extension InviteLoopback {
         for peer in peers { try peer.bind(nil) }
         for peer in peers { try peer.bind(original) }
         try await wait("topic roundtrip recovered") { ready(original) }
+        for (index,peer) in peers.enumerated() {
+            let stale = originalBindings[index], id = baselineIDs[index]
+            peer.clearRecovery(for:stale,id:id)
+            peer.clearRecovery(for:peer.bindingID,id:UUID())
+            guard peer.recoveryReference(for:stale) == nil,
+                  let reference = peer.recoveryReference(for:peer.bindingID), reference.id == id,
+                  try reference.compare(peer.inbox).isEmpty
+            else { throw Problem("旧绑定越权或本机原单与重绑前不符") }
+            peer.clearRecovery(for:peer.bindingID,id:id)
+            guard peer.recoveryReference(for:peer.bindingID) == nil else { throw Problem("本机恢复基线未清除") }
+        }
+        print("PASS E2E local baseline · waiting, topic isolation, reconnect, restored orders and stale clear")
         try await checkLists(original,closedOrder:taskID)
         try checkIntakeHistory(finalHistory)
         try checkOverview(expectOrder:true,staleBindings:emptyBindings)

@@ -230,15 +230,86 @@ struct IntakeHistoryButton: View {
     }
 }
 
+private struct RecoveryChanges: View {
+    let reference: RecoveryBaseline
+    let items: [DevInboxItem]
+    let alsoPending: Set<UUID>
+
+    var body: some View {
+        if let changes = try? reference.compare(items,pendingIDs:alsoPending) {
+            if changes.isEmpty {
+                Text("全部原单与本机参照一致。仍需核对接收开关和对端记录。")
+            } else {
+                Text("与本机参照有差异 · \(changes.count) 单").foregroundStyle(.orange)
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:9) {
+                        ForEach(changes) { change in
+                            VStack(alignment:.leading,spacing:2) {
+                                Text(change.id.uuidString).font(.caption.monospaced())
+                                Text(change.reasons.joined(separator:"、"))
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:min(210,CGFloat(changes.count) * 62))
+                Text("正常更新也可能产生差异。请对照单号核实原因，缺单时先保留原设备记录。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            Text("无法核对本机参照，请检查原单记录。").foregroundStyle(.orange)
+        }
+    }
+}
+
 private struct RecoveryButton: View {
     @State private var missingReplyOnly = false
+    @State private var comparing = false
+    @State private var confirmClear = false
+    @State private var baselineError = ""
     @State private var filter = DevInboxItem.Filter.all
     @ObservedObject var peer: Peer
     let binding: UUID
     @State private var showing = false
 
+    @ViewBuilder private func baselineControls(_ reference: RecoveryBaseline?, empty: Bool) -> some View {
+        if let reference {
+            HStack {
+                Text("本机参照 · " + reference.date.formatted(date:.abbreviated,time:.standard))
+                Spacer()
+                Button(comparing ? "返回原单" : "核对全部差异") { comparing.toggle() }
+                Button("清除…") { confirmClear = true }
+                    .confirmationDialog("清除本机参照？",isPresented:$confirmClear,titleVisibility:.visible) {
+                        Button("清除参照",role:.destructive) {
+                            peer.clearRecovery(for:binding,id:reference.id)
+                            comparing = false
+                        }
+                    } message: {
+                        Text("清除后无法再核对这次记录。开发单和接收开关保持不变。")
+                    }
+            }.font(.callout)
+            Text("记录时 · 全部 \(reference.total)    待我处理 \(reference.attention)    待同步 \(reference.sync)    已关闭 \(reference.closed)")
+                .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+        } else if !empty {
+            HStack {
+                Button("记下全部原单") {
+                    do { try peer.rememberRecovery(for:binding); baselineError = "" }
+                    catch { baselineError = error.localizedDescription }
+                }
+                Text("重绑前记下本机参照，仅在本次运行期间保留。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !baselineError.isEmpty { Text(baselineError).foregroundStyle(.orange) }
+        }
+    }
+
     var body: some View {
-        Button("核对恢复") { filter = .all; missingReplyOnly = false; showing = true }
+        Button("核对恢复") {
+            filter = .all
+            missingReplyOnly = false
+            comparing = false
+            confirmClear = false
+            baselineError = ""
+            showing = true
+        }
             .popover(isPresented:$showing) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
@@ -263,8 +334,12 @@ private struct RecoveryButton: View {
                                 Text("待发 \(report.pending) · 冲突 \(report.conflicts) · 两项重叠 \(report.alsoPending.count) 单")
                                     .font(.callout.monospacedDigit())
                             }
+                            let reference = peer.recoveryReference(for:binding)
+                            baselineControls(reference,empty:report.rows.isEmpty)
                             Divider()
-                            if report.rows.isEmpty {
+                            if comparing, let reference {
+                                RecoveryChanges(reference:reference,items:peer.inbox,alsoPending:report.alsoPending)
+                            } else if report.rows.isEmpty {
                                 Text("本机没有开发单，请核对设备和主题。")
                             } else {
                                 Picker("筛选原单",selection:$filter) {
