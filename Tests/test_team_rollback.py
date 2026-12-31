@@ -2,11 +2,13 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import history_snapshot as snapshot
 import team_rollback
@@ -105,6 +107,50 @@ class TeamRollbackTests(unittest.TestCase):
         print("\nPASS team rollback CLI · separate receipt, missing coordinator, pending member and duplicate",
               file=sys.stderr)
 
+    def test_cli_round_requires_same_three_scripts_across_checkouts(self):
+        source = Path(team_rollback.__file__).resolve().parent
+        scripts = ("team_rollback.py", "rollback_diff.py", "history_snapshot.py")
+        owner, member = self.root / "private-owner", self.root / "private-member"
+        for folder in (owner, member):
+            folder.mkdir()
+            for name in scripts:
+                shutil.copyfile(source / name, folder / name)
+
+        def run(folder, code, *args):
+            result = subprocess.run([sys.executable, "-E", "-s", "-B", folder / scripts[0], *args],
+                                    cwd=self.root, text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, code, result.stderr)
+            for value in ("private", str(self.root), TASK, self.before[1], self.after[1]):
+                self.assertNotIn(value, result.stdout + result.stderr)
+            if code == 2:
+                self.assertEqual(result.stdout, "")
+                self.assertIn("脚本", result.stderr)
+                self.assertNotIn(args[1], result.stderr)
+            return result.stdout.strip()
+
+        paths = (self.before[0], self.after[0], "--expect-sha256", self.before[1], self.after[1])
+
+        def collect():
+            session = run(owner, 0, "start", "3")
+            self.assertRegex(session, r"^rb2-3-[0-9a-f]{24}-[0-9a-f]{32}$")
+            records = [run(folder, 0, "record", session, str(role), *paths)
+                       for role, folder in enumerate((owner, member, member))]
+            self.assertIn("本轮已收 3/3", run(owner, 0, "check", session, *records))
+            return session, records
+
+        session, records = collect()
+        legacy = "rb1-3-" + "a" * 24
+        run(member, 2, "record", legacy, "1", *paths)
+        run(owner, 2, "check", legacy)
+        for name in scripts:
+            with self.subTest(script=name):
+                changed = member / name
+                changed.write_bytes((owner / name).read_bytes() + b"\n# private revision\n")
+                run(member, 2, "record", session, "1", *paths)
+                run(member, 2, "check", session, *records)
+                shutil.copyfile(changed, owner / name)
+                session, records = collect()
+
     def test_invalid_duplicate_and_foreign_receipts(self):
         session = self.invoke(0, "start", "3")
         other = self.invoke(0, "start", "3")
@@ -132,3 +178,25 @@ class TeamRollbackTests(unittest.TestCase):
         original = self.record(session, 1, pending=True)
         self.invoke(2, "check", session, original.replace(".review.", ".ok."))
         self.invoke(2, "check", session, original.replace(".1.", ".2."))
+
+    def test_round_checked_before_and_after_comparison(self):
+        session = self.invoke(0, "start", "3")
+        args = [self.before[0], self.after[0], "--expect-sha256", self.before[1], self.after[1]]
+        with patch("rollback_diff.compare") as compare:
+            for wrong in (session.replace("rb2-3-", "rb2-4-"), session[:-1], session + "a"):
+                self.invoke(2, "record", wrong, "1", *args)
+            with patch("rollback_diff.__file__", str(self.root / "private-tool.py")):
+                self.invoke(2, "record", session, "1", *args)
+            compare.assert_not_called()
+            compare.return_value = (False, ["private-diff"])
+            with patch.object(team_rollback, "round_code", side_effect=[session, "changed"]):
+                self.invoke(2, "record", session, "1", *args)
+            compare.assert_called_once()
+
+    def test_unreadable_script_stops_round_without_local_paths(self):
+        session = self.invoke(0, "start", "3")
+        with patch.object(Path, "read_bytes", side_effect=PermissionError("private-script")):
+            self.invoke(2, "start", "3")
+            self.invoke(2, "check", session)
+            self.invoke(2, "record", session, "1", self.before[0], self.after[0],
+                        "--expect-sha256", self.before[1], self.after[1])
