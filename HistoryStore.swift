@@ -4,11 +4,13 @@ import SQLite3
 final class HistoryStore {
     enum InvalidJob: LocalizedError {
         case record
+        case lifecycle(UUID)
         case review(UUID)
         case syncMarker
 
         var errorDescription: String? {
             switch self {
+            case .lifecycle(let id): return "开发单 \(id.uuidString.prefix(8)) 的状态、验收、关闭或取消请求记录异常。请保留原库，核对原设备的决定和备份。"
             case .syncMarker: return "同步记录缺少对应原单或编号异常。请保留原库，核对原设备和备份后再绑定。"
             case .record: return "开发单编号或记录格式异常。请保留原库，核对原设备和备份后再试。"
             case .review(let id): return "开发单 \(id.uuidString.prefix(8)) 的评审记录不一致。请保留原库，核对原设备的提交、回应和测试摘要。"
@@ -28,6 +30,13 @@ final class HistoryStore {
         """
 
     private func validate(_ job: DevJob) throws {
+        // Plans count closed assignments even when there was no PR review.
+        // Apply the same lifecycle rules on direct reads, writes and imports.
+        guard DevLifecycle.validReview(state:job.state.rawValue,accepted:job.accepted == true,
+                                       closed:job.closed == true),
+              job.cancelRequest.map(DevLifecycle.validText) ?? true else {
+            throw InvalidJob.lifecycle(job.id)
+        }
         guard job.validStoredReview else { throw InvalidJob.review(job.id) }
     }
 

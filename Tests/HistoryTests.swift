@@ -112,6 +112,7 @@ func testHistoryStore() throws {
     try db.put(event(a.id,"collision"),in:"collision",pending:false)
     try check((try? db.importConfirmed(from:source,into:"collision")) == nil,"拒绝同 ID 冲突")
     try check(db.jobs(in:"collision").isEmpty,"冲突回滚")
+    try testStoredLifecycleDecisions(dir.appendingPathComponent("decisions.sqlite"))
     let old = dir.appendingPathComponent("build25.sqlite")
     let parent = UUID().uuidString
     try check(sqlite3_open(old.path,&handle) == SQLITE_OK,"旧版父任务库")
@@ -209,6 +210,63 @@ private func testImportEvents(_ url: URL) throws {
     guard try db.jobs(in:target) == [ended], try db.get("task:result",in:target)?.text == "private-output",
           try db.unconfirmed("private-pending",in:target) == nil else { throw Problem("未正确隔离迁移事件") }
     print("PASS import events · malformed source, result references, pending isolation and transactional rollback")
+}
+
+private func testStoredLifecycleDecisions(_ url: URL) throws {
+    let db = try HistoryStore(url:url)
+    let plan = try DevPlan(title:"private-plan",topic:Topic("test","decisions"))
+    let scope = "private-scope"
+    let target = DevPlan.Target(member:1,topic:plan.topic,scope:scope,binding:UUID())
+    let job = try DevJob(request:["repository":"org/test","text":"private-order"])
+    let event = SharedEvent(id:UUID().uuidString,kind:"message",text:"private-event",parent:nil)
+    try db.createPlan(plan)
+    try db.addChild(job,to:plan,target:target)
+    try db.put(event,in:scope,pending:false)
+    var handle: OpaquePointer?
+    guard sqlite3_open(url.path,&handle) == SQLITE_OK else { throw Problem("无法打开决定测试库") }
+    defer { sqlite3_close(handle) }
+    func sql(_ statement: String) throws {
+        guard sqlite3_exec(handle,statement,nil,nil,nil) == SQLITE_OK else { throw Problem("构造异常决定失败") }
+    }
+    func rejected(_ operation: () throws -> Void) throws {
+        do { try operation() }
+        catch {
+            let note = error.localizedDescription
+            guard note.contains("保留原库"), note.contains(job.id.uuidString.prefix(8)),
+                  !note.contains(job.id.uuidString), !note.contains("private")
+            else { throw Problem("异常决定提示未定位原单或泄漏正文") }
+            return
+        }
+        throw Problem("错误放行异常决定")
+    }
+    try sql("CREATE TEMP TABLE saved AS SELECT j FROM development")
+    for (fields, migrates) in [
+        ("'$.closed',json('true')", false),
+        ("'$.state','completed','$.completion','private-done','$.closed',json('true')", false),
+        ("'$.state','blocked','$.reason','private-block','$.accepted',json('true')", true),
+        ("'$.state','rejected','$.cancelRequest','private' || char(10) || 'request'", true)
+    ] {
+        try sql("UPDATE development SET j=json_set((SELECT j FROM saved),\(fields))")
+        let reopened = try HistoryStore(url:url)
+        try rejected { _ = try reopened.jobs(in:scope) }
+        try rejected { _ = try reopened.children(of:plan) }
+        try rejected { _ = try reopened.setArchived(true,plan:plan) }
+        if migrates {
+            try rejected { try reopened.importConfirmed(from:scope,into:"other") }
+            guard try reopened.jobs(in:"other").isEmpty, try reopened.get(event.id,in:"other") == nil
+            else { throw Problem("异常决定迁移未回滚") }
+        }
+        guard try reopened.plans() == [plan], try reopened.get(event.id,in:scope) == event
+        else { throw Problem("异常决定改变了原分工或消息") }
+    }
+    try sql("UPDATE development SET j=(SELECT j FROM saved)")
+    guard try db.jobs(in:scope) == [job] else { throw Problem("原单恢复失败") }
+    let closed = try job.mirroring(job.received().changing("reject")).applying(.close)
+    try db.saveJob(closed,replacing:job,in:scope)
+    try db.importConfirmed(from:scope,into:"other")
+    guard try db.jobs(in:"other") == [closed], try db.setArchived(true,plan:plan).archived
+    else { throw Problem("正常关闭后无法迁移或归档") }
+    print("PASS stored lifecycle decisions · closure, acceptance, cancellation, rollback and recovery")
 }
 
 private func testPlanHistory(_ url: URL) throws {
