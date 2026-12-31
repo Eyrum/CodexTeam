@@ -107,6 +107,18 @@ extension InviteLoopback {
         precondition(denied == nil && !reserved && shared.remaining == 7)
         precondition(charges(a).map(\.action) == [.ask] && charges(c).isEmpty)
         try a.setProjectLimit(2,for:a.projectBudget!)
+        // Another connection flags a conflict without changing the stored job.
+        let writer = try HistoryStore(url:local)
+        try writer.recordInboundConflict(job.id,in:scope)
+        do {
+            _ = try await a.draftHelp(job:job,binding:binding) { _ in fatalError("draft despite conflict") }
+            throw Problem("同步冲突未阻止起草")
+        } catch let issue as Problem where issue.localizedDescription.contains("请先核对同步冲突") {}
+        guard try writer.inboundConflicts(in:scope) == [job.id],
+              try !a.usedHelpDraft(job:job,binding:binding) else { throw Problem("冲突标记或起草机会丢失") }
+        precondition(shared.remaining == 7 && a.remaining == 1 && charges(a).map(\.action) == [.ask])
+        try writer.reconcileInbound(job,replacing:job,in:scope)
+        print("PASS help draft conflict · preserves quota and one-time attempt")
         _ = try await a.draftHelp(job:job,binding:binding) { _ in "local" }
         precondition(a.remaining == 0 && a.projectBudget?.usage.used == 2 && shared.remaining == 6)
         try a.setProjectLimit(0,for:a.projectBudget!)
