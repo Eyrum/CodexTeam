@@ -896,6 +896,8 @@ python3 -B rollback_diff.py "$work/before" "$work/after" --expect-sha256 "$befor
 
 **回退前核对变化。** 在同一台 Mac 上退出应用后，分别用 `history_snapshot.py create` 将升级前和升级后的历史库保存到两个独立目录。先核实副本来源和时间顺序，再运行以下只读检查。
 
+即使显示「原单变化 0 单」，也请看有无「相对顺序变化」。工具按历史分区核对开发单，按全局列表核对父任务，按各自的父任务核对分工单。只比较两份备份中仍在同一列表的记录，行号重排、跨列表交错或单纯增删不会算作顺序变化。若原有记录次序改变，工具返回 1。多人回退核对时，对应角色的回执会标为待核对，顺序变化的详情留在原机。
+
 ```bash
 python3 -B rollback_diff.py "$work/before" "$work/after"
 ```
