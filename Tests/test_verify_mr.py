@@ -135,6 +135,98 @@ class TestCodeup(unittest.TestCase):
         self.assertEqual(result[1:], (4, 0))
         self.assertEqual(list(answers), [])
 
+    def test_required_ci_accepts_distinct_repeated_expectations(self):
+        self.ci["checkList"].append(dict(self.ci["checkList"][0], ciTestCheckType="CODE_SCAN"))
+        self.ci["commitStatuses"].append(dict(self.ci["commitStatuses"][0], id=18, projectId=42, context="lint"))
+        self.ci["itemCount"] = self.ci["checkStatInfo"]["successCount"] = 4
+        args = mr.arguments(self.argv + [
+            "--require-gate", "FLOW", "build", "--require-gate", "CODE_SCAN", "build",
+            "--require-status", "target", "unit", "--require-status", "source", "lint",
+            "--checks-in", "source", "--require-run", "User", "writer01", "unit-1",
+            "--require-run", "Bot", "writer02", "unit-1",
+        ])
+
+        def get(path, *, paged=False):
+            if not paged:
+                return self.responses[path]
+            self.assertIn("/42/checkRuns?", path)
+            # These checks are visible in the repository but not embedded in the MR.
+            return [run_item(1), run_item(2, name="unit-1", writer=dict(type="Bot", id="writer02"))], page_headers(1, 2)
+
+        self.assertEqual(mr.verify(args, get)[1:], (4, 2))
+
+    def test_green_ci_does_not_replace_required_gate_or_status(self):
+        self.assertEqual(mr.verify(self.args, self.responses.__getitem__)[1:], (2, 0))
+        for extra in [
+            ["--require-gate", "CODE_SCAN", "build", "--require-gate", "FLOW", "build"],
+            ["--require-gate", "FLOW", "Build"],
+            ["--require-status", "source", "unit"],
+            ["--require-status", "target", "Unit"],
+            ["--require-gate", "FLOW", "private-job"],
+        ]:
+            with self.subTest(extra=extra):
+                args = mr.arguments(self.argv + extra)
+                with self.assertRaises(mr.Unverified) as caught:
+                    mr.verify(args, self.responses.__getitem__)
+                self.assertNotIn("private-job", str(caught.exception))
+
+    def test_required_run_matches_writer_type_id_and_name_on_one_row(self):
+        rows = [run_item(1), run_item(2, writer=dict(type="Bot", id="private-writer"))]
+
+        def get(path, *, paged=False):
+            return (rows, page_headers(1, 2)) if paged else self.responses[path]
+
+        for kind, writer, name in [("Bot", "writer01", "unit-1"), ("User", "private-writer", "unit-1"),
+                                   ("Bot", "private-writer", "unit-1"), ("User", "writer01", "Unit-1")]:
+            with self.subTest(kind=kind, writer=writer, name=name):
+                args = mr.arguments(self.argv + ["--checks-in", "target", "--require-run", kind, writer, name,
+                                                 "--require-run", "Bot", "private-writer", "unit-2"])
+                with self.assertRaises(mr.Unverified) as caught:
+                    mr.verify(args, get)
+                self.assertNotIn("private-writer", str(caught.exception))
+
+    def test_required_run_rejects_ambiguous_green_reruns(self):
+        rows = [run_item(1), run_item(2, name="unit-1")]
+
+        def get(path, *, paged=False):
+            return (rows, page_headers(1, 2)) if paged else self.responses[path]
+
+        args = mr.arguments(self.argv + ["--checks-in", "source", "--require-run", "User", "writer01", "unit-1"])
+        with self.assertRaisesRegex(mr.Unverified, "未唯一匹配"):
+            mr.verify(args, get)
+
+    def test_required_gate_missing_on_second_green_read(self):
+        args = mr.arguments(self.argv + ["--require-gate", "FLOW", "build"])
+        replacement = dict(self.ci["checkList"][0], taskName="private-replacement")
+        replies = iter([self.ci, dict(self.ci, checkList=[replacement])])
+        with self.assertRaises(mr.Unverified) as caught:
+            mr.verify(args, lambda path: next(replies) if "/ciCheckList?" in path else self.responses[path])
+        self.assertEqual(list(replies), [])
+        self.assertNotIn("private-replacement", str(caught.exception))
+
+    def test_invalid_or_duplicate_requirements_rejected_privately_before_prompt(self):
+        source = ["--checks-in", "source"]
+        run = ["--require-run", "Bot", "private-writer", "private-job"]
+        cases = [
+            ["--require-gate", "flow", "private-job"], ["--require-gate", "FLOW", " "],
+            ["--require-status", "other", "private-job"], ["--require-status", "source", "private-job\n"],
+            run, source + ["--require-run", "bot", "private-writer", "job"],
+            source + ["--require-run", "Bot", "private/writer", "job"],
+            source + ["--require-run", "User", "private-writer", "job\tname"],
+            ["--require-gate", "CODE_SCAN", "private-job"] * 2,
+            ["--require-status", "source", "private-job", "--require-status", "target", "private-job"],
+            ["--require-status", "target", "private-job"] * 2, source + run * 2,
+        ]
+        with patch("verify_mr.getpass.getpass") as prompt, patch("verify_mr.read_json") as read:
+            for extra in cases:
+                with self.subTest(extra=extra), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(mr.main(self.argv + extra), 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertNotIn("private", err.getvalue())
+            prompt.assert_not_called()
+            read.assert_not_called()
+
     def test_ci_second_read_failure_stops_confirmation(self):
         replies = list(self.responses.values()) * 2
         replies[-1] = mr.Unverified("只读权限不足")
