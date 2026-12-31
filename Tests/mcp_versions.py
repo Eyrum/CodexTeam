@@ -5,11 +5,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import select
+import time
 import subprocess
 import tempfile
 
-from progress_interop import APP, expect
+from progress_interop import APP, expect, read_line
 
 
 @contextmanager
@@ -43,9 +43,7 @@ def client(binary, folder):
             request_id += 1
             request = dict(jsonrpc="2.0", id=request_id, method=method, params=params)
             tool.stdin.write((json.dumps(request) + "\n").encode())
-            if not select.select([tool.stdout], [], [], 15)[0]:
-                raise RuntimeError("MCP 回执超时")
-            response = json.loads(tool.stdout.readline())
+            response = json.loads(read_line(tool.stdout, time.monotonic() + 15, "MCP 回执"))
             assert response["id"] == request_id
             return response["result"]
 

@@ -14,15 +14,30 @@ from contextlib import contextmanager
 APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
 
 
+def read_line(stream, deadline, label):
+    # All callers use unbuffered pipes. Keep the next handshake line in
+    # the pipe for the next expect(), even when both arrived together.
+    fd = stream.fileno()
+    data = bytearray()
+    while len(data) < 16384:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise RuntimeError(f"{label}超时")
+        byte = os.read(fd, 1)
+        if not byte:
+            raise RuntimeError(f"{label}未完整返回")
+        data.extend(byte)
+        if byte == b"\n":
+            return bytes(data)
+    raise RuntimeError(f"{label}单行超过 16 KiB")
+
+
 def expect(proc, token):
     deadline = time.monotonic() + 12
-    while select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-        line = proc.stdout.readline().decode()
-        if not line:
-            break
+    while True:
+        line = read_line(proc.stdout, deadline, "回环等待 " + token).decode()
         if token in line:
             return line
-    raise RuntimeError("Loopback failed: " + token)
 
 
 def scenario(sender, receiver):
