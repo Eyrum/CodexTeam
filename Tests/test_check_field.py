@@ -23,6 +23,16 @@ class FieldChecklistTests(unittest.TestCase):
         failed = self.complete.replace("| 通过 | private-2 |", "| 失败 | ____ |", 1)
         self.assertEqual(check_field.audit(failed), ["物理设备 · 失败", "物理设备缺记录号"])
 
+    def test_requirements_stay_with_their_original_items(self):
+        for name, original in check_field.ITEMS.items():
+            with self.subTest(item=name):
+                for replacement in ("private-note", original.split("、")[0], check_field.ITEMS["升级"]
+                                    if name != "升级" else check_field.ITEMS["回退"]):
+                    sheet = self.complete.replace(original, replacement)
+                    self.assertEqual(check_field.audit(sheet), [name + " · 核对内容与模板不符"])
+                self.assertEqual(check_field.audit(self.complete.replace(original, "")), [name + "缺核对内容"])
+                self.assertEqual(check_field.audit(self.complete.replace(original, "  " + original + "  ")), [])
+
     def test_missing_duplicate_and_unknown(self):
         row = next(line for line in self.complete.splitlines() if "| 回退 |" in line)
         self.assertEqual(check_field.audit(self.complete.replace(row + "\n", "")), ["回退缺行"])
@@ -38,6 +48,7 @@ class FieldChecklistTests(unittest.TestCase):
             link = path.with_name("private-link")
             link.symlink_to(path)
             for data, code in [(self.complete.encode("utf-8-sig"), 0),
+                               (self.complete.replace("撤销后拒绝新请求", "private-note").encode(), 1),
                                (self.complete.replace("通过", "private-result").encode(), 1),
                                (self.complete.replace("private-2", "").encode(), 1),
                                (b"private-invalid", 2), (b"\xff", 2), (b"x" * (check_field.LIMIT + 1), 2)]:

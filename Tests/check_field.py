@@ -6,8 +6,20 @@ import stat
 import sys
 
 
-ITEMS = ("物理设备", "项目分工", "授权与撤销", "评审与交付", "GitHub PR", "Codeup MR",
-         "Codeup CI", "断线恢复", "成员退出", "升级", "回退")
+# Keep the offline checker standalone. Tests compare against the Swift template.
+ITEMS = {
+    "物理设备": "3–5 人及各自的 Mac、构建与包摘要、各端实际结果",
+    "项目分工": "真实任务、领取人、开发与测试结果、交接和关闭回执",
+    "授权与撤销": "各成员的项目范围、额度、撤销后拒绝新请求",
+    "评审与交付": "原单、差异、评审、修复后提交、验收及两端记录",
+    "GitHub PR": "任务、作者、来源与目标、提交、基准和可见 CI",
+    "Codeup MR": "本人权限、任务、作者、分支、源提交及目标基准",
+    "Codeup CI": "对应源版本、检查明细、重跑和验收前复核结果",
+    "断线恢复": "实际断网时间、重连前后计数、补发无重复、其他成员可继续",
+    "成员退出": "专用配对撤销、其他连接保留、替换设备隔离",
+    "升级": "独立备份、旧版到新版、钥匙串与原主题、待同步和评审",
+    "回退": "保留新版副本、旧版独立还原、原单与进度、重启接单关闭",
+}
 LIMIT = 256 * 1024
 HEADER = ["现场项目", "需核实的记录", "结论", "记录号"]
 
@@ -97,6 +109,8 @@ def audit(text, *, lan_roles=None, expected_build=None):
         requirement, result, reference = entries[0]
         if not requirement:
             issues.append(name + "缺核对内容")
+        elif requirement != ITEMS[name]:
+            issues.append(name + " · 核对内容与模板不符")
         if result != "通过":
             issues.append(name + " · " + (result if result in ("失败", "待验") else "结论无效"))
         if result in ("失败", "通过") and not filled(reference):
