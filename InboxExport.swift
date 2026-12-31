@@ -1,5 +1,4 @@
 import CryptoKit
-import Darwin
 import Foundation
 
 // Local join keys are never encoded directly, even in an MCP status reply.
@@ -105,14 +104,12 @@ struct MemberInboxPayload {
 
     func save(in folder: URL) throws -> MemberInboxExport {
         let output = result(in:folder)
-        let fd = open(output.file.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
-        guard fd >= 0 else { throw Problem("无法新建文件，请检查目录权限或选择其他文件夹") }
-        let handle = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
         do {
-            try handle.write(contentsOf:data)
-            try handle.close()
+            try PrivateExport.publishFile(data,to:output.file)
+        } catch PrivateExport.Failure.occupied {
+            throw Problem("清单已存在，请选择其他文件夹，原件已保留。")
         } catch {
-            throw Problem("写入未完成，请勿使用本次文件。请选择其他文件夹重新导出。")
+            throw Problem("未导出清单，请检查本机文件夹权限和可用空间后重试。")
         }
         return output
     }

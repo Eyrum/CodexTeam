@@ -207,6 +207,21 @@ func testDevInbox() throws {
     try fm.createDirectory(at:owner,withIntermediateDirectories:false)
     let target = owner.appendingPathComponent("batch")
     let data = Data(raw.utf8)
+    let single = owner.appendingPathComponent("单份 清单.json")
+    try PrivateExport.publishFile(data,to:single)
+    let attributes = try fm.attributesOfItem(atPath:single.path)
+    precondition(attributes[.posixPermissions] as? Int == 0o600)
+    do {
+        try PrivateExport.publishFile(Data("different".utf8),to:single)
+        preconditionFailure("替换了已有清单")
+    } catch PrivateExport.Failure.occupied {}
+    let unchanged = try Data(contentsOf:single)
+    let names = try fm.contentsOfDirectory(atPath:owner.path)
+    precondition(unchanged == data && names == [single.lastPathComponent])
+    try fm.removeItem(at:single)
+    precondition((try? PrivateExport.publishFile(Data(),to:single)) == nil)
+    precondition(!fm.fileExists(atPath:single.path))
+    print("PASS atomic single inbox · verified bytes, private mode, no replacement and failure cleanup")
     let docs = [("a.json",data),("b.json",data)]
     for invalid in [[docs[0],docs[0]], [docs[0],("../escape.json",data)], [docs[0],("bad\0.json",data)]] {
         precondition((try? PrivateExport.publish(invalid,to:target)) == nil)
