@@ -104,7 +104,7 @@ extension InviteLoopback {
         try await wait("four deliveries") { receipts.count == 4 }
         precondition(receipts == [0:true,1:true,2:false,3:true])
         let initial = try snapshot()
-        precondition(owners.allSatisfy { $0.removalImpact == .init(open:1,unsynced:0) })
+        precondition(owners.allSatisfy { $0.removalImpact == .init(open:1,unsynced:0,affected:1) })
         let ids = initial.children.map(\.id)
         precondition(Set(ids).count == 4 && initial.accepted == 0 && initial.stage(initial.children[2]) == .delivery)
         workers[2].setIntake(.development,enabled:true,version:workers[2].intakeVersion)
@@ -417,7 +417,7 @@ extension InviteLoopback {
         try check(snapshot().accepted == 0)
         try await settle(1)
         try act(owners[1],.close)
-        precondition(owners[1].removalImpact == .init(open:0,unsynced:1))
+        precondition(owners[1].removalImpact == .init(open:0,unsynced:1,affected:1))
         let pending = try owners[1].exportMemberInbox(targets[1],to:exports)
         try check(String(contentsOf:pending.file,encoding:.utf8).contains("\"sync\":\"pending\""))
         try act(owners[2],.close)
@@ -541,7 +541,7 @@ extension InviteLoopback {
         if mode == .observe { try runSnapshot("create",url,pendingCopy) }
         try await settle(1)
         let closed = try snapshot()
-        precondition(owners.allSatisfy { $0.removalImpact == .init(open:0,unsynced:0) })
+        precondition(owners.allSatisfy { $0.removalImpact == .init(open:0,unsynced:0,affected:0) })
         precondition(closed.total == 4 && closed.accepted == 2 && closed.children[2].job == source.job)
         let disputed = DevPlan.Progress(children:closed.children,conflicts:[source.id])
         guard disputed.accepted == 1 && disputed.stage(closed.children[4]) == .conflict else {

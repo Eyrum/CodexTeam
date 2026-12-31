@@ -52,6 +52,28 @@ extension InviteLoopback {
         try await a.hostTrusted("127.0.0.1")
         try await wait("sync listener") { !a.trustedAddress.isEmpty }
         try await paired()
+        // Queue more than two windows of decisions in one main-actor turn.
+        // With no tick, only an authenticated receipt can dispatch the next job.
+        let batch = try Topic("sync", "batch")
+        try a.bind(batch)
+        try b.bind(batch)
+        try await wait("batch binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+        b.setIntake(.development,enabled:true,version:b.intakeVersion)
+        let ids = (0..<9).map { _ in UUID() }
+        for id in ids {
+            _ = try await call(a,"dev_submit",id,["repository":repo,"text":"batch"],bound:batch)
+        }
+        for job in b.jobs { try b.decide(job,approve:true) }
+        precondition(Set(b.pendingSync.keys) == Set(ids))
+        try await wait("receipt-driven queue refill without timer") {
+            b.pendingSync.isEmpty && a.jobs.allSatisfy { $0.state == .approved }
+        }
+        let remainingBatch = try b.historyStore().pendingJobs(in:batch.scope(key:key))
+        precondition(remainingBatch.isEmpty && a.syncConflicts.isEmpty && b.syncConflicts.isEmpty)
+        precondition(a.jobs.count == ids.count && Set(a.jobs.map(\.id)) == Set(ids))
+        try a.bind(nil)
+        try b.bind(nil)
+        print("PASS sync refill · nine orders, four slots, no timer and durable acknowledgements")
         try a.bind(topic)
         try b.bind(topic)
         try await wait("sync topic binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
@@ -254,8 +276,8 @@ extension InviteLoopback {
         precondition(sent?.contains(rival.text) == false && sent?.contains(rival.id.uuidString) == false)
         print("PASS sync diagnostics · waiting, recovered, incoming, rejected and missing counterpart")
         // A conflict may also have a pending revision. Count its task only once.
-        precondition(a.removalImpact == .init(open:2,unsynced:1))
-        precondition(b.removalImpact == .init(open:3,unsynced:2))
+        precondition(a.removalImpact == .init(open:2,unsynced:1,affected:2))
+        precondition(b.removalImpact == .init(open:3,unsynced:2,affected:3))
         print("PASS trust removal: conflict and pending counts deduplicated")
         try a.bind(topic)
         try b.bind(topic)

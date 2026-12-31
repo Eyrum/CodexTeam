@@ -224,6 +224,7 @@ extension InviteLoopback {
         guard (try? owner.resendDecision(owner.jobs[0],to:firstTarget)) == nil else { throw Problem("允许重发未验收单") }
         try act(owner,.accept)
         guard let acceptance = owner.pendingSync[id] else { throw Problem("未生成验收回执版本") }
+        precondition(owner.removalConfirmation.impact == .init(open:1,unsynced:1,affected:1))
         try runSnapshot("create",ownerURL,early)
         try await settle()
         let accepted = owner.jobs[0]
@@ -233,6 +234,7 @@ extension InviteLoopback {
         try await settle()
         try act(owner,.close)
         try await settle()
+        precondition(owner.removalConfirmation.impact == .init(open:0,unsynced:0,affected:0))
         let closed = owner.jobs[0], result = worker.jobs[0]
         guard result.closed == true, result.accepted == true, try progress().accepted == 1 else {
             throw Problem("关闭决定未确认")
@@ -250,6 +252,9 @@ extension InviteLoopback {
               workerReport.sync == 1, workerReport.pending == 0, workerReport.conflicts == 1, workerReport.alsoPending.isEmpty
         else { throw Problem("旧副本恢复后待发与冲突重叠统计不符") }
         print("PASS recovery sync overlap · outgoing conflict counted once, inbound conflict separate")
+        precondition(owner.removalConfirmation.impact == .init(open:1,unsynced:1,affected:1))
+        precondition(worker.removalConfirmation.impact == .init(open:0,unsynced:1,affected:1))
+        print("PASS removal impact · open pending, settled, overlapping and closed conflict")
         let staleRound = UUID().uuidString
         var staleFile: String?
         if audit {

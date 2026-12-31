@@ -115,7 +115,12 @@ private actor DelayedTrustStore: DeviceKeyStore {
         b.tick()
         guard !b.online else { throw Problem("静默超过 45 秒仍在线") }
         try await wait("peer detects timeout") { !a.online }
+        b.tick()
+        guard b.status.contains("秒后重连") else { throw Problem("未到重试期限就开始连接") }
         advance(3600)
+        b.tick()
+        guard b.status == "正在验证对端…" else { throw Problem("睡眠期间已到期的重连仍在倒计时") }
+        print("PASS reconnect sleep · first tick after deadline starts handshake")
         try await wait("fresh handshake", seconds:12) {
             a.tick()
             b.tick()
@@ -323,6 +328,16 @@ private actor DelayedTrustStore: DeviceKeyStore {
         let other = try Topic("CodexTeam", "other")
         try a.host(address: "127.0.0.1", key: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }, port: 0)
         try await wait("listener") { !a.invitation.isEmpty }
+        // Reach the deadline before the queued network callbacks run.
+        let handshakeStart = ContinuousClock.now
+        b.testConnectionTime = handshakeStart
+        try b.join(a.invitation)
+        b.testConnectionTime = handshakeStart.advanced(by:.seconds(12))
+        try await wait("expired handshake") { b.status == "连接超时" }
+        precondition(!b.online && b.remoteInfo == nil && b.trustCode == nil && b.intake.isEmpty)
+        b.testConnectionTime = nil
+        try a.host(address:"127.0.0.1",key:SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) },port:0)
+        try await wait("fresh listener") { !a.invitation.isEmpty }
         try b.join(a.invitation)
         try await wait("hello") { a.invites.supported && b.invites.supported }
         precondition(a.supportsDevelopment && b.supportsDevelopment)
@@ -330,6 +345,7 @@ private actor DelayedTrustStore: DeviceKeyStore {
             precondition(node.remoteInfo == RuntimeInfo.local && !node.canRetry)
             precondition(node.remoteInfo?.label != "未知" && node.supportsProgress)
         }
+        print("PASS handshake deadline · expired callback rejected and fresh connection accepted")
         let firstCode = a.trustCode!
         precondition(firstCode == b.trustCode)
         a.confirmTrust(firstCode)
@@ -463,6 +479,30 @@ private actor DelayedTrustStore: DeviceKeyStore {
             try db.saveJob(job,in:topic.scope(key:l))
         }
         try await wait("import ready") { c.importTarget != nil && d.importTarget != nil }
+        let start = ContinuousClock.now
+        c.testImportTime = start
+        d.testImportTime = start
+        try c.confirmImport(oldInvite,for:c.importTarget!)
+        try await wait("consent before simulated sleep") { d.hasRemoteImport }
+        d.testImportTime = start.advanced(by:.seconds(119))
+        d.tick()
+        precondition(d.hasRemoteImport)
+        c.testImportTime = start.advanced(by:.seconds(120))
+        d.testImportTime = c.testImportTime
+        c.tick()
+        precondition(c.importNote.contains("超时"))
+        // No timer tick on d: the confirmation action itself must reject the old proof.
+        try d.confirmImport(oldInvite,for:d.importTarget!)
+        try await wait("new confirmation after expiry") { c.hasRemoteImport }
+        precondition(!d.hasRemoteImport && d.importNote.contains("等待对端"))
+        precondition([c,d].allSatisfy { !$0.history.contains { $0.contains(note.text) } })
+        for node in [c,d] {
+            node.testImportTime = start.advanced(by:.seconds(240))
+            node.tick()
+            precondition(!node.hasRemoteImport && node.importNote.contains("超时"))
+            node.testImportTime = nil
+        }
+        print("PASS import timeout · continuous deadline, expired remote proof and fresh consent")
         let originalC = c.importTarget!, originalD = d.importTarget!
         try c.confirmImport(oldInvite,for:originalC)
         try await wait("pending import before rebind") { d.hasRemoteImport }

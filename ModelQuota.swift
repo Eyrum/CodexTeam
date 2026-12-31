@@ -30,6 +30,10 @@ import Foundation
         // request IDs, prompts, replies or credentials in the usage detail.
         var charges: [Charge] = []
         var used: Int { charges.count }
+
+        func recentCharges(topic: String?) -> [Charge] {
+            charges.reversed().filter { topic == nil || $0.topic == topic }
+        }
     }
 
     @Published private(set) var remaining: Int

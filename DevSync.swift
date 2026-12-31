@@ -60,6 +60,19 @@ struct DevSync {
         return result
     }
 
+    enum Stage: Equatable {
+        case queued
+        case active(timeoutSeconds: Int)
+    }
+
+    func stage(taskID: UUID, revision: UUID) -> Stage? {
+        guard latest[taskID] == revision else { return nil }
+        if let flight = flights.first(where: { $0.attempt.taskID == taskID }) {
+            return .active(timeoutSeconds: Int(flight.timeout))
+        }
+        return waiting.contains { $0.taskID == taskID } ? .queued : nil
+    }
+
     func matches(_ attempt: Attempt) -> Bool {
         flights.contains { $0.attempt == attempt }
     }

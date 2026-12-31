@@ -99,16 +99,53 @@ struct IntakeControls: View {
     }
 }
 
+private struct ProjectCharges: View {
+    let usage: ModelQuota.Usage
+    let topic: String
+    @State private var currentOnly = false
+
+    var body: some View {
+        let visible = usage.recentCharges(topic:currentOnly ? topic : nil)
+        DisclosureGroup("本次启动 · 此成员在本项目已用 \(usage.used) 次") {
+            HStack {
+                Toggle("仅看当前主题的扣减",isOn:$currentOnly)
+                Spacer()
+                Text("\(visible.count) / \(usage.used) 次").monospacedDigit()
+            }
+            if visible.isEmpty {
+                Text("当前主题未扣减次数。").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:6) {
+                        ForEach(visible) { charge in
+                            HStack(alignment:.firstTextBaseline) {
+                                Text(charge.date.formatted(date:.omitted,time:.standard))
+                                    .monospacedDigit().foregroundStyle(.secondary)
+                                Text(verbatim:"\(charge.action.rawValue) · \(charge.topic)")
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:min(120,CGFloat(visible.count) * 32))
+            }
+            Text("每条扣 1 次，启动后失败也计入。仅本机可见。")
+                .font(.caption).foregroundStyle(.secondary)
+        }.font(.callout)
+    }
+}
+
 struct IntakeHistoryButton: View {
     @ObservedObject var peer: Peer
     let binding: UUID
     @State private var showing = false
     @State private var filter = IntakeHistory.Filter.all
+    @State private var closeReason: IntakeHistory.Reason?
     @State private var currentOnly = false
 
     var body: some View {
         Button("授权记录") {
             filter = .all
+            closeReason = nil
             currentOnly = false
             showing = true
         }
@@ -121,22 +158,7 @@ struct IntakeHistoryButton: View {
                             Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
                         }
                         if let usage = peer.projectBudget?.usage, !usage.charges.isEmpty {
-                            DisclosureGroup("本次启动 · 此成员在本项目已用 \(usage.used) 次") {
-                                ScrollView {
-                                    VStack(alignment:.leading,spacing:6) {
-                                        ForEach(usage.charges.reversed()) { charge in
-                                            HStack(alignment:.firstTextBaseline) {
-                                                Text(charge.date.formatted(date:.omitted,time:.standard))
-                                                    .monospacedDigit().foregroundStyle(.secondary)
-                                                Text(verbatim:"\(charge.action.rawValue) · \(charge.topic)")
-                                                    .textSelection(.enabled)
-                                            }
-                                        }
-                                    }.frame(maxWidth:.infinity,alignment:.leading)
-                                }.frame(height:min(120,CGFloat(usage.used) * 32))
-                                Text("每条扣 1 次，启动后失败也计入。仅本机可见。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.font(.callout)
+                            ProjectCharges(usage:usage,topic:topic.conversationId)
                         }
                         if peer.member == 1 {
                             let version = peer.intakeVersion
@@ -158,7 +180,8 @@ struct IntakeHistoryButton: View {
                             Text("当前保留的记录中没有此设备在本项目的授权变更。").foregroundStyle(.secondary)
                         } else {
                             let visible = entries.filter {
-                                filter.matches($0.change,topic:currentOnly ? topic.conversationId : nil)
+                                filter.matches($0.change,topic:currentOnly ? topic.conversationId : nil,
+                                               closedBy:filter == .limits ? nil : closeReason)
                             }
                             if peer.member == 1 {
                                 Picker("变更类型",selection:$filter) {
@@ -168,8 +191,16 @@ struct IntakeHistoryButton: View {
                                     }
                                     Text("项目上限").tag(IntakeHistory.Filter.limits)
                                 }.labelsHidden().pickerStyle(.segmented)
+                                if filter != .limits {
+                                    Picker("关闭原因",selection:$closeReason) {
+                                        Text("不限").tag(nil as IntakeHistory.Reason?)
+                                        ForEach(IntakeHistory.Reason.allCases,id:\.self) { reason in
+                                            Text(reason.rawValue).tag(Optional(reason))
+                                        }
+                                    }.pickerStyle(.menu)
+                                }
                                 HStack {
-                                    Toggle("仅当前主题（含项目级调整）",isOn:$currentOnly)
+                                    Toggle(filter == .all && closeReason == nil ? "仅当前主题（含项目级调整）" : "仅当前主题",isOn:$currentOnly)
                                         .disabled(filter == .limits)
                                     Spacer()
                                     Text("\(visible.count) / \(entries.count) 条").monospacedDigit()
@@ -1131,7 +1162,8 @@ private struct DeviceTrustPanel: View {
         let scope: String
         if let impact = snapshot.impact, let topic = snapshot.topic {
             let events = snapshot.unconfirmedCount.map { "未确认共享事件 \($0) 条。" } ?? "无法核对未确认共享事件。"
-            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。"
+            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.affected) 张单需核对。"
+                + "未关闭 \(impact.open) 张，待同步或有冲突 \(impact.unsynced) 张，重叠只计一次。"
                 + events + "其他主题未检查。"
         } else {
             scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单、待同步记录和未确认共享事件。"

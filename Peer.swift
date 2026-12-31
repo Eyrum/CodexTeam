@@ -153,9 +153,22 @@ struct RuntimeInfo: Encodable, Equatable {
             throw Problem("Codeup 开发单需要双方支持 codeupMRV1 并绑定同一可信主题")
         }
     }
+    // Report the first unmet prerequisite, not every dependent feature.
+    // Ordinary jobs can still use the legacy flow without trusted replay.
+    private func missingCapability(for job: DevJob, replay: Bool = false) -> String? {
+        if replay && !supportsSync { return "可信开发单补发（devSyncV1）" }
+        if (job.requiresLifecycle || (replay && !job.incoming)) && !supportsLifecycle {
+            return "开发单生命周期（devLifecycleV1）"
+        }
+        if job.isCodeup && !supportsCodeup { return "Codeup MR（codeupMRV1）" }
+        if job.requiresClarification && !supportsClarification { return "原单澄清（devClarificationV1）" }
+        if job.requiresHelp && !supportsHelp { return "原单求助（devHelpV1）" }
+        if job.requiresPRReview && !supportsPRReview { return "交付评审（devPRReviewV1）" }
+        return nil
+    }
+
     func supports(_ job: DevJob) -> Bool {
-        (!job.isCodeup || supportsCodeup) && (!job.requiresLifecycle || supportsLifecycle) && (!job.requiresClarification || supportsClarification)
-            && (!job.requiresHelp || supportsHelp) && (!job.requiresPRReview || supportsPRReview)
+        missingCapability(for:job) == nil
     }
     @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
@@ -181,13 +194,20 @@ struct RuntimeInfo: Encodable, Equatable {
         }
         if rejectedSync.contains(id) {
             notes.append("发送冲突：对端未接受本机版本。请先确认对端有对应原单，再核对状态。")
-        } else if pendingSync[id] != nil {
-            if !supportsSync || !supports(job) || (!job.incoming && !supportsLifecycle) {
-                notes.append("本机有待发记录，当前连接不支持此单的补发。请核对可信连接和双方版本。")
+        } else if let revision = pendingSync[id] {
+            if let missing = missingCapability(for:job,replay:true) {
+                notes.append("本机有待发记录，双方未协商\(missing)。请核对可信连接和双方版本后重连。")
             } else if remoteBinding == nil {
                 notes.append("本机有待发记录，正在等待对端绑定同一主题。")
             } else {
-                notes.append("本机版本待对端确认。")
+                switch syncQueue.stage(taskID:id, revision:revision) {
+                case .queued:
+                    notes.append("本机版本排队等待补发，暂未占用同步名额。")
+                case .active(let seconds):
+                    notes.append("本机版本同步中，本轮等待回执最多 \(seconds) 秒，超时后自动重新排队。")
+                case nil:
+                    notes.append("本机版本待对端确认。")
+                }
             }
         }
         if replaying.contains(id) && !inboundConflicts.contains(id) && !rejectedSync.contains(id) {
@@ -256,6 +276,12 @@ struct RuntimeInfo: Encodable, Equatable {
     private let discoveryFailure = "局域网发现已停止，请在设备信任中重新查找"
     private var candidateEndpoint: NWEndpoint?
     private var reconnect = Reconnect()
+    // All retry events use the heartbeat clock, including time spent asleep.
+    private let reconnectOrigin = ContinuousClock.now
+    private var reconnectTime: Double {
+        let elapsed = reconnectOrigin.duration(to:connectionTime).components
+        return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+    }
     private var uptime: Double { ProcessInfo.processInfo.systemUptime }
     var canRetry: Bool {
         trustedMode && remoteInfo?.capabilities.contains("trustedRetryV1") == true
@@ -296,7 +322,24 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var importNote = ""
     private var localImport: (scope: String, expected: String)?
     private var remoteImport: String?
-    private var importUntil = 0.0
+    // The two-minute consent window includes time spent asleep.
+    private var importUntil: ContinuousClock.Instant?
+#if LOOPBACK_TEST
+    var testImportTime: ContinuousClock.Instant?
+#endif
+    private var importNow: ContinuousClock.Instant {
+#if LOOPBACK_TEST
+        if let testImportTime { return testImportTime }
+#endif
+        return .now
+    }
+
+    private func expireImportIfNeeded() {
+        if let importUntil, importNow >= importUntil {
+            clearImport("迁移确认已超时，请双方重新确认。")
+        }
+    }
+
     var hasRemoteImport: Bool { remoteImport != nil }
     struct ImportTarget: Equatable, Identifiable {
         let id: UUID
@@ -448,7 +491,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private func clearImport(_ note: String = "") {
         localImport = nil
         remoteImport = nil
-        importUntil = 0
+        importUntil = nil
         importNote = note
     }
 
@@ -470,9 +513,9 @@ struct RuntimeInfo: Encodable, Equatable {
             let context = Data("CodexTeam/import/1/\(scope)/\(host)".utf8) + sessionSalt
             return Data(HMAC<SHA256>.authenticationCode(for: context, using: SymmetricKey(data: key))).base64EncodedString()
         }
-        if uptime >= importUntil { clearImport() }
+        expireImportIfNeeded()
         localImport = (old, proof(host: listener == nil))
-        importUntil = uptime + 120
+        importUntil = importNow.advanced(by:.seconds(120))
         importNote = "已确认本机迁移，等待对端确认原邀请。"
         send(Packet(id: UUID(), kind: "history_import", text: proof(host: listener != nil), topic: topic, syncBinding:target.remote))
         finishImport()
@@ -537,7 +580,7 @@ struct RuntimeInfo: Encodable, Equatable {
             replaying = Set(pending.keys)
             pendingSync = pending
             if supportsSync {
-                for item in loadedJobs.reversed() where supports(item) && (item.incoming || supportsLifecycle) {
+                for item in loadedJobs.reversed() where missingCapability(for:item,replay:true) == nil {
                     if let revision = pending[item.id] { syncQueue.enqueue(taskID:item.id, revision:revision) }
                 }
             }
@@ -646,12 +689,14 @@ struct RuntimeInfo: Encodable, Equatable {
     struct RemovalImpact: Equatable {
         let open: Int
         let unsynced: Int
+        let affected: Int
     }
 
     var removalImpact: RemovalImpact? {
         guard online, trustedMode, topic != nil, scope != nil else { return nil }
-        return RemovalImpact(open:jobs.filter { $0.closed != true }.count,
-                             unsynced:Set(pendingSync.keys).union(syncConflicts).count)
+        let open = Set(jobs.lazy.filter { $0.closed != true }.map(\.id))
+        let unsynced = Set(pendingSync.keys).union(syncConflicts)
+        return RemovalImpact(open:open.count,unsynced:unsynced.count,affected:open.union(unsynced).count)
     }
 
     struct RemovalConfirmation: Equatable {
@@ -756,7 +801,7 @@ struct RuntimeInfo: Encodable, Equatable {
         guard trustedMode, listener == nil else { return }
         candidateEndpoint = endpoint
         guard link == nil, reconnect.state == .idle, let endpoint,
-              reconnect.handle(.start, now: uptime).connect != nil else { return }
+              reconnect.handle(.start, now: reconnectTime).connect != nil else { return }
         connect(NWConnection(to: endpoint, using: .tcp), host: false)
     }
 
@@ -799,7 +844,7 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func connectionLost(_ message: String, authenticationFailed: Bool = false) {
-        let now = uptime
+        let now = reconnectTime
         var retryAt: Double?
         if reconnect.state == .online || reconnect.state == .connecting {
             let event: Reconnect.Event = authenticationFailed
@@ -926,14 +971,29 @@ struct RuntimeInfo: Encodable, Equatable {
         connect(NWConnection(host: .ipv4(ip), port: port, using: .tcp), host: false)
     }
 
+    private var handshakeDeadline = ContinuousClock.now
+
+    // A network callback can reach the main actor before the timeout task
+    // after wake. Only the current connection may finish its handshake.
+    private func acceptsCallback(_ c: NWConnection) -> Bool {
+        guard link === c else { return false }
+        guard online || connectionTime < handshakeDeadline else {
+            connectionLost("连接超时")
+            return false
+        }
+        return true
+    }
+
     private func connect(_ c: NWConnection, host: Bool) {
+        let deadline = connectionTime.advanced(by:.seconds(12))
+        handshakeDeadline = deadline
         status = "正在验证对端…"
         link = c
         tx = 0
         rx = 0
         c.stateUpdateHandler = { [weak self, weak c] state in
             DispatchQueue.main.async { [weak self, weak c] in
-                guard let self, let c, self.link === c else { return }
+                guard let self, let c, self.acceptsCallback(c) else { return }
                 switch state {
                 case .ready where self.sender == nil: self.handshake(c, host: host)
                 case .waiting where self.online && self.canRetry: self.connectionLost("网络连接中断")
@@ -943,15 +1003,17 @@ struct RuntimeInfo: Encodable, Equatable {
             }
         }
         c.start(queue: .main)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak c] in
-            if let self, let c, self.link === c, !self.online { self.connectionLost("连接超时") }
+        Task { [weak self, weak c] in
+            try await Task.sleep(until:deadline,clock:.continuous)
+            guard let self, let c, self.link === c, !self.online else { return }
+            self.connectionLost("连接超时")
         }
     }
 
     private func read(_ c: NWConnection, size: Int, then: @escaping @MainActor (Data) throws -> Void) {
         c.receive(minimumIncompleteLength: size, maximumLength: size) { [weak self, weak c] data, _, _, _ in
             DispatchQueue.main.async { [weak self, weak c] in
-                guard let self, let c, self.link === c else { return }
+                guard let self, let c, self.acceptsCallback(c) else { return }
                 guard let data, data.count == size else { self.connectionLost("连接已关闭"); return }
                 do { try then(data) }
                 catch { self.connectionLost("配对失败或消息校验失败", authenticationFailed: true) }
@@ -1043,7 +1105,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     if !self.trustedMode { self.sessionSalt = Data() }
                     self.remoteInfo = info
                     if self.listener == nil && self.canRetry {
-                        let now = self.uptime
+                        let now = self.reconnectTime
                         if self.reconnect.state == .idle {
                             self.retryTarget = c.endpoint
                             _ = self.reconnect.handle(.start, now: now)
@@ -1085,13 +1147,13 @@ struct RuntimeInfo: Encodable, Equatable {
     }
 
     func tick() {
-        if importUntil > 0 && uptime >= importUntil { clearImport("迁移确认已超时，请双方重新确认。") }
+        expireImportIfNeeded()
         if discoveryStopped, link == nil, retryTarget == nil {
             if status != discoveryFailure { status = discoveryFailure }
             return
         }
         if trustedMode, link == nil, listener == nil, reconnect.state == .backoff {
-            let now = uptime
+            let now = reconnectTime
             let target = candidateEndpoint ?? retryTarget
             if let target, reconnect.handle(.timer(reconnect.attempt), now:now).connect != nil {
                 connect(NWConnection(to:target,using:.tcp),host:false)
@@ -1213,10 +1275,10 @@ struct RuntimeInfo: Encodable, Equatable {
             // Older legacyImportV1 senders omit the destination binding.
             guard importTarget != nil, msg.topic == topic, msg.text.utf8.count == 44,
                   msg.syncBinding == nil || msg.syncBinding == bindingID else { return }
-            if uptime >= importUntil { clearImport() }
+            expireImportIfNeeded()
             remoteImport = msg.text
             if localImport == nil {
-                importUntil = uptime + 120
+                importUntil = importNow.advanced(by:.seconds(120))
                 importNote = "对端请求迁移旧历史，请核对原邀请后决定。"
             }
             finishImport()
@@ -1345,10 +1407,13 @@ extension Peer {
 
     private func flushSync() {
         guard online, supportsSync, let topic, let remoteBinding else { return }
-        for attempt in syncQueue.poll(now:uptime) {
+        let attempts = syncQueue.poll(now:uptime)
+        // A retry can change the displayed stage without changing pendingSync.
+        if !attempts.isEmpty { objectWillChange.send() }
+        for attempt in attempts {
             guard pendingSync[attempt.taskID] == attempt.revision,
                   let item = try? job(attempt.taskID),
-                  supports(item), item.incoming || supportsLifecycle,
+                  missingCapability(for:item,replay:true) == nil,
                   let payload = try? (item.incoming ? item.executionOnly : item.reviewPacket()).json() else { continue }
             send(Packet(id:attempt.id, kind:item.incoming ? "dev_sync" : "dev_review", text:payload, topic:topic,
                         syncBinding:remoteBinding, syncRevision:attempt.revision,
@@ -1413,7 +1478,9 @@ extension Peer {
                 pendingSync.removeValue(forKey:id)
                 rejectedSync.remove(id)
             }
-            _ = syncQueue.acknowledge(attempt)
+            // Refill the freed slot immediately. Stale replies and failed durable
+            // acknowledgements must not advance the queue.
+            if syncQueue.acknowledge(attempt) { flushSync() }
         default: break
         }
     }
