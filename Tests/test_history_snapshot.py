@@ -18,8 +18,17 @@ import unicodedata
 import history_snapshot as snapshot
 
 
+PLAN = "CCCCCCCC-1234-4321-8000-000000000003"
+OTHER_PLAN = "DDDDDDDD-1234-4321-8000-000000000004"
 TASK = "AAAAAAAA-1234-4321-8000-000000000001"
 REVISION = "BBBBBBBB-1234-4321-8000-000000000002"
+
+
+def plan_record(identifier=PLAN, **changes):
+    record = dict(id=identifier, title="private-plan",
+                  topic=dict(projectId="private-project", conversationId="inbox-72"))
+    record.update(changes)
+    return json.dumps(record)
 
 
 class HistorySnapshotTests(unittest.TestCase):
@@ -1023,13 +1032,63 @@ class HistorySnapshotTests(unittest.TestCase):
                     snapshot.backup(self.source, path)
                 self.assertFalse((path / snapshot.DATABASE).exists())
 
+    def test_plan_records_survive_archive_and_reopen(self):
+        # Old plans predate both archive fields. Reopening removes only the timestamp.
+        for index, fields in enumerate(({}, dict(archivedAt=123.5, revision=REVISION), dict(revision=REVISION))):
+            with self.subTest(fields=fields):
+                raw = plan_record(title="工" * 60, **fields)
+                self.db.execute("DELETE FROM dev_plan")
+                self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (PLAN, raw))
+                self.db.commit()
+                copy, target = self.root / f"copy-{index}", self.root / f"target-{index}"
+                saved = snapshot.backup(self.source, copy)
+                self.assertEqual(snapshot.restore(copy, target), saved)
+                with closing(sqlite3.connect(target / snapshot.DATABASE)) as db:
+                    self.assertEqual(db.execute("SELECT id,j FROM dev_plan").fetchall(), [(PLAN, raw)])
+
+    def test_invalid_plan_contents_stop_backup(self):
+        for index, raw in enumerate((
+                "private-invalid", plan_record().encode(), plan_record(title="\ud800"),
+                plan_record(OTHER_PLAN), plan_record(title=" \n"), plan_record(title="工" * 60 + "x"),
+                plan_record(title="private-\nplan"), plan_record(topic=dict(projectId="private-project")),
+                plan_record(topic=dict(projectId="private/project", conversationId="topic")),
+                plan_record(topic=dict(projectId="private-project", conversationId="x" * 65)),
+                plan_record(archivedAt=1), plan_record(archivedAt=True, revision=REVISION),
+                plan_record(archivedAt="private-stamp", revision=REVISION),
+                plan_record(archivedAt=1, revision=REVISION).replace('"archivedAt": 1', '"archivedAt": 1e999'),
+                plan_record(revision="private-revision"), '{"title":"private-other",' + plan_record()[1:])):
+            with self.subTest(index=index):
+                self.db.execute("DELETE FROM dev_plan")
+                self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (PLAN, raw))
+                self.db.commit()
+                target = self.root / f"bad-{index}"
+                with self.assertRaisesRegex(ValueError, "父任务") as error:
+                    snapshot.backup(self.source, target)
+                self.assertNotIn("private", str(error.exception))
+                self.assertFalse(target.exists())
+        self.db.execute("UPDATE dev_plan SET id=?,j=?", (PLAN.lower(), plan_record(PLAN.lower())))
+        with self.assertRaisesRegex(ValueError, "父任务"):
+            snapshot.check_plans(self.db)
+
+    def test_duplicate_plan_topic_blocks_restore_even_with_matching_digest(self):
+        raw = plan_record().replace('"projectId":', '"projectId": "private-other", "projectId":')
+        self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (PLAN, raw))
+        self.db.commit()
+        # Simulate an older verifier that checked the plan ID but not nested keys.
+        with patch.object(snapshot, "check_plans"):
+            saved = snapshot.backup(self.source, self.copy)
+        with self.assertRaisesRegex(ValueError, "父任务") as error:
+            snapshot.restore(self.copy, self.destination, expected_sha256=saved["sha256"])
+        self.assertNotIn("private", str(error.exception))
+        self.assertFalse(self.destination.exists())
+
     def add_handoff(self):
-        for plan in ("work", "other"):
-            self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (plan, json.dumps(dict(id=plan))))
+        for plan in (PLAN, OTHER_PLAN):
+            self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (plan, plan_record(plan)))
         for member, scope, task, state in ((1, "one", "old", "rejected"), (2, "two", "new", "completed")):
             job = dict(taskId=task, incoming=False, closed=True, state=state, accepted=state == "completed")
             self.db.execute("INSERT INTO development VALUES(?,?,?)", (scope, task, json.dumps(job)))
-            self.db.execute("INSERT INTO dev_child VALUES('work',?,?,?)", (member, scope, task))
+            self.db.execute("INSERT INTO dev_child VALUES(?,?,?,?)", (PLAN, member, scope, task))
         self.db.execute("INSERT INTO dev_handoff VALUES('old','new')")
         self.db.commit()
 
@@ -1038,8 +1097,8 @@ class HistorySnapshotTests(unittest.TestCase):
         counts = snapshot.backup(self.source, self.copy)["counts"]
         self.assertEqual((counts["dev_plan"], counts["dev_child"], counts["dev_handoff"]), (2, 2, 1))
         for sql, reason in (
-                ("DELETE FROM dev_plan WHERE id='work'", "分工"),
-                ("UPDATE dev_plan SET j='{}' WHERE id='work'", "父任务"),
+                (f"DELETE FROM dev_plan WHERE id='{PLAN}'", "分工"),
+                (f"UPDATE dev_plan SET j='{{}}' WHERE id='{PLAN}'", "父任务"),
                 ("DELETE FROM development WHERE i='old'", "分工"),
                 ("UPDATE development SET j='{}' WHERE i='old'", "分工"),
                 ("INSERT INTO dev_plan SELECT * FROM dev_plan", "父任务"),
@@ -1050,7 +1109,7 @@ class HistorySnapshotTests(unittest.TestCase):
                 ("UPDATE dev_child SET member=2 WHERE i='old'", "原成员"),
                 ("DELETE FROM dev_child WHERE i='old'", "交接"),
                 ("DELETE FROM dev_child WHERE i='new'", "交接"),
-                ("UPDATE dev_child SET parent='other' WHERE i='new'", "交接"),
+                (f"UPDATE dev_child SET parent='{OTHER_PLAN}' WHERE i='new'", "交接"),
                 ("INSERT INTO dev_handoff VALUES('new','old')", "交接"),
                 ("UPDATE development SET j=json_remove(j,'$.closed') WHERE i='old'", "交接"),
                 ("UPDATE development SET j=json_set(j,'$.state','completed') WHERE i='old'", "交接")):
@@ -1066,7 +1125,7 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.execute("UPDATE development SET j=json_set(j,'$.state','blocked','$.accepted',json('false')) WHERE i='new'")
         job = json.dumps(dict(taskId="last", incoming=False, state="pending"))
         self.db.execute("INSERT INTO development VALUES('three','last',?)", (job,))
-        self.db.execute("INSERT INTO dev_child VALUES('work',3,'three','last')")
+        self.db.execute("INSERT INTO dev_child VALUES(?,3,'three','last')", (PLAN,))
         self.db.execute("INSERT INTO dev_handoff VALUES('new','last')")
         self.db.commit()
         snapshot.backup(self.source, self.copy)

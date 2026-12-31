@@ -19,14 +19,31 @@ struct DevPlan: Codable, Equatable, Identifiable {
         return updated
     }
 
+    private static func validTitle(_ title: String) -> Bool {
+        title.utf8.count <= 180 && DevLifecycle.validText(title)
+    }
+
     init(title: String, topic: Topic) throws {
         let title = title.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard DevLifecycle.validText(title), title.utf8.count <= 180 else {
+        guard Self.validTitle(title) else {
             throw Problem("父任务名称须为 1–180 字节的单行文字")
         }
         self.id = UUID()
         self.title = title
         self.topic = topic
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy:CodingKeys.self)
+        id = try fields.decode(UUID.self, forKey:.id)
+        title = try fields.decode(String.self, forKey:.title)
+        topic = try fields.decode(Topic.self, forKey:.topic)
+        archivedAt = try fields.decodeIfPresent(Date.self, forKey:.archivedAt)
+        revision = try fields.decodeIfPresent(UUID.self, forKey:.revision)
+        // Build 25 omits both fields. Unarchiving removes only the date.
+        guard Self.validTitle(title), try Topic(topic.projectId, topic.conversationId) == topic,
+              archivedAt == nil || (revision != nil && archivedAt?.timeIntervalSinceReferenceDate.isFinite == true)
+        else { throw Problem("父任务名称、主题或归档记录异常") }
     }
 
     struct List {

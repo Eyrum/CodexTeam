@@ -116,7 +116,7 @@ def main():
              "PASS pending receipt search", "PASS batch invalid positions", "PASS reply member diagnostics",
              "PASS pair checkpoint diagnostics", "PASS team receipt diagnostics", "PASS plan list reload",
              "PASS archive restore guard", "PASS archive member groups", "PASS wake unfinished merge",
-             "PASS wake submodule"]
+             "PASS wake submodule", "PASS plan record validation"]
     restore = ["PASS U+E0101 · current · UTF-8 preserved", "PASS delayed trust load", "PASS discovery restart",
                "PASS import consent", "PASS receipt list", "PASS removal events", "PASS wake confirmation",
                "PASS intake audit", "PASS intake history", "PASS quota menu revision", "PASS quota detail",
