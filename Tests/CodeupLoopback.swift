@@ -137,8 +137,15 @@ extension InviteLoopback {
         try await call(b,"dev_report",report,ok:false)
         a.tick(); b.tick()
         precondition(b.pendingSync[id] != nil && a.jobs.first?.state == .claimed && !a.supports(a.jobs[0]))
+        guard let hint = b.syncDiagnosis(for:b.jobs[0]), hint.contains("Codeup MR（codeupMRV1）"),
+              !hint.contains(id.uuidString), !hint.contains(repository), !hint.contains(sha),
+              a.syncDiagnosis(for:a.jobs[0]) == nil, b.supports(github) else {
+            throw Problem("补发能力提示遗漏、泄露原单或影响普通单")
+        }
         try await connect()
         try await settle()
+        precondition(b.syncDiagnosis(for:b.jobs[0]) == nil)
+        print("PASS sync capability hint · missing Codeup, local only, cleared after replay")
         try await call(a,"dev_status",fields)
         precondition(a.jobs == [mirrored] && b.jobs == [result])
         let binding = a.lifecycleBinding!
