@@ -387,3 +387,5 @@ class CompareInboxTests(unittest.TestCase):
         files[1].write_bytes(b'{"private":"text"}')
         with self.assertRaisesRegex(ValueError, "^第 2 份清单无法读取或格式无效，请检查原始文件$"):
             inbox.compare_many(files, 2)
+        with self.assertRaisesRegex(ValueError, "^第 1、3、5 份清单无法读取或格式无效，请检查原始文件$"):
+            inbox.compare_many([link, files[0], files[1], files[0], link.parent], 2)
