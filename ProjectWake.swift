@@ -100,8 +100,8 @@ struct ProjectWake: Sendable {
         if let operation = operations.first(where:{ entries.contains($0.0) }) {
             throw Problem("Git \(operation.1)尚未结束，请先核对 git status，完成原操作后再检查仓库。")
         }
-        guard try Self.git(root,["status","--porcelain","--untracked-files=normal"],failure:"无法读取工作区状态。").isEmpty else {
-            throw Problem("存在未提交的改动或未跟踪文件。请先用 git status --short 检查并保留现有工作。")
+        guard try Self.git(root,["status","--porcelain","--untracked-files=normal","--ignore-submodules=none"],failure:"无法读取工作区状态。").isEmpty else {
+            throw Problem("仓库或子模块存在未提交的改动或未跟踪文件。请先用 git status --short --untracked-files=normal --ignore-submodules=none 检查并保留现有工作。")
         }
         self.directory = root
         self.origin = origin
