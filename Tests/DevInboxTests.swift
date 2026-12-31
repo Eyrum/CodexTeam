@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 func testDevInbox() throws {
@@ -179,7 +180,21 @@ func testDevInbox() throws {
     let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at:folder,withIntermediateDirectories:false)
     defer { try? fm.removeItem(at:folder) }
-    let tags = InboxTags(round:UUID(),pair:String(repeating:"d",count:64),deliveries:[:])
+    let recoveryKey = SymmetricKey(size:.bits256)
+    func recovery(_ job: DevJob) throws -> InboxTags.Recovery {
+        try InboxTags.Recovery(job:job,key:recoveryKey)
+    }
+    let initial = try recovery(asked), confirmed = try recovery(answered), mirrored = try recovery(seen)
+    let changed = try recovery(questionOwner.clarifying("dev_answer",questionId:roundID,text:"different answer"))
+    let progressed = try recovery(seen.changing("dev_progress",["phase":"testing","message":"private progress"]))
+    precondition(initial.dialogue != confirmed.dialogue && changed.dialogue != confirmed.dialogue)
+    precondition(confirmed.dialogue == mirrored.dialogue && mirrored.dialogue == progressed.dialogue)
+    precondition(confirmed.progress == mirrored.progress && progressed.progress != mirrored.progress)
+    let fresh = try InboxTags.Recovery(job:seen,key:SymmetricKey(size:.bits256))
+    precondition(fresh.progress != mirrored.progress && fresh.dialogue != mirrored.dialogue)
+    let tags = try InboxTags(round:UUID(),pair:String(repeating:"d",count:64),deliveries:[:],
+                             recovery:[closed.id:recovery(closed)])
+    print("PASS recovery tags · mirrored replies, changed content, new progress and fresh keys")
     func export(_ rows: [Item], pending: Set<UUID> = [], conflicts: Set<UUID> = []) throws -> MemberInboxExport {
         try MemberInboxPayload(side:.coordinator,topic:Topic("private","member"),tags:tags,items:rows,
                                pending:pending,conflicts:conflicts).save(in:folder)

@@ -70,6 +70,73 @@ class CompareInboxTests(unittest.TestCase):
             self.assertNotIn("f" * 64, issue)
             self.assertIn(self.key[:12], issue)
 
+    def test_recovery_retains_round_labels_and_redaction(self):
+        item = inbox.locator(self.run, self.task)
+        tags = dict(progress="3" * 64, dialogue="4" * 64)
+        self.probe["recovery"] = {item: tags}
+        self.row["taskId"] = self.task.lower()
+        left, mapping = self.make("A")
+        right, _ = self.make("B", run=self.run.upper())
+        self.assertEqual(left["format"], "CodexTeam.inbox.3")
+        self.assertEqual(mapping, self.mapping)
+        for field in ("round", "topic", "pair"):
+            self.assertEqual(left[field], self.left[field])
+        self.assertEqual(left["jobs"][self.key], dict(self.left["jobs"][self.key], **tags))
+        self.assertEqual(inbox.differences(right, left), [])
+        self.assertEqual(inbox.pair_summary(left), "两份收件箱记录一致 · 1 单 · 进度和问答记录一致 · 无 PR/MR 交付")
+        self.assertIn("未核对进度和问答", inbox.pair_summary(self.left))
+        with self.assertRaisesRegex(ValueError, "版本不同"):
+            inbox.differences(left, self.right)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "A.json"
+            inbox.save(left, path)
+            self.assertEqual(inbox.load(path), left)
+            for secret in ("private", self.task.lower(), self.run, item):
+                self.assertNotIn(secret, path.read_text().lower())
+
+    def test_recovery_distinguishes_progress_dialogue_and_delivery(self):
+        item = inbox.locator(self.run, self.task)
+        other = str(uuid4()).upper()
+        self.probe["recovery"] = {
+            item: dict(progress="a" * 64, dialogue="b" * 64),
+            inbox.locator(self.run, other): dict(progress="c" * 64, dialogue="e" * 64)}
+        self.probe["deliveries"] = {item: self.tags}
+        rows = [dict(self.row, state="submitted"), dict(self.row, taskId=other)]
+        left, _ = self.make("A", rows=rows)
+        right, _ = self.make("B", rows=[dict(row, direction="incoming") for row in reversed(rows)])
+        self.assertEqual(inbox.differences(left, right), [])
+        self.assertEqual(inbox.pair_summary(left),
+                         "两份收件箱记录一致 · 2 单 · 进度和问答记录一致 · PR/MR 交付与评审记录一致 1 单")
+        for field, name in (("progress", "进度"), ("dialogue", "问答"),
+                            ("delivery", "交付记录"), ("reviews", "评审记录")):
+            changed = deepcopy(right)
+            changed["jobs"][self.key][field] = "f" * 64
+            self.assertEqual(inbox.differences(left, changed), [f"{self.key[:12]} · {name}不一致"])
+        other_key, = right["jobs"].keys() - {self.key}
+        right["jobs"][other_key].update(progress="f" * 64, dialogue="f" * 64)
+        self.assertEqual(inbox.differences(left, right), [f"{other_key[:12]} · 进度不一致、问答不一致"])
+
+    def test_recovery_rejects_bad_probes_and_rows(self):
+        item = inbox.locator(self.run, self.task)
+        tags = dict(progress="3" * 64, dialogue="4" * 64)
+        for bad in (None, [], {}, {"other": tags}, {item: tags, "other": tags},
+                    {item: dict(tags, text="private")}, {item: dict(progress="3" * 64)},
+                    {item: dict(tags, dialogue="A" * 64)}, {item: dict(tags, progress="3" * 63)}):
+            self.probe["recovery"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.make("A")
+        self.probe["recovery"] = {}
+        empty, _ = self.make("A", rows=[])
+        self.assertEqual(empty["format"], inbox.RECOVERY_FORMAT)
+        self.probe = dict(state="waiting", recovery={}, overlap=0)
+        with self.assertRaises(ValueError):
+            self.make("A", rows=[])
+        enriched = dict(self.left, jobs={self.key: dict(self.left["jobs"][self.key], **tags)})
+        for record in (enriched, dict(self.left, format=inbox.RECOVERY_FORMAT),
+                       dict(enriched, format=inbox.RECOVERY_FORMAT, state="waiting", pair=None)):
+            with self.assertRaises(ValueError):
+                inbox.validate(record)
+
     def test_missing_stale_or_unexpected_tags_block_export(self):
         item = inbox.locator(self.run, self.task)
         self.probe["deliveries"] = {item: self.tags}

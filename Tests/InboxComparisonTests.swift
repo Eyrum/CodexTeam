@@ -16,8 +16,9 @@ func testInboxComparison() throws {
         .init(direction:direction,state:state,sync:sync,accepted:accepted,closed:closed,delivery:nil,reviews:nil)
     }
     func read(_ side: MemberInboxExport.Side, _ jobs: [String:InboxRecord.Row],
-              waiting: Bool = false, overlap: Int = 0, topic: String? = nil) throws -> InboxRecord {
-        let record = InboxRecord(format:InboxRecord.version,side:side,round:digest,topic:topic ?? digest,
+              waiting: Bool = false, overlap: Int = 0, topic: String? = nil,
+              format: String = InboxRecord.version) throws -> InboxRecord {
+        let record = InboxRecord(format:format,side:side,round:digest,topic:topic ?? digest,
                                  pair:waiting ? nil : digest,state:waiting ? "waiting" : "ready",
                                  overlap:overlap,jobs:jobs)
         try record.encoded().write(to:path)
@@ -27,6 +28,57 @@ func testInboxComparison() throws {
     let b = try read(.participant,[id:row()])
     try check(try InboxComparison(a,b).matched)
     try check(try InboxComparison(b,a).summary.contains("仅核对状态"))
+    try check(try InboxComparison(a,b).summary.hasSuffix("未核对进度和问答"))
+    do {
+        let version = InboxRecord.recoveryVersion
+        var left = row("outgoing"), right = row()
+        left.progress = id
+        left.dialogue = other
+        right.progress = left.progress
+        right.dialogue = left.dialogue
+        let first = try read(.coordinator,[id:left],format:version)
+        let second = try read(.participant,[id:right],format:version)
+        let result = try InboxComparison(second,first)
+        try check(result.summary == "两份收件箱记录一致 · 1 单 · 进度和问答记录一致 · 无 PR/MR 交付")
+        try check((try? InboxComparison(a,second)) == nil && (try? InboxComparison(first,b)) == nil)
+        try check((try? read(.coordinator,[id:left])) == nil)
+        try check((try? read(.participant,[id:right],waiting:true,format:version)) == nil)
+        try check((try? read(.participant,[id:right,other:row()],format:version)) == nil)
+        for invalid in [nil, "", id.uppercased(), String(id.dropFirst()), id + "a", String(repeating:"g",count:64)] {
+            var bad = right
+            bad.progress = invalid
+            try check((try? read(.participant,[id:bad],format:version)) == nil)
+            bad = right
+            bad.dialogue = invalid
+            try check((try? read(.participant,[id:bad],format:version)) == nil)
+        }
+        for (progress,dialogue,label) in [(digest,other,"进度不一致"),(id,digest,"问答不一致"),
+                                          (digest,digest,"进度不一致、问答不一致")] {
+            right.progress = progress
+            right.dialogue = dialogue
+            let changed = try read(.participant,[id:right],format:version)
+            let diagnosis = try InboxComparison(first,changed)
+            try check(diagnosis.issues == ["\(id.prefix(12)) · " + label])
+            try check(!diagnosis.checkingCounts(total:"1",closed:"1").matched)
+        }
+        func delivered(_ direction: String) -> InboxRecord.Row {
+            .init(direction:direction,state:"submitted",sync:nil,accepted:true,closed:true,
+                  delivery:digest,reviews:id,progress:id,dialogue:other)
+        }
+        let outgoing = try read(.coordinator,[id:delivered("outgoing")],format:version)
+        let incoming = try read(.participant,[id:delivered("incoming")],format:version)
+        let delivery = try InboxComparison(outgoing,incoming)
+        try check(delivery.summary == "两份收件箱记录一致 · 1 单 · 进度和问答记录一致 · PR/MR 交付与评审记录一致 1 单")
+        let old = String(decoding:try b.encoded(),as:UTF8.self)
+        let modern = String(decoding:try second.encoded(),as:UTF8.self)
+        for raw in [old.replacingOccurrences(of:"\"direction\":",with:"\"dialogue\":null,\"direction\":"),
+                    modern.replacingOccurrences(of:"\"progress\":\"\(id)\"",with:"\"progress\":null"),
+                    modern.replacingOccurrences(of:version,with:InboxRecord.version)] {
+            try Data(raw.utf8).write(to:path)
+            try check((try? InboxRecord.load(path)) == nil)
+        }
+        print("PASS offline recovery tags · progress, dialogue, delivery, malformed records and mixed versions")
+    }
     try check((try? InboxComparison(a,a)) == nil)
     let another = try read(.participant,[id:row()],topic:other)
     try check((try? InboxComparison(a,another)) == nil)
