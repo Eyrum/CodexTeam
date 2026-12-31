@@ -184,7 +184,12 @@ struct DevelopmentPanel: View {
         }
     }
 
-    private func copyInstruction(_ job: DevJob) {
+    private func copyInstruction(_ job: DevJob, binding: UUID) {
+        guard binding == peer.inboxRevision, topic == peer.topic, peer.jobs.contains(job),
+              !peer.syncBlocksEdits(job.id), job.state != .approved || peer.wakeBinding == binding else {
+            message = "主题绑定或原单已变化，请重新核对后再复制"
+            return
+        }
         let action = job.state == .approved ? "dev_claim" : "dev_status"
         let repositoryField = job.state == .approved ? "，repository=\(job.repository)" : ""
         let source = job.isCodeup ? "先核实本机 Codeup 仓库、本人权限与目标仓库的完整路径" : "先核实 origin 为本人 fork"
@@ -208,9 +213,9 @@ struct DevelopmentPanel: View {
         message = "请把已复制的指令粘贴到已核对的本机项目会话。"
     }
 
-    private func decide(_ job: DevJob, approve: Bool) {
+    private func decide(_ job: DevJob, approve: Bool, binding: UUID) {
         do {
-            try peer.decide(job,approve:approve)
+            try peer.decide(job,approve:approve,binding:binding)
             message = approve ? "已批准。点击「复制领取指令」，在本机项目会话中使用。" : "已拒绝"
         } catch { message = error.localizedDescription }
     }
@@ -595,11 +600,13 @@ struct DevelopmentPanel: View {
                                     ProgressView().controlSize(.small)
                                     Button("停止会话") { peer.stopWake() }
                                 } else if job.incoming && !peer.syncBlocksEdits(job.id) {
+                                    let binding = peer.inboxRevision
                                     if job.state == .pending || job.state == .approved {
-                                        Button("拒绝") { decide(job,approve:false) }.disabled(inspecting == job.id)
+                                        Button("拒绝") { decide(job,approve:false,binding:binding) }.disabled(inspecting == job.id)
                                     }
                                     if job.state == .pending {
-                                        Button("批准领取") { decide(job,approve:true) }.disabled(inspecting == job.id)
+                                        Button("批准领取") { decide(job,approve:true,binding:binding) }
+                                            .disabled(inspecting == job.id || peer.wakeBinding == nil)
                                     }
                                     if job.state == .pending && !job.isCodeup {
                                         Button(issues[job.id] == nil ? "批准并唤醒…" : "重新检查") { inspect(job) }.buttonStyle(.borderedProminent)
@@ -610,7 +617,8 @@ struct DevelopmentPanel: View {
                                         }
                                     }
                                     if job.state == .approved || job.state == .claimed {
-                                        Button(job.state == .approved ? "复制领取指令" : "复制继续指令") { copyInstruction(job) }
+                                        Button(job.state == .approved ? "复制领取指令" : "复制继续指令") { copyInstruction(job,binding:binding) }
+                                            .disabled(job.state == .approved && peer.wakeBinding == nil)
                                     }
                                 } else if !job.incoming && peer.supportsDevelopment {
                                     Button("刷新状态") { send("dev_status",["taskId":job.id.uuidString]) }.disabled(peer.invites.pending || waiting)

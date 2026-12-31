@@ -14,3 +14,11 @@ actor TestKeyStore: DeviceKeyStore {
     }
     func remove() { key = nil }
 }
+
+// Immediate fixture actions have no pending UI click. Production callers must
+// pass the revision captured when displaying the decision.
+extension Peer {
+    func decide(_ item: DevJob, approve: Bool) throws {
+        try decide(item,approve:approve,binding:inboxRevision)
+    }
+}
