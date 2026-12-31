@@ -174,6 +174,23 @@ func testTeamReceipts() throws {
     reject("relabelled loopback run")
     for index in all.indices { try original[index].write(to:all[index]) }
     try change(1,"AB012345","EF012345")
+    let changedOne = String(decoding:original[1],as:UTF8.self)
+        .replacingOccurrences(of:"AB012345",with:"EF012345")
+        .replacingOccurrences(of:"DB012345",with:"EF012346")
+    let changedTwo = String(decoding:original[2],as:UTF8.self)
+        .replacingOccurrences(of:"CB012345",with:"EF012347")
+    try Data(changedTwo.utf8).write(to:all[2])
+    try Data(changedOne.utf8).write(to:all[1])
+    reject("multiple disagreement stages")
+    do {
+        _ = try TeamReceipt.verify(in:root)
+        require(false,"mixed handoff mismatch accepted")
+    } catch {
+        require(error.localizedDescription == "待验 · 成员 1 与协调者记录不一致（初次分派、第 2 次交接） · 成员 2 与协调者记录不一致（第 1 次交接）",
+                "wrong member, phase or private data in diagnostics")
+    }
+    for index in 1...2 { try original[index].write(to:all[index]) }
+    print("PASS team receipt diagnostics · multiple members, initial assignment and both handoffs")
     require(report.contains("成员 2 的响应记录与协调者一致"),"online responder")
     let checklist = try TeamReceipt.fieldChecklist(in:root)
     require(checklist.contains("成员 2 的响应记录与协调者一致"),"checklist responder")
