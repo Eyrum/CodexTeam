@@ -406,6 +406,32 @@ extension InviteLoopback {
         let orderID = UUID()
         let order = #"{"taskId":"\#(orderID.uuidString)","repository":"demo/project","text":"manual"}"#
         set(.review)
+        // Resolving a negotiation without changing the topic must not make
+        // the old menu actionable again on either side of the connection.
+        for outcome in ["decline","expire","accept"] {
+            let peers = [a,b]
+            let before = peers.map { $0.projectBudget! }
+            let audit = peers.map { $0.intakeHistory!.map(\.id) }
+            try a.invite(topic)
+            try await wait("intake same topic invite") { b.invites.incoming != nil }
+            let paused = peers.map { $0.projectBudget! }
+            if outcome == "expire" { b.testConnectionTime = b.invites.deadline }
+            b.respond(to:b.invites.incoming!.id,accept:outcome != "decline")
+            b.testConnectionTime = nil
+            try await wait("intake invitation resolved") { !a.invites.pending && !b.invites.pending }
+            for (index,peer) in peers.enumerated() {
+                for stale in [before[index],paused[index]] {
+                    peer.setIntake(.development,enabled:true,version:stale.version)
+                    precondition((try? peer.setProjectLimit(0,for:stale)) == nil)
+                }
+                guard peer.topic == topic, peer.canEnable(.development),
+                      peer.intake == (index == 0 ? [] : [.review]),
+                      peer.projectBudget?.usage == before[index].usage,
+                      peer.intakeHistory?.map(\.id) == audit[index]
+                else { throw Problem("主题邀请结束后旧授权操作生效 · \(outcome)") }
+            }
+        }
+        print("PASS invitation intake revision · both peers, decline, timeout and same-topic approval")
         try await send("review","allowed review",ok:true)
         try await send("recover",reference:review,ok:true,contains:"评审已发布")
         try await send("recover",reference:task,ok:false)
