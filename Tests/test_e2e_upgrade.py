@@ -39,6 +39,16 @@ PASS upgrade rehearsal · 测试"""
             with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, "缺少验收标记"):
                 self.check_report(self.report.replace(marker, marker + "0"))
 
+    def test_reject_mixed_reordered_and_trailing_duplicate_phases(self):
+        lines = self.report.splitlines()
+        swapped = lines.copy()
+        swapped[6], swapped[7] = swapped[7], swapped[6]
+        for report in (swapped, lines + [lines[-1]], lines + [lines[3].replace("72", "71")],
+                       [lines[0], *lines], lines + lines):
+            with self.subTest(report=report), self.assertRaisesRegex(RuntimeError, "升级演练阶段"):
+                self.check_report("\n".join(report))
+        self.check_report("普通诊断\n" + self.report + "\nPASS unrelated")
+
     def test_invalid_target(self):
         for value in (None, 72, "72.0", "072", "15", "14"):
             with self.subTest(value=value), self.assertRaises(RuntimeError):
