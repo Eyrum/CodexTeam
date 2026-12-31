@@ -199,8 +199,19 @@ final class HistoryStore {
         _ = try run("INSERT INTO dev_plan VALUES(?,?)", [plan.id.uuidString,json])
     }
 
+    // A mismatched key could display another parent's children. Reject the
+    // whole read, including ambiguous fields in the stored topic or revision.
+    private static let planJSON = """
+        CASE WHEN NOT json_valid(p.j) THEN NULL
+             WHEN json_extract(p.j,'$.id') IS NOT p.id OR p.id != upper(p.id) THEN NULL
+             WHEN EXISTS(SELECT 1 FROM json_tree(p.j) AS f
+                         GROUP BY f.parent,f.key HAVING count(*)>1) THEN NULL
+             ELSE p.j END
+        """
+
     func plans() throws -> [DevPlan] {
-        try rows("SELECT j FROM dev_plan ORDER BY rowid DESC", [], DevPlan.self)
+        try rows("SELECT \(Self.planJSON) FROM dev_plan p ORDER BY p.rowid DESC", [], DevPlan.self,
+                 decodingError:Problem("父任务记录损坏或与原记录不匹配"))
     }
 
     func children(of plan: DevPlan) throws -> [DevPlan.Child] {
@@ -257,7 +268,8 @@ final class HistoryStore {
     }
 
     private func checkPlan(_ plan: DevPlan) throws {
-        guard try rows("SELECT j FROM dev_plan WHERE id=?", [plan.id.uuidString], DevPlan.self).first == plan
+        guard try rows("SELECT \(Self.planJSON) FROM dev_plan p WHERE p.id=?", [plan.id.uuidString], DevPlan.self,
+                       decodingError:Problem("父任务记录损坏或与原记录不匹配")).first == plan
         else { throw Problem("父任务已变化，请重新核对") }
     }
 

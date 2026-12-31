@@ -127,6 +127,17 @@ func testHistoryStore() throws {
     try check(!original.archived && original.revision == nil && original.title == "旧任务","旧父任务默认进行中")
     let saved = try upgraded.setArchived(true,plan:original)
     try check(HistoryStore(url:old).plans() == [saved] && saved.archived,"重启保留归档")
+    try check(sqlite3_open(old.path,&handle) == SQLITE_OK,"打开父任务校验库")
+    defer { sqlite3_close(handle) }
+    func corruptPlan(_ statement: String) throws {
+        try check(sqlite3_exec(handle,statement,nil,nil,nil) == SQLITE_OK,"构造异常父任务")
+        try check((try? upgraded.plans()) == nil,"拒绝展示异常父任务列表")
+    }
+    try corruptPlan("INSERT INTO dev_plan SELECT '\(UUID().uuidString)',j FROM dev_plan")
+    try check(sqlite3_exec(handle,"DELETE FROM dev_plan WHERE id!='\(parent)'",nil,nil,nil) == SQLITE_OK,"移除错位记录")
+    try check(upgraded.plans() == [saved],"原父任务不受影响")
+    try corruptPlan(#"UPDATE dev_plan SET j=replace(j,'"projectId":"product"','"projectId":"product","projectId":"other"')"#)
+    try check((try? upgraded.setArchived(false,plan:saved)) == nil,"拒绝用旧快照恢复歧义父任务")
     try upgraded.setAlias("  后端  ",for:"device-A")
     try check(HistoryStore(url:old).alias(for:"device-A") == "后端" && upgraded.alias(for:"device-B").isEmpty,"备注随设备保留")
     try upgraded.setAlias(" ",for:"device-A")
