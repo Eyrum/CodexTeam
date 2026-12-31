@@ -44,6 +44,9 @@ def wake(args):
         raise ValueError("unexpected fixture application")
     token = config[2]
     binding = json.loads(base64.b64decode(token, validate=True))
+    launch = binding.pop("launchId")
+    if not isinstance(launch, str) or str(UUID(launch)) != launch.lower():
+        raise ValueError("unexpected fixture launch ID")
     if set(binding) != {"taskId", "projectId", "conversationId", "repository"} or (
         binding["projectId"], binding["conversationId"], binding["repository"]
     ) != ("fixture", "wake", "fixture-org/demo"):
@@ -75,6 +78,16 @@ def wake(args):
         return job
 
     fields = {key: binding[key] for key in ("projectId", "conversationId", "taskId")}
+    invalid_scope = "唤醒会话仅可领取本单和上报进度"
+    expired_launch = "本次唤醒已结束或绑定已变化，请核对原单"
+
+    def encode_token(values):
+        return base64.b64encode(json.dumps(values).encode()).decode("ascii")
+
+    def expect_denied(name, arguments, wake_token, expected):
+        result = mcp_call(name, arguments, wake_token)
+        if result.get("isError") is not True or result["content"][0]["text"] != expected:
+            raise ValueError("unexpected fixture MCP authorization")
 
     def progress(phase, message, sequence, wait_for_sender=True):
         job = mcp("dev_progress", dict(fields, phase=phase, message=message))
@@ -106,12 +119,16 @@ def wake(args):
                                 headSHA="a" * 40, tests="fixture"), token),
         ]
         for name, arguments, wake_token in denied_calls:
-            result = mcp_call(name, arguments, wake_token)
-            if result.get("isError") is not True or result["content"][0]["text"] != "唤醒会话仅可领取本单和上报进度":
-                raise ValueError("unexpected fixture MCP authorization")
+            expect_denied(name, arguments, wake_token, invalid_scope)
         (inbox.parent / "wake-scope-verified").write_text(binding["taskId"], encoding="utf-8")
 
     event("thread.started", thread_id=str(uuid4()))
+    # Probe before the real claim so a duplicate-claim check cannot mask a stale launch.
+    expect_denied("dev_claim", binding, encode_token(binding), invalid_scope)
+    expect_denied("dev_claim", binding, encode_token(dict(binding, launchId="invalid")), invalid_scope)
+    expect_denied("dev_claim", binding, encode_token(dict(binding, launchId=str(uuid4()).upper())), expired_launch)
+    other = dict(binding, taskId=str(uuid4()).upper())
+    expect_denied("dev_claim", other, encode_token(dict(other, launchId=launch)), expired_launch)
     job = mcp("dev_claim", binding)
     if binding["taskId"] not in args[22] or job["text"] in args[22]:
         raise ValueError("unexpected fixture prompt")
@@ -120,6 +137,10 @@ def wake(args):
         labels.write_text("def normalize(name):\n    return name.strip()\n", encoding="utf-8")
 
         def stopped(signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.alarm(0)
+            late = dict(fields, phase="testing", message="停止后的进度应被拒绝")
+            expect_denied("dev_progress", late, token, expired_launch)
             (demo / ".git/wake-terminated").write_text(binding["taskId"], encoding="utf-8")
             sys.exit(128 + signum)
 

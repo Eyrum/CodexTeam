@@ -141,7 +141,7 @@ def main():
           "PASS platform CLI · Codeup Check Run pagination", "PASS platform CLI · Codeup CI recheck"]),
         ("离线项目唤醒、分支与进度", [runner / "wake"],
          ["PASS E2E wake branch collision", "PASS E2E wake launch failure", "PASS E2E wake interruption",
-          "PASS E2E wake MCP scope", "PASS E2E offline project wake"]),
+          "PASS E2E wake MCP scope", "PASS E2E wake launch scope", "PASS E2E offline project wake"]),
         ("解压应用 MCP、收件箱接管与并发领取", verify, checks),
         ("邀请到期、心跳重连、双向文本、权限与主题恢复", [runner / "loopback", "--test-inbox-sync"],
          ["PASS E2E bidirectional text", "PASS E2E draft retry", "PASS E2E recovery overview", "PASS E2E topic roundtrip",

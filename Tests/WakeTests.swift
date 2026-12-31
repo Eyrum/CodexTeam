@@ -84,7 +84,12 @@ func testWake() throws {
     try check((try? planAfterCopy.prepareBranch()) == nil)
     try expectIssue("未提交")
     try FileManager.default.removeItem(at:extra)
-    let argsCLI = try plan.process(cli:"/usr/bin/false",executable:"/tmp/Team App",network:Codex.network([:],[:])).arguments ?? []
+    let launch = UUID()
+    let process = try plan.process(cli:"/usr/bin/false",executable:"/tmp/Team App",
+                                   network:Codex.network([:],[:]),launch:launch)
+    let argsCLI = process.arguments ?? []
+    try check(!plan.prompt.contains(launch.uuidString) && plan.binding["launchId"] == nil)
+    try check(process.environment?["CODEX_TEAM_WAKE"] == nil)
     try check(argsCLI.contains("workspace-write") && argsCLI.contains("--ignore-user-config"))
     try check(!argsCLI.joined().contains(job.text) && !argsCLI.joined().contains("dev_report"))
     // Simulate a conflicting branch appearing after the confirmation page opened.

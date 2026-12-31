@@ -251,6 +251,7 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var wakeNotes: [UUID:String] = [:]
     var runningJob: UUID? { wakeProcess?.isRunning == true && !wakeCancelled ? waking : nil }
     private var wakeProcess: Process?
+    private var activeWake: (launch: UUID, binding: UUID, fields: [String:String])?
     private var wakeCancelled = false
     private var db: HistoryStore?
     private var scope: String?
@@ -2051,7 +2052,21 @@ extension Peer {
         return URL(string:"codex://threads/" + id.uuidString.lowercased())
     }
 
+    // A queued automatic call can outlive the CLI. Check its original grant
+    // at consumption time, before ordinary submit can enter offlineUpdate.
+    func submitWake(_ msg: Packet, launch: UUID, reply: @escaping (Bool,String) -> Void) {
+        guard let activeWake, activeWake.launch == launch, activeWake.binding == wakeBinding,
+              let runningJob, runningJob.uuidString == activeWake.fields["taskId"], msg.topic == topic,
+              let fields = try? JSONDecoder().decode([String:String].self,from:Data(msg.text.utf8)),
+              ProjectWake.allowed(msg.kind,fields,activeWake.fields) else {
+            reply(false,"本次唤醒已结束或绑定已变化，请核对原单")
+            return
+        }
+        submit(msg,reply:reply)
+    }
+
     func stopWake() {
+        activeWake = nil
         wakeCancelled = true
         if let process = wakeProcess, process.isRunning { process.terminate() }
     }
@@ -2078,7 +2093,7 @@ extension Peer {
         guard let cli = Codex.path else { throw Problem("找不到 Codex CLI") }
         wakeCancelled = false
         waking = item.id
-        defer { waking = nil; wakeProcess = nil }
+        defer { activeWake = nil; waking = nil; wakeProcess = nil }
         let network = try await Task.detached {
             let network = try Codex.network()
             _ = try Codex.check(network)
@@ -2089,7 +2104,8 @@ extension Peer {
         guard !wakeCancelled, link === connection, self.scope == scope, topic == plan.topic else {
             throw Problem("连接或主题已变化，请重新确认")
         }
-        let process = try plan.process(cli:cli, executable:executable, network:network)
+        let launch = UUID()
+        let process = try plan.process(cli:cli, executable:executable, network:network, launch:launch)
         let output = Pipe()
         process.standardOutput = output
         let threadKey = wakeKey(item.id.uuidString)
@@ -2103,6 +2119,7 @@ extension Peer {
             wakePreferences.set(plan.directory.path, forKey:wakeKey(item.repository))
             try process.run()
             wakeProcess = process
+            activeWake = (launch,binding,plan.binding)
             wakeNotes[item.id] = "已启动，等待项目会话领取"
             let watchdog = Task {
                 try await Task.sleep(for:.seconds(120))
