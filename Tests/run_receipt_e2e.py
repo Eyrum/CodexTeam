@@ -85,7 +85,7 @@ def check_checklist(output, version, build, private, *details):
     require(all(value not in output for value in private), "现场清单暴露了记录细节")
 
 
-def check_field_cli(exercise, output, *, roles=None, simulated_lan=False):
+def check_field_cli(exercise, output, build, *, roles=None, simulated_lan=False):
     # Only synthetic copies in the disposable workspace receive test verdicts.
     template = output[output.index(CHECKLIST):]
     filled = template.replace("____", "fixture").replace("| 待验 | |", "| 通过 | fixture-01 |")
@@ -93,6 +93,7 @@ def check_field_cli(exercise, output, *, roles=None, simulated_lan=False):
     cases = [
         (template, 1, "物理设备 · 待验", None),
         (filled, 0, "11 项均填写通过并附有记录号", None),
+        (filled.replace(f"（构建 {build}）", f"（构建 {build}0）", 1), 1, "构建号与预期不符", None),
         (filled.replace("现场项目", "未知列", 1), 2, "无法检查", None),
     ]
     if simulated_lan:
@@ -109,7 +110,7 @@ def check_field_cli(exercise, output, *, roles=None, simulated_lan=False):
         sheet.write_text(text, encoding="utf-8")
         args = ["--expect-lan-roles", str(expected_roles)] if expected_roles else []
         result = subprocess.run(
-            [sys.executable, "-I", "-B", Path(__file__).with_name("check_field.py"), sheet, *args],
+            [sys.executable, "-I", "-B", Path(__file__).with_name("check_field.py"), sheet, "--expect-build", str(build), *args],
             cwd=exercise, capture_output=True, encoding="utf-8", timeout=10,
         )
         require(result.returncode == status and marker in (result.stderr if status == 2 else result.stdout),
@@ -355,8 +356,8 @@ def check_local_round(exercise, binary, kind, count, previous_member):
         )
         blank = success(menu(kind, 6, ""), "空白现场清单")
         check_checklist(blank, record["version"], record["build"], private, "未载入多人记录")
-        check_field_cli(exercise, field, roles=expected)
-        check_field_cli(exercise, blank, roles=expected)
+        check_field_cli(exercise, field, record["build"], roles=expected)
+        check_field_cli(exercise, blank, record["build"], roles=expected)
         # Synthetic copies test Swift menu 6 -> Python CLI compatibility only.
         # Original local receipts are checked again below and stay unchanged.
         for mode in ("bonjour", "lan"):
@@ -368,7 +369,7 @@ def check_local_round(exercise, binary, kind, count, previous_member):
                 copies.append(data)
             directory = write_case(exercise, f"fixture-{mode}", copies)
             simulated = success(menu(kind, 6, directory), "合成演练摘要")
-            check_field_cli(exercise, simulated, roles=expected, simulated_lan=mode == "lan")
+            check_field_cli(exercise, simulated, record["build"], roles=expected, simulated_lan=mode == "lan")
         print(f"PASS E2E field roles · {expected} 份角色 · 合成摘要与菜单一致，非实机结论", flush=True)
         print(f"PASS E2E field CLI · {count} 名成员 · 待验、模拟填写与格式错误", flush=True)
     check_round_failures(

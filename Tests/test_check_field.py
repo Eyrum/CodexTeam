@@ -76,6 +76,26 @@ class FieldChecklistTests(unittest.TestCase):
         summary = sheet.splitlines()[2:5]
         self.assertTrue(check_field.audit(self.complete + "\n" + "\n".join(summary), lan_roles=3))
 
+    def test_build_and_role_baselines(self):
+        sheet = self.lan_sheet(3, "2")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "private.md"
+            path.write_text(sheet)
+            args = [str(path), "--expect-lan-roles", "3", "--expect-build"]
+            for value, code in [("72", 0), ("7", 1), ("720", 1)]:
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(check_field.main(args + [value]), code)
+                self.assertNotIn("private", out.getvalue())
+                self.assertEqual("构建号与预期不符" in out.getvalue(), code == 1)
+                self.assertEqual("11 项均填写通过" in out.getvalue(), code == 0)
+            for values in [["72", "--expect-build", "72"], ["072"], ["0"], ["７２"], ["private"]]:
+                with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as error:
+                    check_field.main(args + values)
+                self.assertEqual(error.exception.code, 2)
+                self.assertNotIn("private", err.getvalue())
+        with self.assertRaises(ValueError):
+            check_field.audit(sheet.replace("test", "test（构建 71）"), expected_build="72")
+
     def test_lan_roles_cannot_be_overridden(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "sheet.md"
