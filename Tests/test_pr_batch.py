@@ -73,4 +73,5 @@ class BatchTest(unittest.TestCase):
             self.assertNotIn('"b"', result.stdout)
             self.assertEqual(index.read_bytes(), before)
             self.assertEqual(self.git("rev-parse", "HEAD"), last)
-        print("PASS batch CLI · nested invocation, overlap, clean continuation and original index")
+        # unittest writes progress dots without a newline to the same log.
+        print("\nPASS batch CLI · nested invocation, overlap, clean continuation and original index", file=sys.stderr)

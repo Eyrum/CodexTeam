@@ -102,7 +102,8 @@ class TeamRollbackTests(unittest.TestCase):
         complete = run(0, "check", session, *reversed(ok))
         self.assertIn("本轮已收 3/3 份回执", complete)
         self.assertIn("不能据此直接回退", complete)
-        print("PASS team rollback CLI · separate receipt, missing coordinator, pending member and duplicate")
+        print("\nPASS team rollback CLI · separate receipt, missing coordinator, pending member and duplicate",
+              file=sys.stderr)
 
     def test_invalid_duplicate_and_foreign_receipts(self):
         session = self.invoke(0, "start", "3")
