@@ -264,9 +264,11 @@ final class HistoryStore {
     func checkArchive(_ plan: DevPlan, archive: Bool) throws {
         try checkPlan(plan)
         guard archive != plan.archived else { throw Problem("请重新核对归档状态") }
+        // A conflict can arrive after the confirmation dialog opens. Recheck
+        // all assignments, including handoff history, inside the write transaction.
+        let records = try children(of:plan)
+        guard !records.contains(where:\.conflict) else { throw Problem("请先核对同步冲突") }
         if archive {
-            let records = try children(of:plan)
-            guard !records.contains(where:\.conflict) else { throw Problem("请先核对同步冲突") }
             guard records.allSatisfy({ $0.job.closed == true && !$0.pending })
             else { throw Problem("请先关闭所有开发单并等待回执") }
         }
