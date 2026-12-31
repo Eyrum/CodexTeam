@@ -142,6 +142,41 @@ func testDevInbox() throws {
                                  pendingIDs:[closed.id,replied.id,UUID()])
     precondition(mixed.pending == 2 && mixed.conflicts == 1 && mixed.sync == 2)
     precondition(mixed.alsoPending == [closed.id] && recovered.alsoPending.isEmpty && recovered.pending == 0)
+    do {
+        let baseline = try RecoveryBaseline([item(answered),item(replied)])
+        let reversed = try baseline.compare([item(replied),item(answered)])
+        precondition(reversed.isEmpty)
+        precondition((try? RecoveryBaseline([])) == nil)
+        precondition((try? RecoveryBaseline([item(asked),item(answered)])) == nil)
+        precondition((try? baseline.compare([item(replied),item(reviewed)])) == nil)
+        let empty = try baseline.compare([])
+        precondition(Set(empty.map(\.id)) == [answered.id,replied.id] && empty.allSatisfy { $0.reasons == ["缺少原单"] })
+        let replaced = try baseline.compare([item(replied),item(sentJob)])
+        precondition(replaced.count == 2)
+        precondition(replaced.contains { $0.id == answered.id && $0.reasons == ["缺少原单"] })
+        precondition(replaced.contains { $0.id == sentJob.id && $0.reasons == ["新增开发单"] })
+
+        let otherAnswer = try questionOwner.clarifying("dev_answer",questionId:roundID,text:"another answer")
+        let otherProgress = try claimed.changing("dev_progress",["phase":"waiting_approval","message":"different"])
+        let otherTask = try DevJob(request:["taskId":original.id.uuidString,"repository":original.repository,"text":"edited"])
+        let changes: [(Item,Item,String)] = [
+            (item(original),item(otherTask),"任务"), (item(accepted),item(closed),"状态与结果"),
+            (item(review),item(otherProgress),"进度"), (item(answered),item(otherAnswer),"问答"),
+            (item(reviewOnWorker),item(replied),"交付与评审"), (item(closed),item(closed,.pending),"待办与同步"),
+            (item(approved),item(approved,waking:true),"待办与同步")
+        ]
+        for (before,after,label) in changes {
+            let diff = try RecoveryBaseline([before]).compare([after])
+            precondition(diff.count == 1 && diff[0].id == before.id && diff[0].reasons.contains(label))
+        }
+        let conflict = [item(closed,.conflict)]
+        let overlap = try RecoveryBaseline(conflict,pendingIDs:[closed.id])
+        let same = try overlap.compare(conflict,pendingIDs:[closed.id])
+        let cleared = try overlap.compare(conflict)
+        precondition(same.isEmpty && cleared.first?.reasons == ["待办与同步"])
+        precondition(overlap.total == 1 && overlap.attention == 1 && overlap.sync == 1 && overlap.closed == 1)
+        print("PASS local recovery baseline · exact IDs, reordered rows, content, replies and sync changes")
+    }
     let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
         (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
     ]

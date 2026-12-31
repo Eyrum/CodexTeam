@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Local, per-binding view of a job. Never persist or send these hints to the other Mac.
@@ -224,6 +225,82 @@ struct RecoveryOverview {
 
     func visible(_ filter: DevInboxItem.Filter, missingReplyOnly: Bool = false) -> [Row] {
         rows.filter { $0.groups.contains(filter) && (!missingReplyOnly || $0.missingReply) }
+    }
+}
+
+// Local to a single Peer and trusted topic. The reference survives a rebind,
+// but never goes into the history store, a packet or an exported checklist.
+struct RecoveryBaseline {
+    struct Difference: Identifiable {
+        let id: UUID
+        let reasons: [String]
+    }
+
+    private enum Field: String, CaseIterable {
+        case task = "任务", result = "状态与结果", progress = "进度"
+        case dialogue = "问答", delivery = "交付与评审", local = "待办与同步"
+    }
+
+    private struct Delivery: Encodable {
+        let url, sha, tests: String?
+        let original: DevPRDelivery?
+        let reviews: [DevPRReview]?
+        let replies: [DevPRReply]?
+    }
+
+    let id = UUID()
+    let date = Date()
+    let total, attention, sync, closed: Int
+    private let key: SymmetricKey
+    private let records: [UUID:[Field:Data]]
+
+    init(_ items: [DevInboxItem], pendingIDs: Set<UUID> = []) throws {
+        guard !items.isEmpty else { throw Problem("当前主题没有可记录的开发单") }
+        let key = SymmetricKey(size:.bits256)
+        self.key = key
+        records = try Self.fingerprints(items,pendingIDs:pendingIDs,key:key)
+        total = items.count
+        attention = items.filter { $0.matches(.attention) }.count
+        sync = items.filter { $0.matches(.sync) }.count
+        closed = items.filter { $0.matches(.closed) }.count
+    }
+
+    private static func fingerprints(_ items: [DevInboxItem], pendingIDs: Set<UUID>,
+                                     key: SymmetricKey) throws -> [UUID:[Field:Data]] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys,.withoutEscapingSlashes]
+        func digest<T: Encodable>(_ value: T) throws -> Data {
+            Data(HMAC<SHA256>.authenticationCode(for:try encoder.encode(value),using:key))
+        }
+        var result = [UUID:[Field:Data]]()
+        for item in items {
+            let job = item.job
+            guard result[job.id] == nil else { throw Problem("单号重复，无法核对本机记录") }
+            let delivery = Delivery(url:job.prURL,sha:job.headSHA,tests:job.tests,original:job.originalDelivery,
+                                    reviews:job.prReviews,replies:job.prReplies)
+            let outcome: [String?] = [job.state.rawValue,job.reason,job.completion,job.cancelRequest,
+                                      job.accepted?.description,job.closed?.description]
+            // A conflict can mask a pending receipt for the same job.
+            let local: [String?] = [item.attention?.rawValue,item.sync?.rawValue,item.execution?.rawValue,
+                                    item.replaying.description,(item.sync == .conflict && pendingIDs.contains(job.id)).description]
+            result[job.id] = try [
+                .task:digest([job.repository,job.text,job.incoming.description]),
+                .result:digest(outcome), .progress:digest(job.progress),
+                .dialogue:digest([job.questions,job.answers]), .delivery:digest(delivery), .local:digest(local)
+            ]
+        }
+        return result
+    }
+
+    func compare(_ items: [DevInboxItem], pendingIDs: Set<UUID> = []) throws -> [Difference] {
+        let now = try Self.fingerprints(items,pendingIDs:pendingIDs,key:key)
+        let ids = Set(records.keys).union(now.keys).sorted { $0.uuidString < $1.uuidString }
+        return ids.compactMap { id in
+            guard let earlier = records[id] else { return Difference(id:id,reasons:["新增开发单"]) }
+            guard let current = now[id] else { return Difference(id:id,reasons:["缺少原单"]) }
+            let changes = Field.allCases.filter { earlier[$0] != current[$0] }.map(\.rawValue)
+            return changes.isEmpty ? nil : Difference(id:id,reasons:changes)
+        }
     }
 }
 
