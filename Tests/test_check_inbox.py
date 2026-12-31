@@ -30,6 +30,33 @@ class TestInboxCheck(unittest.TestCase):
             with self.subTest(state=state), self.assertRaisesRegex(ValueError, "就绪"):
                 self.audit(snapshot, snapshot, trusted=state != "invitation", require_ready=True)
 
+    def test_uuid_identity_before_counting(self):
+        task = "abcdef12-1234-4567-8000-000000000001"
+        for invalid in (None, 1, "private", task.replace("-", ""), task + " ", task.upper()):
+            rows = [dict(taskId=value) for value in (task, invalid)]
+            values = (self.status, self.sync, rows, [], [], [], rows, self.sync, self.status)
+            with patch.object(check_inbox, "read_lists", return_value=values), redirect_stdout(StringIO()) as out:
+                reason = "重复任务" if invalid == task.upper() else "任务 ID 格式无效"
+                with self.assertRaisesRegex(ValueError, reason):
+                    check_inbox.check("fixture", "inbox", expect=[2, 0, 0, 0])
+                self.assertEqual(out.getvalue(), "")
+
+    def test_prefix_collision_uses_local_row_numbers_in_both_sections(self):
+        tasks = ["abcdef12-1234-4567-8000-000000000001", "12345678-1234-4567-8000-000000000002",
+                 "ABCDEF12-1234-4567-8000-000000000003"]
+        rows = [dict(taskId=task, direction="incoming", state="completed") for task in tasks]
+        rows[-1]["questionCount"] = "2"
+        values = (self.status, self.sync, rows, [], [], [], rows, self.sync, self.status)
+        with patch.object(check_inbox, "read_lists", return_value=values), redirect_stdout(StringIO()) as out:
+            check_inbox.check("fixture", "inbox", expect=[3, 0, 0, 0])
+        report = out.getvalue()
+        self.assertIn("本次本机清单行号", report)
+        self.assertIn("abcdef12#1 incoming", report)
+        self.assertIn("12345678 incoming", report)
+        self.assertIn("ABCDEF12#3 · 提问 2 轮", report)
+        self.assertIn("ABCDEF12#3 incoming", report)
+        self.assertNotIn("-1234-", report)
+
     def test_expected_counts(self):
         rows = [dict(taskId=str(uuid4()), direction="incoming", state="completed", closed="true")
                 for _ in range(6)]
@@ -144,8 +171,8 @@ class TestInboxCheck(unittest.TestCase):
 
     def test_rejects_unstable_or_inconsistent_lists(self):
         status = dict(online=True, trusted=True, local={}, remote={})
-        first = dict(taskId="a", attention="conflict", sync="conflict", closed="true")
-        second = dict(taskId="b", attention="claim")
+        first = dict(taskId=str(uuid4()), attention="conflict", sync="conflict", closed="true")
+        second = dict(taskId=str(uuid4()), attention="claim")
         rows = [first, second]
         for name, snapshot in {
             "changed status": (status, rows, rows, [first], [first], rows, dict(status, online=False)),
