@@ -580,7 +580,10 @@ struct RuntimeInfo: Encodable, Equatable {
                 throw issue
             }
             let alias = trustedMode ? try store.alias(for:deviceID) : ""
-            if trustedMode { try store.remember(selection, for: deviceID) }
+            if trustedMode {
+                try store.remember(selection, for: deviceID)
+                visitedScopes[deviceID,default:[]].insert(key)
+            }
             resetSync(.rebound)
             memberAlias = alias
             inboundConflicts = conflicts
@@ -699,11 +702,60 @@ struct RuntimeInfo: Encodable, Equatable {
         let affected: Int
     }
 
+    private static func removalCounts(_ jobs: [DevJob], pending: [UUID:UUID], conflicts: Set<UUID>) -> RemovalImpact {
+        let open = Set(jobs.lazy.filter { $0.closed != true }.map(\.id))
+        let unsynced = Set(pending.keys).union(conflicts)
+        return RemovalImpact(open:open.count,unsynced:unsynced.count,affected:open.union(unsynced).count)
+    }
+
     var removalImpact: RemovalImpact? {
         guard online, trustedMode, topic != nil, scope != nil else { return nil }
-        let open = Set(jobs.lazy.filter { $0.closed != true }.map(\.id))
-        let unsynced = Set(pendingSync.keys).union(syncConflicts)
-        return RemovalImpact(open:open.count,unsynced:unsynced.count,affected:open.union(unsynced).count)
+        return Self.removalCounts(jobs,pending:pendingSync,conflicts:syncConflicts)
+    }
+
+    // A scope cannot be attributed to a device by scanning the history database.
+    // Remember only partitions successfully opened under this slot's trusted key.
+    private var visitedScopes = [String:Set<String>]()
+
+    struct OtherTopics: Equatable {
+        private struct State: Equatable {
+            let jobsDigest: Data
+            let pending: [UUID:UUID]
+            let conflicts: Set<UUID>
+            let eventIDs: [String]
+        }
+        private var states = [String:State]()
+        private var failures = Set<String>()
+        var checked: Int { states.count }
+        var unavailable: Int { failures.count }
+        private(set) var open = 0
+        private(set) var unsynced = 0
+        private(set) var affected = 0
+        private(set) var unconfirmed = 0
+
+        @MainActor fileprivate init(scopes: Set<String>, db: HistoryStore) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            for scope in scopes {
+                do {
+                    let jobs = try db.jobs(in:scope)
+                    let pending = try db.pendingJobs(in:scope)
+                    let conflicts = try db.inboundConflicts(in:scope)
+                    let events = try db.unconfirmedIDs(in:scope)
+                    // Compare the original jobs on confirmation without retaining
+                    // text from other topics in the dialog or merging equal IDs.
+                    let digest = SHA256.hash(data:try encoder.encode(jobs))
+                    states[scope] = State(jobsDigest:Data(digest),pending:pending,conflicts:conflicts,eventIDs:events)
+                    let counts = Peer.removalCounts(jobs,pending:pending,conflicts:conflicts)
+                    open += counts.open
+                    unsynced += counts.unsynced
+                    affected += counts.affected
+                    unconfirmed += events.count
+                } catch {
+                    failures.insert(scope)
+                }
+            }
+        }
     }
 
     struct RemovalConfirmation: Equatable {
@@ -718,6 +770,7 @@ struct RuntimeInfo: Encodable, Equatable {
         let offlineRevision: UUID
         let topic: Topic?
         let impact: RemovalImpact?
+        let otherTopics: OtherTopics?
         fileprivate let eventIDs: [String]?
         var unconfirmedCount: Int? { eventIDs?.count }
     }
@@ -728,12 +781,15 @@ struct RuntimeInfo: Encodable, Equatable {
         // Unknown is distinct from an empty list. Keep revocation available
         // even when the history store is unreadable or the device is offline.
         var eventIDs: [String]?
+        var others: OtherTopics?
         if impact != nil, let db, let scope {
             eventIDs = try? db.unconfirmedIDs(in:scope)
+            let prior = (visitedScopes[deviceID] ?? []).subtracting([scope])
+            others = OtherTopics(scopes:prior,db:db)
         }
         return RemovalConfirmation(binding:bindingID,inbox:inboxRevision,online:online,trusted:trustedMode,
                                    saved:savedLocally,jobs:jobs,revisions:pendingSync,conflicts:syncConflicts,
-                                   offlineRevision:offlineRevision,topic:topic,impact:impact,eventIDs:eventIDs)
+                                   offlineRevision:offlineRevision,topic:topic,impact:impact,otherTopics:others,eventIDs:eventIDs)
     }
 
     func revokeTrust(confirming snapshot: RemovalConfirmation) async throws {
@@ -744,6 +800,7 @@ struct RuntimeInfo: Encodable, Equatable {
         stop("已断开",reason:.revoking)
         try await store.remove()
         status = "已撤销本机信任"
+        visitedScopes.removeAll()
     }
 
     private func trustedKey() async throws -> Data {

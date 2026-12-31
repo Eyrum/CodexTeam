@@ -655,8 +655,21 @@ extension InviteLoopback {
         precondition(filtered(.limits,nil).isEmpty && b.intakeHistory!.map(\.id) == audit.map(\.id))
         print("PASS intake audit · topic, individual switches, grouped closure and project limits")
         let oldDevice = b.intakeVersion
+        let beta = try Topic("release","beta").scope(key:key)
+        let different = try Topic("different","alpha").scope(key:key)
+        let duplicate = b.jobs[0]
+        for previous in [beta,different] { try inbox.saveJob(duplicate,in:previous) }
+        let prior = b.removalConfirmation
+        precondition(prior.otherTopics?.checked == 2 && prior.otherTopics?.affected == 2 && prior.impact?.open == 1)
+        try inbox.saveJob(duplicate.changing("approve"),replacing:duplicate,in:beta)
+        precondition(prior.otherTopics?.affected == b.removalConfirmation.otherTopics?.affected)
+        do {
+            try await b.revokeTrust(confirming:prior)
+            throw Problem("其他主题原单变化后沿用了旧撤销确认")
+        } catch let error as Problem where error.localizedDescription.contains("重新核对") {}
+        precondition(b.online && b.intakeVersion == oldDevice && b.jobs == [duplicate])
         try await b.revokeTrust(confirming:b.removalConfirmation)
-        precondition(b.intakeHistory == nil && b.intake.isEmpty && !b.online)
+        precondition(b.intakeHistory == nil && b.intake.isEmpty && !b.online && b.removalConfirmation.otherTopics == nil)
         try await a.revokeTrust(confirming:a.removalConfirmation)
         // Only the in-memory fixture can reload the old identity to inspect
         // the final row. No real device key is restored or exported.
@@ -664,6 +677,7 @@ extension InviteLoopback {
         try await right.save(key)
         try await connect()
         try await wait("restored fixture") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
+        precondition(b.removalConfirmation.otherTopics?.checked == 0)
         precondition(b.intakeHistory?.first?.change == .closed([.development],topic:"alpha",reason:.revoking))
         precondition(b.intake.isEmpty)
         try await send("dev_submit",#"{"repository":"demo/project","text":"revoked"}"#,ok:false,contains:"未开启新开发单")
@@ -677,6 +691,7 @@ extension InviteLoopback {
         b.setIntake(.development,enabled:true,version:oldDevice)
         try await send("dev_submit",order,ok:false,contains:"未开启新开发单")
         guard b.jobs.isEmpty, b.intake.isEmpty, b.intakeHistory?.isEmpty == true,
+              b.removalConfirmation.otherTopics?.checked == 0,
               try inbox.jobs(in:scope).map(\.id) == [orderID] else {
             throw Problem("更换设备后接单授权或单据隔离失败")
         }
