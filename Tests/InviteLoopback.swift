@@ -463,6 +463,30 @@ private actor DelayedTrustStore: DeviceKeyStore {
             try db.saveJob(job,in:topic.scope(key:l))
         }
         try await wait("import ready") { c.importTarget != nil && d.importTarget != nil }
+        let start = ContinuousClock.now
+        c.testImportTime = start
+        d.testImportTime = start
+        try c.confirmImport(oldInvite,for:c.importTarget!)
+        try await wait("consent before simulated sleep") { d.hasRemoteImport }
+        d.testImportTime = start.advanced(by:.seconds(119))
+        d.tick()
+        precondition(d.hasRemoteImport)
+        c.testImportTime = start.advanced(by:.seconds(120))
+        d.testImportTime = c.testImportTime
+        c.tick()
+        precondition(c.importNote.contains("超时"))
+        // No timer tick on d: the confirmation action itself must reject the old proof.
+        try d.confirmImport(oldInvite,for:d.importTarget!)
+        try await wait("new confirmation after expiry") { c.hasRemoteImport }
+        precondition(!d.hasRemoteImport && d.importNote.contains("等待对端"))
+        precondition([c,d].allSatisfy { !$0.history.contains { $0.contains(note.text) } })
+        for node in [c,d] {
+            node.testImportTime = start.advanced(by:.seconds(240))
+            node.tick()
+            precondition(!node.hasRemoteImport && node.importNote.contains("超时"))
+            node.testImportTime = nil
+        }
+        print("PASS import timeout · continuous deadline, expired remote proof and fresh consent")
         let originalC = c.importTarget!, originalD = d.importTarget!
         try c.confirmImport(oldInvite,for:originalC)
         try await wait("pending import before rebind") { d.hasRemoteImport }
