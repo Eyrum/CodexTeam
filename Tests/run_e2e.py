@@ -113,12 +113,13 @@ def main():
              "PASS invitation deadlines", "PASS connection heartbeat", "PASS offline recovery counts",
              "PASS invitation recovery", "PASS crossed invitation deadline", "PASS sync diagnostics",
              "PASS recovery counters", "PASS recovery missing replies", "PASS atomic single inbox",
-             "PASS pending receipt search", "PASS batch invalid positions", "PASS reply member diagnostics",
+             "PASS pending receipt search", "PASS receipt storage", "PASS receipt scope",
+             "PASS batch invalid positions", "PASS reply member diagnostics",
              "PASS pair checkpoint diagnostics", "PASS team receipt diagnostics", "PASS plan list reload",
              "PASS archive restore guard", "PASS archive member groups", "PASS wake unfinished merge",
              "PASS wake submodule"]
     restore = ["PASS U+E0101 · current · UTF-8 preserved", "PASS delayed trust load", "PASS discovery restart",
-               "PASS import consent", "PASS receipt list", "PASS removal events", "PASS wake confirmation",
+               "PASS import consent", "PASS receipt list", "PASS receipt match", "PASS removal events", "PASS wake confirmation",
                "PASS intake audit", "PASS intake history", "PASS quota menu revision", "PASS quota detail",
                "PASS model quota", "PASS sync markers", "PASS sync diagnostics", "PASS trusted restore",
                "PASS E2E recovery review counts", "PASS inbox unanswered reviews", "PASS plan review filters",
@@ -128,7 +129,8 @@ def main():
                "PASS bound claim", "Encrypted recovery, migration and endpoint switch passed"]
     if legacy.is_dir():
         verify.extend(["--compat-dir", legacy])
-        checks.extend(["PASS legacy 0.1", "PASS legacy 0.2", "PASS legacy 0.4", "PASS legacy inbox"])
+        checks.extend(["PASS legacy 0.1", "PASS legacy 0.2", "PASS legacy 0.4", "PASS legacy inbox",
+                       "PASS legacy receipts"])
         restore.append("PASS U+E0101 · build-71 · UTF-8 preserved")
         env["TEAM_SNAPSHOT_71"] = str(legacy / "snapshot71.py")
 

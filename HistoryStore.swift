@@ -521,8 +521,20 @@ final class HistoryStore {
         try rows("SELECT json_quote(i) FROM e WHERE s=? AND p=1 ORDER BY i", [scope], String.self)
     }
 
+    private func event(_ id: String, in scope: String, pending: Bool) throws -> SharedEvent? {
+        // A corrupt row must fail the lookup rather than appear absent and allow a retry.
+        try rows("""
+            SELECT CASE WHEN NOT json_valid(j) THEN NULL
+                        WHEN json_extract(j,'$.id') IS NOT i THEN NULL
+                        WHEN EXISTS(SELECT 1 FROM json_each(j) GROUP BY key HAVING count(*)>1) THEN NULL
+                        ELSE j END
+            FROM e WHERE s=? AND i=? AND p=?
+            """, [scope,id,pending ? "1" : "0"], SharedEvent.self,
+            decodingError: Problem("共享事件编号或内容异常，请保留原库并核对备份")).first
+    }
+
     func unconfirmed(_ id: String, in scope: String) throws -> SharedEvent? {
-        try run("SELECT j FROM e WHERE s=? AND i=? AND p=1", [scope,id]).first
+        try event(id, in:scope, pending:true)
     }
 
     func finish(_ event: SharedEvent, result: String, in scope: String) throws {
@@ -531,8 +543,10 @@ final class HistoryStore {
             guard try unconfirmed(event.id, in: scope) == event else { throw Problem("未找到待确认事件") }
             try confirm(event.id, in: scope)
             if event.kind != "review" {
-                try put(SharedEvent(id: event.id + ":result", kind: "result", text: result, parent: event.id),
-                        in: scope, pending: false)
+                let receipt = SharedEvent(id: event.id + ":result", kind: "result", text: result, parent: event.id)
+                if try !put(receipt, in:scope, pending:false), try get(receipt.id, in:scope) != receipt {
+                    throw Problem("本机已有未确认的结果，请核对备份")
+                }
             }
             _ = try run("COMMIT", [])
         } catch {
@@ -542,7 +556,16 @@ final class HistoryStore {
     }
 
     func get(_ id: String, in scope: String) throws -> SharedEvent? {
-        try run("SELECT j FROM e WHERE s=? AND i=? AND p=0", [scope,id]).first
+        try event(id, in:scope, pending:false)
+    }
+
+    func confirmedResult(for original: SharedEvent, in scope: String) throws -> SharedEvent? {
+        guard let result = try get(original.id + ":result", in:scope) else { return nil }
+        guard ["ask","delegate"].contains(original.kind), result.kind == "result",
+              result.parent == original.id, result.review == nil else {
+            throw Problem("已存结果与原任务不一致，请保留原库并核对备份")
+        }
+        return result
     }
 
     struct PendingReceipt: Decodable, Identifiable, Equatable {

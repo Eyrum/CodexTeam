@@ -98,6 +98,11 @@ extension InviteLoopback {
         try db.put(SharedEvent(id:cached.id.uuidString + ":result",kind:"result",text:"cached",
                                parent:cached.id.uuidString),in:scope,pending:false)
         try await send(b,"ask",id:cached.id,contains:"cached")
+        let unrelated = Packet(id:UUID(),kind:"ask",text:"quota",topic:first)
+        try db.put(unrelated.event,in:scope,pending:false)
+        try db.put(SharedEvent(id:unrelated.id.uuidString + ":result",kind:"result",text:"private-result",
+                               parent:cached.id.uuidString),in:scope,pending:false)
+        try await send(b,"ask",id:unrelated.id,ok:false,contains:"已存结果与原任务不一致")
         a.setIntake(.review,enabled:true,version:a.intakeVersion)
         try await send(b,"review")
         let job = try await requestHelp(a,b)
