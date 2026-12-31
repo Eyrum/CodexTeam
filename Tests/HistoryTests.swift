@@ -180,7 +180,7 @@ private func testImportEvents(_ url: URL) throws {
 
 private func testPlanHistory(_ url: URL) throws {
     let db = try HistoryStore(url:url)
-    let plan = try DevPlan(title:"release",topic:Topic("test","history"))
+    var plan = try DevPlan(title:"release",topic:Topic("test","history"))
     try db.createPlan(plan)
     func snapshot() throws -> DevPlan.Progress {
         .init(children:try HistoryStore(url:url).children(of:plan),conflicts:[])
@@ -203,6 +203,26 @@ private func testPlanHistory(_ url: URL) throws {
     precondition(closed.archiveBlockers.isEmpty)
     let independent = try rejected(assign(1),member:1)
     let second = try rejected(assign(2,after:first),member:2)
+    // The UI preflight passes, then a separate connection records a dispute
+    // on the predecessor before the coordinator confirms restoration.
+    let archived = try db.setArchived(true,plan:plan)
+    try db.checkArchive(archived,archive:false)
+    let writer = try HistoryStore(url:url)
+    try writer.recordInboundConflict(first.id,in:first.scope)
+    do {
+        try db.setArchived(false,plan:archived)
+        throw Problem("恢复归档时遗漏交接历史中的新冲突")
+    } catch let issue as Problem where issue.localizedDescription.contains("请先核对同步冲突") {}
+    let reopened = try HistoryStore(url:url)
+    guard try reopened.plans() == [archived],
+          try reopened.inboundConflicts(in:first.scope) == [first.id],
+          (try? reopened.checkArchive(archived,archive:false)) == nil else {
+        throw Problem("拒绝恢复后未保留归档版本或冲突")
+    }
+    try writer.reconcileInbound(first.job,replacing:first.job,in:first.scope)
+    plan = try db.setArchived(false,plan:archived)
+    precondition(!plan.archived && plan.revision != archived.revision)
+    print("PASS archive restore guard · late predecessor conflict, restart and reconciliation")
     let last = try assign(1,after:second)
     let before = try snapshot()
     let chain = before.chains[0]
