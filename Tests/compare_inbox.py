@@ -18,6 +18,7 @@ else:
 
 
 FORMAT = "CodexTeam.inbox.2"
+RECOVERY_FORMAT = "CodexTeam.inbox.3"
 LIMIT = 1024 * 1024
 STATES = {"sending", "pending", "approved", "claimed", "rejected", "submitted",
           "blocked", "completed", "cancelled"}
@@ -47,7 +48,9 @@ def validate(record):
         "format", "round", "topic", "side", "pair", "state", "overlap", "jobs"})
     require(record["format"] != "CodexTeam.inbox.1",
             "旧文件仅含状态，请双方用构建 48 或更新版本重新导出")
-    require(record["format"] == FORMAT and record["side"] in ("A", "B"))
+    require(record["format"] in (FORMAT, RECOVERY_FORMAT) and record["side"] in ("A", "B"))
+    recovery = record["format"] == RECOVERY_FORMAT
+    require(not recovery or record["state"] == "ready")
     require(digest(record["round"]) and digest(record["topic"]))
     require((record["state"] == "ready" and digest(record["pair"])) or
             (record["state"] == "waiting" and record["pair"] is None))
@@ -56,6 +59,10 @@ def validate(record):
     for key, row in jobs.items():
         require(digest(key) and isinstance(row, dict))
         fields = {"direction", "state", "accepted", "closed", "sync"}
+        if recovery:
+            fields.update(("progress", "dialogue"))
+            require(digest(row.get("progress")) and digest(row.get("dialogue")),
+                    "进度或问答核对值无效，请重新导出")
         if record["state"] == "ready" and row.get("state") == "submitted":
             fields.update(("delivery", "reviews"))
             require(digest(row.get("delivery")) and digest(row.get("reviews")),
@@ -90,6 +97,9 @@ def snapshot(project, conversation, side, round_id):
     require((isinstance(probe.get("deliveries"), dict) if ready else "deliveries" not in probe),
             "交付核对回执异常，请检查构建版本和绑定")
     deliveries = dict(probe.get("deliveries", {}))
+    require("recovery" not in probe or (ready and isinstance(probe["recovery"], dict)),
+            "进度与问答核对回执异常，请检查构建版本和绑定")
+    recovery = dict(probe["recovery"]) if "recovery" in probe else None
 
     # Domain-separated labels for this round only. The shared round value,
     # topic names, original UUIDs and local binding revision stay off disk.
@@ -107,14 +117,22 @@ def snapshot(project, conversation, side, round_id):
         require(all(row.get(field) in (None, "true") for field in ("accepted", "closed")))
         jobs[key] = dict(direction=row["direction"], state=row["state"], sync=row.get("sync"),
                          accepted=row.get("accepted") == "true", closed=row.get("closed") == "true")
+        item = locator(run, task)
+        if recovery is not None:
+            tags = recovery.pop(item, None)
+            require(isinstance(tags, dict) and set(tags) == {"progress", "dialogue"},
+                    "缺少完整的进度与问答核对值，请核对原单")
+            jobs[key].update(tags)
         if ready and row["state"] == "submitted":
-            tags = deliveries.pop(locator(run, task), None)
+            tags = deliveries.pop(item, None)
             require(isinstance(tags, dict) and set(tags) == {"delivery", "reviews"},
                     "缺少完整的交付与评审核对值，请核对原单")
             jobs[key].update(tags)
         local.append((key[:12], task[:8]))
     require(not deliveries, "交付核对回执与清单不符，请重新导出")
-    record = dict(format=FORMAT, side=side, round=tag("round"), topic=topic,
+    require(not recovery, "进度与问答核对回执与清单不符，请重新导出")
+    version = RECOVERY_FORMAT if recovery is not None else FORMAT
+    record = dict(format=version, side=side, round=tag("round"), topic=topic,
                   pair=probe.get("pairTag"), state=probe["state"], overlap=probe["overlap"], jobs=jobs)
     validate(record)
     return record, local
@@ -188,6 +206,7 @@ def differences(first, second):
     for record in (first, second):
         validate(record)
     require(first["side"] != second["side"], "缺少另一端记录，请分别提供 A 和 B")
+    require(first["format"] == second["format"], "清单版本不同，请双方用同一版本重新导出")
     a, b = (first, second) if first["side"] == "A" else (second, first)
     require(a["round"] == b["round"], "核对轮次不同，请双方重新导出")
     require(a["topic"] == b["topic"], "项目或主题不同，请核对原绑定")
@@ -218,6 +237,10 @@ def differences(first, second):
             for field, name in (("state", "状态"), ("accepted", "验收"), ("closed", "关闭")):
                 if left[field] != right[field]:
                     reasons.append(name + "不一致")
+            if a["format"] == RECOVERY_FORMAT:
+                for field, name in (("progress", "进度"), ("dialogue", "问答")):
+                    if left[field] != right[field]:
+                        reasons.append(name + "不一致")
             if ready and left["state"] == right["state"] == "submitted":
                 for field, name in (("delivery", "交付记录"), ("reviews", "评审记录")):
                     if left[field] != right[field]:
@@ -229,8 +252,12 @@ def differences(first, second):
 
 def pair_summary(record):
     count = sum(row["state"] == "submitted" for row in record["jobs"].values())
-    result = f"PR/MR 交付与评审记录一致 {count} 单" if count else "仅核对状态，无 PR/MR 交付"
-    return f"两份收件箱记录一致 · {len(record['jobs'])} 单 · {result}"
+    prefix = f"两份收件箱记录一致 · {len(record['jobs'])} 单"
+    result = f"PR/MR 交付与评审记录一致 {count} 单" if count else "无 PR/MR 交付"
+    if record["format"] == RECOVERY_FORMAT:
+        return f"{prefix} · 进度和问答记录一致 · {result}"
+    legacy = result if count else "仅核对状态，" + result
+    return f"{prefix} · {legacy} · 未核对进度和问答"
 
 
 def recovery_counts(records):

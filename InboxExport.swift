@@ -7,13 +7,42 @@ struct InboxTags {
         let delivery, reviews: String
     }
 
+    struct Recovery: Encodable {
+        let progress, dialogue: String
+
+        init(job: DevJob, key: SymmetricKey) throws {
+            // Compare the latest progress and ordered history, including absent
+            // values. Do not let a role or a local sync flag change the tags.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            func tag(_ kind: String, _ rows: [[String]]) throws -> String {
+                let data = try encoder.encode([[job.id.uuidString,kind]] + rows)
+                return HMAC<SHA256>.authenticationCode(for:data,using:key).map { String(format:"%02x",$0) }.joined()
+            }
+            func rows(_ entries: [DevClarification]?, _ side: String) -> [[String]] {
+                (entries ?? []).map { [side,$0.questionId.uuidString,$0.kind?.rawValue ?? "",$0.text] }
+            }
+            var latest = [[String]]()
+            if let p = job.progress {
+                latest.append([String(p.seq),p.phase,p.message,String(p.updatedAt.timeIntervalSinceReferenceDate.bitPattern),
+                               p.answeredThrough?.uuidString ?? ""])
+            }
+            progress = try tag("progress",latest)
+            dialogue = try tag("dialogue",rows(job.questions,"question") + rows(job.answers,"answer"))
+        }
+    }
+
     let round: UUID
     let pair: String
     let deliveries: [UUID:Delivery]
+    let recovery: [UUID:Recovery]
 
-    var scopedDeliveries: [String:Delivery] {
-        var result: [String:Delivery] = [:]
-        for (id,tags) in deliveries {
+    var scopedDeliveries: [String:Delivery] { scoped(deliveries) }
+    var scopedRecovery: [String:Recovery] { scoped(recovery) }
+
+    private func scoped<T>(_ items: [UUID:T]) -> [String:T] {
+        var result: [String:T] = [:]
+        for (id,tags) in items {
             let locator = Data("CodexTeam/inbox/item/1|\(round.uuidString)|\(id.uuidString)".utf8)
             let label = SHA256.hash(data:locator).map { String(format:"%02x",$0) }.joined()
             result[label] = tags
@@ -23,7 +52,7 @@ struct InboxTags {
 }
 
 // Only the file goes through the offline comparison tool. The round and
-// local mapping stay out of the file. See Tests/compare_inbox.py for v2.
+// local mapping stay out of the file. Keep v2 round and job labels stable across formats.
 struct MemberInboxExport {
     enum Side: String, Decodable, Sendable { case coordinator = "A", participant = "B" }
     enum Request { case start, reply(String) }
@@ -56,7 +85,7 @@ struct MemberInboxPayload {
          pending: Set<UUID>, conflicts: Set<UUID>) throws {
         guard !items.isEmpty else { throw Problem("当前主题没有可核对的开发单") }
         let ids = Set(items.map(\.id))
-        guard ids.count == items.count, pending.isSubset(of:ids), conflicts.isSubset(of:ids),
+        guard Set(tags.recovery.keys) == ids, ids.count == items.count, pending.isSubset(of:ids), conflicts.isSubset(of:ids),
               Set(tags.deliveries.keys) == Set(items.filter { $0.job.state == .submitted }.map(\.id))
         else { throw Problem("同步或交付记录与清单不符，请核对原单") }
         let encoder = JSONEncoder()
@@ -86,10 +115,11 @@ struct MemberInboxPayload {
             let delivery = tags.deliveries[job.id]
             rows[label] = .init(direction:job.incoming ? "incoming" : "outgoing",state:job.state.rawValue,
                                 sync:sync?.rawValue,accepted:accepted,closed:closed,
-                                delivery:delivery?.delivery,reviews:delivery?.reviews)
+                                delivery:delivery?.delivery,reviews:delivery?.reviews,
+                                progress:tags.recovery[job.id]?.progress,dialogue:tags.recovery[job.id]?.dialogue)
             labels.append("\(label.prefix(12)) · \(job.id.uuidString.prefix(8))")
         }
-        let record = InboxRecord(format:InboxRecord.version,side:side,round:roundTag,topic:topicTag,
+        let record = InboxRecord(format:InboxRecord.recoveryVersion,side:side,round:roundTag,topic:topicTag,
                                  pair:tags.pair,state:"ready",overlap:pending.intersection(conflicts).count,jobs:rows)
         data = try record.encoded()
         self.side = side

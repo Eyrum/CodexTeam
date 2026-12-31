@@ -9,6 +9,8 @@ struct InboxRecord: Decodable, Sendable {
         let sync: String?
         let accepted, closed: Bool
         let delivery, reviews: String?
+        var progress: String? = nil
+        var dialogue: String? = nil
     }
 
     struct Counts: Equatable, Sendable {
@@ -29,6 +31,7 @@ struct InboxRecord: Decodable, Sendable {
     }
 
     static let version = "CodexTeam.inbox.2"
+    static let recoveryVersion = "CodexTeam.inbox.3"
     private static let limit = 1024 * 1024
     private static var invalid: Problem { Problem("记录格式无效，请保留原文件并重新导出") }
 
@@ -60,9 +63,24 @@ struct InboxRecord: Decodable, Sendable {
         return data
     }
 
+    fileprivate func validateRecovery() throws {
+        switch format {
+        case Self.version:
+            guard jobs.values.allSatisfy({ $0.progress == nil && $0.dialogue == nil })
+            else { throw Self.invalid }
+        case Self.recoveryVersion:
+            guard state == "ready" else { throw Self.invalid }
+            guard jobs.values.allSatisfy({ Self.digest($0.progress) && Self.digest($0.dialogue) })
+            else { throw Problem("进度或问答核对值无效，请重新导出") }
+        default:
+            throw Self.invalid
+        }
+    }
+
     func encoded() throws -> Data {
         if format == "CodexTeam.inbox.1" { throw Problem("旧文件仅含状态，请双方用构建 48 或更新版本重新导出") }
-        guard format == Self.version, Self.digest(round), Self.digest(topic),
+        try validateRecovery()
+        guard Self.digest(round), Self.digest(topic),
               (state == "ready" && Self.digest(pair)) || (state == "waiting" && pair == nil),
               overlap >= 0, overlap <= jobs.values.filter({ $0.sync == "conflict" }).count
         else { throw Self.invalid }
@@ -79,6 +97,10 @@ struct InboxRecord: Decodable, Sendable {
                 "sync":encoder.encode(row.sync), "accepted":encoder.encode(row.accepted),
                 "closed":encoder.encode(row.closed)
             ]
+            if format == Self.recoveryVersion {
+                fields["progress"] = try encoder.encode(row.progress)
+                fields["dialogue"] = try encoder.encode(row.dialogue)
+            }
             if state == "ready" && row.state == "submitted" {
                 guard Self.digest(row.delivery), Self.digest(row.reviews)
                 else { throw Problem("交付或评审核对值无效，请重新导出") }
@@ -124,13 +146,17 @@ struct InboxRecord: Decodable, Sendable {
 struct InboxComparison: Sendable {
     let total, submitted: Int
     private let countsA, countsB: InboxRecord.Counts
+    private let comparedRecovery: Bool
     private(set) var issues: [String]
     var matched: Bool { issues.isEmpty }
 
     var summary: String {
         guard matched else { return "待核对 · \(issues.count) 项" }
-        let result = submitted > 0 ? "PR/MR 交付与评审记录一致 \(submitted) 单" : "仅核对状态，无 PR/MR 交付"
-        return "两份收件箱记录一致 · \(total) 单 · \(result)"
+        let prefix = "两份收件箱记录一致 · \(total) 单"
+        let delivery = submitted > 0 ? "PR/MR 交付与评审记录一致 \(submitted) 单" : "无 PR/MR 交付"
+        if comparedRecovery { return "\(prefix) · 进度和问答记录一致 · \(delivery)" }
+        let legacy = submitted > 0 ? delivery : "仅核对状态，" + delivery
+        return "\(prefix) · \(legacy) · 未核对进度和问答"
     }
 
     // Only compare cached counts while typing. Keep all original pair issues.
@@ -156,6 +182,10 @@ struct InboxComparison: Sendable {
     init(_ first: InboxRecord, _ second: InboxRecord) throws {
         guard first.side != second.side else { throw Problem("缺少另一端记录，请分别提供 A 和 B") }
         let (a,b) = first.side == .coordinator ? (first,second) : (second,first)
+        guard a.format == b.format else { throw Problem("清单版本不同，请双方用同一版本重新导出") }
+        try a.validateRecovery()
+        try b.validateRecovery()
+        comparedRecovery = a.format == InboxRecord.recoveryVersion
         guard a.round == b.round else { throw Problem("核对轮次不同，请双方重新导出") }
         guard a.topic == b.topic else { throw Problem("项目或主题不同，请核对原绑定") }
         let ready = a.state == "ready" && b.state == "ready"
@@ -183,6 +213,10 @@ struct InboxComparison: Sendable {
                 if left.state != right.state { reasons.append("状态不一致") }
                 if left.accepted != right.accepted { reasons.append("验收不一致") }
                 if left.closed != right.closed { reasons.append("关闭不一致") }
+                if ready, comparedRecovery {
+                    if left.progress != right.progress { reasons.append("进度不一致") }
+                    if left.dialogue != right.dialogue { reasons.append("问答不一致") }
+                }
                 if ready, left.state == "submitted", right.state == "submitted" {
                     if left.delivery != right.delivery { reasons.append("交付记录不一致") }
                     if left.reviews != right.reviews { reasons.append("评审记录不一致") }

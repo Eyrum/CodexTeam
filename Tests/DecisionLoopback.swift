@@ -205,7 +205,7 @@ extension InviteLoopback {
             let args = ["Tests/compare_inbox.py","compare",a,b]
             let text = try await runInboxTool(owner,topic:topic,arguments:args,expectFailure:!expected.isEmpty)
             guard text.contains("两份收件箱记录一致") == expected.isEmpty,
-                  text.contains("仅核对状态，无 PR/MR 交付") == expected.isEmpty,
+                  text.contains("进度和问答记录一致 · 无 PR/MR 交付") == expected.isEmpty,
                   expected.allSatisfy({ text.contains($0) }),
                   text.components(separatedBy:"\n").filter({ $0.contains("端 · 全部") }) == counts,
                   !text.contains(a), !text.contains(b) else { throw Problem("双端核对结果与原单不符") }

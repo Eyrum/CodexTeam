@@ -244,10 +244,21 @@ extension InviteLoopback {
         try await discuss(b,"dev_clarify",question)
         try await wait("topic roundtrip question") { ready(original) && a.jobs.first?.unanswered == question }
         try checkUnanswered(true)
+        // The state and question count stay the same when the reply arrives.
+        let scope = original.scope(key:key)
+        let round = UUID().uuidString
+        let unanswered = try await exportInbox(a,topic:original,scope:scope,side:"A",round:round)
         try await discuss(a,"dev_answer",answer)
         try await wait("topic roundtrip answer") { ready(original) && b.jobs.first?.answers == [answer] }
         try checkUnanswered(false)
         print("PASS inbox unanswered questions · both peers, attention intersection and reply clears filter")
+        let answered = try await exportInbox(b,topic:original,scope:scope,side:"B",round:round)
+        let mismatch = try await runInboxTool(a,topic:original,arguments:[
+            "Tests/compare_inbox.py","compare",unanswered,answered
+        ],expectFailure:true)
+        guard mismatch.contains("问答不一致"), !mismatch.contains("进度不一致") else {
+            throw Problem("问答变化未独立识别")
+        }
         try await discuss(b,"dev_request_help",help)
         try await wait("topic roundtrip help") { ready(original) && a.jobs.first?.helpToReview == help }
         let (helpJob,helpBinding) = try current(a)
@@ -347,6 +358,14 @@ extension InviteLoopback {
         try checkIntakeHistory(finalHistory)
         try checkOverview(expectOrder:true,staleBindings:emptyBindings)
         guard peers.map(\.jobs) == saved else { throw Problem("主题往返 · 原单恢复不符") }
+        let fresh = UUID().uuidString
+        let first = try await exportInbox(a,topic:original,scope:scope,side:"A",round:fresh)
+        let second = try await exportInbox(b,topic:original,scope:scope,side:"B",round:fresh)
+        let matched = try await runInboxTool(a,topic:original,arguments:["Tests/compare_inbox.py","compare",first,second])
+        guard matched.contains("进度和问答记录一致"), peers.allSatisfy({ $0.intake.isEmpty }) else {
+            throw Problem("重绑后进度和问答核对异常")
+        }
+        print("PASS E2E dialogue tags · changed reply, restored progress and two rounds")
         let prefix = String(taskID.uuidString.prefix(8))
         let collision = prefix + "-1234-4567-8000-000000000001"
         let otherID = collision == taskID.uuidString ? prefix + "-1234-4567-8000-000000000002" : collision

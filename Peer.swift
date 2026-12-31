@@ -1838,7 +1838,14 @@ extension Peer {
             }
             result[job.id] = try .init(delivery:tag("delivery",fields.current),reviews:tag("reviews",fields.history))
         }
-        return InboxTags(round:round,pair:pair,deliveries:result)
+        let recoveryKey = HKDF<SHA256>.deriveKey(inputKeyMaterial:SymmetricKey(data:secret),
+                                                 salt:Data(pair.utf8),info:Data("CodexTeam/inbox/recovery/1".utf8),
+                                                 outputByteCount:32)
+        var recovery = [UUID:InboxTags.Recovery]()
+        for job in jobs {
+            recovery[job.id] = try InboxTags.Recovery(job:job,key:recoveryKey)
+        }
+        return InboxTags(round:round,pair:pair,deliveries:result,recovery:recovery)
     }
 
     private func developmentCall(_ msg: Packet, reply: @escaping (Bool,String) -> Void) throws {
@@ -1851,6 +1858,7 @@ extension Peer {
                 let pending, conflicts, overlap: Int
                 let pairTag: String?
                 let deliveries: [String:InboxTags.Delivery]?
+                let recovery: [String:InboxTags.Recovery]?
             }
             let conflicts = syncConflicts
             let state = !trustedMode ? "invitation" : !supportsSync ? "unsupported" :
@@ -1862,7 +1870,7 @@ extension Peer {
             }
             let status = Status(state:state,revision:inboxRevision,pending:pendingSync.count,
                                 conflicts:conflicts.count,overlap:conflicts.intersection(pendingSync.keys).count,
-                                pairTag:tags?.pair,deliveries:tags?.scopedDeliveries)
+                                pairTag:tags?.pair,deliveries:tags?.scopedDeliveries,recovery:tags?.scopedRecovery)
             reply(true,String(decoding:try JSONEncoder().encode(status),as:UTF8.self))
             return
         }
