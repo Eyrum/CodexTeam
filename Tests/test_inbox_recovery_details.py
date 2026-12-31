@@ -21,6 +21,19 @@ class RecoveryDetailsTests(unittest.TestCase):
         self.assertIn("提问 2 轮 · 评审 1 轮", report)
         self.assertNotIn("private", report)
 
+    def test_progress_and_reply_counts(self):
+        row = dict(taskId="12345678-private", progressSeq="3", questionCount="2", answerCount="1",
+                   reviewCount="1", reviewReplyCount="0", message="private")
+        self.assertEqual(check_inbox.recovery_details([row]),
+                         ["12345678 · 进度序号 3 · 提问 2 轮 · 评审 1 轮 · 答复 1 轮 · 评审回应 0 轮"])
+        for change in [dict(progressSeq="0"), dict(progressSeq=True), dict(answerCount="3"),
+                       dict(reviewReplyCount="2"), dict(answerCount="-1")]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_inbox.recovery_details([{**row, **change}])
+        del row["questionCount"]
+        with self.assertRaises(ValueError):
+            check_inbox.recovery_details([row])
+
     def test_legacy_and_normal_pending_do_not_imply_replay_or_zero(self):
         rows = [dict(taskId="12345678", sync="pending"), dict(taskId="87654321", reviewCount="0")]
         self.assertEqual(check_inbox.recovery_details(rows), ["87654321 · 评审 0 轮"])
