@@ -65,8 +65,89 @@ class StoreOnce(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def read_api(path):
+    try:
+        raw = subprocess.check_output(["gh", "api", "--hostname", "github.com", path],
+                                      timeout=30, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Unverified("GitHub 请求超时，请检查网络后重试") from None
+    except OSError:
+        raise Unverified("无法启动 gh，请检查安装和执行权限") from None
+    except subprocess.CalledProcessError:
+        raise Unverified("无法读取 PR 或 CI，请核对 gh 登录状态、仓库权限、链接和网络") from None
+    return json.loads(raw, object_pairs_hook=unique_fields)
+
+
+def ci_pages(root, sha, *, checks):
+    label = "检查运行" if checks else "提交状态"
+    endpoint = "check-runs?filter=latest&" if checks else "status?"
+    rows_key = "check_runs" if checks else "statuses"
+    records = {}
+    total = None
+    contexts = set()
+    for page in range(1, 11):
+        where = f"CI {label}第 {page} 页"
+        data = read_api(f"{root}/{endpoint}per_page=100&page={page}")
+        if not isinstance(data, dict):
+            raise Unverified(where + "格式不符")
+        count, rows = data.get("total_count"), data.get(rows_key)
+        if (type(count) is not int or not 0 <= count <= 1000
+                or (total is not None and count != total)
+                or not isinstance(rows, list) or len(rows) != min(100, count - len(records))):
+            raise Unverified(where + "数量变化、分页不完整或超过 1000 项")
+        total = count
+        if not checks and (data.get("sha") != sha or data.get("state") != ("success" if total else "pending")):
+            raise Unverified(where + "提交不符或汇总状态未通过")
+        for index, row in enumerate(rows, 1):
+            item = f"{where}第 {index} 项"
+            key = row.get("id") if isinstance(row, dict) else None
+            if type(key) is not int or key <= 0 or key in records:
+                raise Unverified(item + "编号缺失、无效或重复")
+            name = row.get("name" if checks else "context")
+            stamp = row.get("completed_at" if checks else "updated_at")
+            if (not isinstance(name, str) or not name.strip()
+                    or (stamp is not None and (not isinstance(stamp, str) or not stamp.strip()))):
+                raise Unverified(item + "名称或时间格式不符")
+            if checks:
+                if row.get("head_sha") != sha:
+                    raise Unverified(item + "与交付提交不符")
+                if row.get("status") != "completed" or row.get("conclusion") != "success":
+                    raise Unverified(item + "未明确成功，请核对检查结果")
+            else:
+                if row.get("state") != "success" or name.casefold() in contexts:
+                    raise Unverified(item + "未成功或上下文重复")
+                contexts.add(name.casefold())
+            # A rerun may return the same name and outcome with a new ID.
+            records[key] = (name, stamp)
+        if len(records) == total:
+            return records
+    raise Unverified("CI 分页未完成")
+
+
+def ci_snapshot(upstream, sha):
+    sha = sha.lower()
+    root = f"repos/{upstream}/commits/{sha}"
+    checks = ci_pages(root, sha, checks=True)
+    statuses = ci_pages(root, sha, checks=False)
+    if not checks and not statuses:
+        raise Unverified("未找到该提交的可见 CI 记录，请核对权限和项目要求")
+    return checks, statuses
+
+
+def metadata(args, match):
+    pr = read_api(f"repos/{args.upstream}/pulls/{match[2]}")
+    check_pr(pr, args.upstream, args.fork, args.author, args.base, args.sha, args.task,
+             number=int(match[2]), base_sha=args.base_sha, source_branch=args.source_branch)
+    baseline = pr["base"]["sha"]
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", baseline):
+        raise Unverified("基准提交格式不符")
+    return baseline
+
+
 def main(argv=None):
     parser = VerificationParser(description="从 GitHub 核对开发单 PR 元数据", allow_abbrev=False)
+    parser.add_argument("--require-ci", action="count", default=0,
+                        help="要求 head 上至少一项可见 CI 记录、全部成功且连续两次一致")
     for key in ("upstream", "fork", "author", "sha", "task", "url"):
         parser.add_argument("--"+key, required=True, action=StoreOnce)
     parser.add_argument("--base", action=StoreOnce, help="目标分支，默认 main")
@@ -86,22 +167,16 @@ def main(argv=None):
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)", args.url)
     if not match or match[1] != args.upstream or args.upstream.split("/")[1] in (".",".."):
         parser.exit(2, "请核对上游和 PR 链接\n")
-    try:
-        raw = subprocess.check_output(["gh", "api", "--hostname", "github.com",
-                                       f"repos/{args.upstream}/pulls/{match[2]}"],
-                                      timeout=30, stderr=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise Unverified("GitHub 请求超时，请检查网络后重试") from None
-    except OSError:
-        raise Unverified("无法启动 gh，请检查安装和执行权限") from None
-    except subprocess.CalledProcessError:
-        raise Unverified("无法读取 PR，请核对 gh 登录状态、仓库权限、链接和网络") from None
-    pr = json.loads(raw, object_pairs_hook=unique_fields)
-    check_pr(pr, args.upstream, args.fork, args.author, args.base, args.sha, args.task,
-             number=int(match[2]), base_sha=args.base_sha, source_branch=args.source_branch)
-    baseline = pr["base"]["sha"]
-    if not re.fullmatch(r"[0-9a-fA-F]{40}", baseline):
-        raise Unverified("基准提交格式不符")
+    if args.require_ci > 1:
+        parser.exit(2, "--require-ci 重复，请只保留一份\n")
+    baseline = metadata(args, match)
+    if args.require_ci:
+        checks, statuses = ci_snapshot(args.upstream, args.sha)
+        if (checks, statuses) != ci_snapshot(args.upstream, args.sha):
+            raise Unverified("两次读取的 CI 明细不同，请核对是否有重跑或增减")
+        if metadata(args, match).lower() != baseline.lower():
+            raise Unverified("核对 CI 期间基准提交已变化，请重新审查差异")
+        print(f"可见 CI 两次一致且全部成功 · 检查 {len(checks)} · 提交状态 {len(statuses)}")
     print(f"PR 元数据匹配 · head {args.sha} · base {baseline}")
     if args.source_branch is not None:
         print("PR 来源分支名与约定一致")

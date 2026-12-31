@@ -705,7 +705,9 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 
 重新绑定、修改预期来源、切换核对方式、关闭窗口或查询失败后，需从头核对。检查记录仅在本机窗口展示，不写入原单、不发送给对端。应用不会启动或重跑工作流。历史重跑可用[只读回放](验收方案.md#只读回放已完成的-ci-重跑)单独验收。
 
-数据来自 GitHub 的[检查运行](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)和[提交状态](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference)。应用按提交号读取最新结果，每类最多取 10 页，每页 100 项。超过范围或分页数据不一致时暂停在线验收。这里只能显示当前账号在上游对该 head SHA 可见的结果。请另外核实分支保护规则、合并提交上的检查以及仓库要求的其他测试。`verify_pr.py` 仍只核对 PR 元数据。
+数据来自 GitHub 的[检查运行](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)和[提交状态](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference)。应用按提交号读取最新结果，每类最多取 10 页，每页 100 项。超过范围或分页数据不一致时暂停在线验收。这里只能显示当前账号在上游对该 head SHA 可见的结果。请另外核实分支保护规则、合并提交上的检查以及仓库要求的其他测试。`verify_pr.py` 默认只核对 PR 元数据。
+
+交付要求 CI 全部成功时，在上面的终端核对命令中加 `--require-ci`。脚本按上游仓库和交付 head SHA 连续两次读取最新检查运行和提交状态，读取前后分别核对 PR 与基准提交。两类合计至少一项，每项都须明确成功。无记录、进行中、跳过、中性、失败、两次读到不同的运行编号或结果都会暂停核对。输出仅包含数量与提交号。两次读取之间或结束后的变化可能无法发现，仍需本人核对必需检查和实际测试。
 
 ### 开发单 MCP 工具
 
