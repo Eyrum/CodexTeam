@@ -138,6 +138,10 @@ func testDevInbox() throws {
     precondition(RecoveryOverview([item(seen),item(replied)]).visible(.all,missingReplyOnly:true).isEmpty)
     print("PASS recovery missing replies · questions, help, reviews and intersecting filters")
     print("PASS recovery overview · overlapping counts, progress and open questions")
+    let mixed = RecoveryOverview([item(closed,.conflict),item(replied,.pending)],
+                                 pendingIDs:[closed.id,replied.id,UUID()])
+    precondition(mixed.pending == 2 && mixed.conflicts == 1 && mixed.sync == 2)
+    precondition(mixed.alsoPending == [closed.id] && recovered.alsoPending.isEmpty && recovered.pending == 0)
     let replayCases: [(Item.Sync, Bool, Item.Attention?)] = [
         (.pending, true, nil), (.pending, false, .restoreBinding), (.conflict, true, .conflict)
     ]

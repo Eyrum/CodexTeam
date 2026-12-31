@@ -1312,7 +1312,7 @@ extension Peer {
     func recoveryOverview(for binding: UUID) -> RecoveryOverview? {
         guard binding == bindingID, online, supportsSync, topic != nil, !waitingForTopic,
               !invites.pending else { return nil }
-        return RecoveryOverview(inbox)
+        return RecoveryOverview(inbox,pendingIDs:Set(pendingSync.keys))
     }
 
     var inbox: [DevInboxItem] {

@@ -206,7 +206,16 @@ struct RecoveryOverview {
     let rows: [Row]
     let attention, sync, closed: Int
 
-    init(_ items: [DevInboxItem]) {
+    let conflicts: Int
+    let alsoPending: Set<UUID>
+    var pending: Int { sync - conflicts + alsoPending.count }
+
+    init(_ items: [DevInboxItem], pendingIDs: Set<UUID> = []) {
+        // A conflict masks the pending marker in the list, but the local
+        // revision can still be awaiting confirmation for that same task.
+        let conflicted = items.filter { $0.sync == .conflict }
+        conflicts = conflicted.count
+        alsoPending = pendingIDs.intersection(conflicted.map(\.id))
         rows = items.map(Row.init)
         attention = rows.filter { $0.groups.contains(.attention) }.count
         sync = rows.filter { $0.groups.contains(.sync) }.count
