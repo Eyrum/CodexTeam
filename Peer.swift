@@ -1941,7 +1941,12 @@ extension Peer {
                 return
             }
             if ["dev_claim","dev_progress","dev_report","dev_block"].contains(msg.kind) {
-                if msg.kind == "dev_claim" { try requireClaimReady() }
+                if msg.kind == "dev_claim" {
+                    try requireClaimReady()
+                    if let revision = fields["wakeRevision"], revision != inboxRevision.uuidString {
+                        throw Problem("唤醒时的主题绑定已变化，请核对原单后手动领取")
+                    }
+                }
                 try checkEdits(id)
                 guard supports(item) else { throw Problem("此单需双方升级并使用可信连接") }
                 let changed = try item.changing(msg.kind,fields)
@@ -2108,7 +2113,7 @@ extension Peer {
         guard !wakeCancelled, link === connection, self.scope == scope, topic == plan.topic else {
             throw Problem("连接或主题已变化，请重新确认")
         }
-        let process = try plan.process(cli:cli, executable:executable, network:network)
+        let process = try plan.process(cli:cli, executable:executable, network:network, revision:binding)
         let output = Pipe()
         process.standardOutput = output
         let threadKey = wakeKey(item.id.uuidString)

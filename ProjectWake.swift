@@ -156,11 +156,13 @@ struct ProjectWake: Sendable {
         """
     }
 
-    func process(cli: String, executable: String, network: Codex.Network) throws -> Process {
+    func process(cli: String, executable: String, network: Codex.Network, revision: UUID) throws -> Process {
         let names = ["dev_claim","dev_progress"]
         let tools = names.map { "\($0)={approval_mode=\"approve\"}" }.joined(separator:",")
         let quoted = String(decoding: try JSONEncoder().encode(executable), as:UTF8.self).replacingOccurrences(of:"\\/",with:"/")
-        let env = try JSONEncoder().encode(binding).base64EncodedString()
+        var launch = binding
+        launch["wakeRevision"] = revision.uuidString
+        let env = try JSONEncoder().encode(launch).base64EncodedString()
         let config = """
         mcp_servers.codex_team={command=\(quoted),args=["--mcp"],env={CODEX_TEAM_WAKE="\(env)"},env_vars=["TEAM_BOX"],required=true,tool_timeout_sec=30,enabled_tools=[\(names.map { "\"\($0)\"" }.joined(separator:","))],tools={\(tools)}}
         """

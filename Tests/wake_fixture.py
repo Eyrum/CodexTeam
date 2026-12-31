@@ -44,6 +44,7 @@ def wake(args):
         raise ValueError("unexpected fixture application")
     token = config[2]
     binding = json.loads(base64.b64decode(token, validate=True))
+    revision = str(UUID(binding.pop("wakeRevision")))
     if set(binding) != {"taskId", "projectId", "conversationId", "repository"} or (
         binding["projectId"], binding["conversationId"], binding["repository"]
     ) != ("fixture", "wake", "fixture-org/demo"):
@@ -112,6 +113,15 @@ def wake(args):
         (inbox.parent / "wake-scope-verified").write_text(binding["taskId"], encoding="utf-8")
 
     event("thread.started", thread_id=str(uuid4()))
+    # A legacy launch without a revision cannot fall back to a manual claim.
+    old_token = base64.b64encode(json.dumps(binding).encode()).decode()
+    for arguments, launch, reason in (
+        (binding, old_token, "唤醒会话缺少绑定信息，请核对原单后手动领取"),
+        (dict(binding, wakeRevision=revision), token, "开发单参数无效"),
+    ):
+        denied = mcp_call("dev_claim", arguments, launch)
+        if denied.get("isError") is not True or denied["content"][0]["text"] != reason:
+            raise ValueError("unexpected wake revision result")
     job = mcp("dev_claim", binding)
     if binding["taskId"] not in args[22] or job["text"] in args[22]:
         raise ValueError("unexpected fixture prompt")

@@ -23,11 +23,14 @@ extension InviteLoopback {
         }
         let request = #"""
         import json
+        import os
         import subprocess
         import sys
         sys.path.insert(0, "Tests")
         from check_inbox import APP
-        name, fields, rejection, expected = sys.argv[1:]
+        name, fields, rejection, expected, wake = sys.argv[1:]
+        if wake:
+            os.environ["CODEX_TEAM_WAKE"] = wake
         request = dict(jsonrpc="2.0", id=1, method="tools/call",
                        params=dict(name=name, arguments=json.loads(fields)))
         raw = subprocess.check_output([APP, "--mcp"], input=json.dumps(request) + "\n", text=True, timeout=10)
@@ -46,9 +49,9 @@ extension InviteLoopback {
         print("ok")
         """#
         func callMCP(_ peer: Peer, _ name: String, _ fields: [String:String],
-                     rejection: String = "", expected: String = "") async throws {
+                     rejection: String = "", expected: String = "", wake: String = "") async throws {
             let json = String(decoding:try JSONEncoder().encode(fields),as:UTF8.self)
-            let output = try await runInboxTool(peer,topic:original,arguments:["-c",request,name,json,rejection,expected])
+            let output = try await runInboxTool(peer,topic:original,arguments:["-c",request,name,json,rejection,expected,wake])
             guard output == "ok\n" else { throw Problem("主题往返 · \(name) 回执不符") }
         }
         func mcp(_ peer: Peer, _ name: String, _ fields: [String:String], topic: Topic? = nil,
@@ -375,6 +378,36 @@ extension InviteLoopback {
         print("PASS E2E recovery overview · both peers, waiting gate, scoped search and restored order counts")
         print("PASS E2E recovery filters · both roles, overlapping groups, pending receipts and recovered original counts")
         print("PASS E2E topic roundtrip · stale intake, empty inbox, scoped refusal, reconnect and restored order")
+
+        // The second order is still pending. Delay the first automatic claim
+        // until a remote rebind has restored exactly the same topic and job.
+        guard let job = b.jobs.first(where:{ $0.id.uuidString == otherID }), let revision = b.wakeBinding
+        else { throw Problem("唤醒核对 · 缺少待批准单或绑定") }
+        let fields = ["taskId":otherID, "repository":repository,
+                      "projectId":original.projectId, "conversationId":original.conversationId]
+        var launch = fields
+        launch["wakeRevision"] = revision.uuidString
+        let stale = try JSONEncoder().encode(launch).base64EncodedString()
+        try b.decide(job,approve:true,binding:revision)
+        try await wait("wake approval delivered") {
+            ready(original) && a.jobs.contains { $0.id == job.id && $0.state == .approved }
+        }
+        try a.bind(nil)
+        try await wait("wake remote unbound") { b.waitingForTopic }
+        try a.bind(original)
+        try await wait("wake remote rebound") { ready(original) && b.inboxRevision != revision }
+        let approved = peers.map(\.jobs)
+        try await callMCP(b,"dev_claim",fields,rejection:"唤醒时的主题绑定已变化，请核对原单后手动领取",wake:stale)
+        guard peers.map(\.jobs) == approved, b.intake.isEmpty, ready(original) else {
+            throw Problem("旧会话领取改变了原单或接单状态")
+        }
+        try await callMCP(b,"dev_claim",fields)
+        try await wait("wake manual recovery") {
+            ready(original) && peers.allSatisfy { peer in
+                peer.jobs.contains { $0.id == job.id && $0.state == .claimed }
+            }
+        }
+        print("PASS E2E wake rebind · old automatic claim refused, manual recovery confirmed on both peers")
     }
 
     static func checkIntake() async throws {

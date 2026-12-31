@@ -151,10 +151,17 @@ enum Bridge {
 
     static func call(_ name: String, _ args: [String:Any]) throws -> Packet {
         guard let fields = args as? [String:String] else { throw Problem("参数须为字符串") }
+        var wakeRevision: String?
         if let token = ProcessInfo.processInfo.environment["CODEX_TEAM_WAKE"] {
             guard let data = Data(base64Encoded:token),
                   let binding = try? JSONDecoder().decode([String:String].self,from:data),
                   ProjectWake.allowed(name,fields,binding) else { throw Problem("唤醒会话仅可领取本单和上报进度") }
+            if name == "dev_claim" {
+                guard let revision = binding["wakeRevision"], UUID(uuidString:revision) != nil else {
+                    throw Problem("唤醒会话缺少绑定信息，请核对原单后手动领取")
+                }
+                wakeRevision = revision
+            }
         }
         let id = UUID()
         let msg: Packet
@@ -167,7 +174,10 @@ enum Bridge {
                 throw Problem("开发单参数无效")
             }
             let topic = try Topic(fields["projectId"] ?? "", fields["conversationId"] ?? "")
-            let data = try JSONEncoder().encode(fields)
+            // The launch revision is local metadata. Never accept it as a tool argument.
+            var local = fields
+            if let wakeRevision { local["wakeRevision"] = wakeRevision }
+            let data = try JSONEncoder().encode(local)
             msg = Packet(id:id, kind:name, text:String(decoding:data,as:UTF8.self), topic:topic)
         } else {
             guard let kind = kinds[name],
