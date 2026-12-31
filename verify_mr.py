@@ -7,6 +7,7 @@ import math
 import re
 import sys
 import warnings
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote
@@ -54,6 +55,27 @@ class StoreOnce(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def validate_requirements(args):
+    # Expectations are local comparisons only. Never put their values in
+    # request paths or error messages, even for invalid command lines.
+    for flag, entries in (("--require-gate", args.require_gate),
+                          ("--require-status", args.require_status),
+                          ("--require-run", args.require_run)):
+        require(all(row[-1].strip() and row[-1].isprintable() for row in entries),
+                f"{flag} 名称或上下文为空或含不可打印字符")
+        require(len(set(map(tuple, entries))) == len(entries), f"{flag} 重复，请核对约定项目")
+    require(all(kind in ("FLOW", "CODE_SCAN") for kind, _ in args.require_gate),
+            "--require-gate 需要 FLOW 或 CODE_SCAN")
+    require(all(side in ("source", "target") for side, _ in args.require_status),
+            "--require-status 需要 source 或 target")
+    # The MR response must have one unique record per status context.
+    require(len({context for _, context in args.require_status}) == len(args.require_status),
+            "--require-status 上下文重复，请核对写回仓库")
+    require(not args.require_run or args.checks_in, "--require-run 需要用 --checks-in 指定仓库")
+    require(all(kind in ("User", "Bot") and identifier(writer) for kind, writer, _ in args.require_run),
+            "--require-run 需要 User 或 Bot 和有效的写入人 ID")
+
+
 def arguments(argv):
     parser = VerificationParser(allow_abbrev=False, description="只读核对云效中心版 Codeup MR 与当前版本的 CI")
     for key in ("organization", "upstream", "url", "author-id", "source-branch", "base", "task", "sha"):
@@ -63,7 +85,14 @@ def arguments(argv):
     parser.add_argument("--base-sha", action=StoreOnce, help="复核时填首次读取的目标分支提交")
     parser.add_argument("--checks-in", choices=("source", "target"), action=StoreOnce,
                         help="额外核对来源库或目标库中该源提交的全部可见 Check Run")
+    parser.add_argument("--require-gate", nargs=2, metavar=("KIND", "NAME"), action="append", default=[],
+                        help="按 FLOW 或 CODE_SCAN 和完整任务名核对必需检查，可重复")
+    parser.add_argument("--require-status", nargs=2, metavar=("SIDE", "CONTEXT"), action="append", default=[],
+                        help="按 source 或 target 和完整上下文核对必需提交状态，可重复")
+    parser.add_argument("--require-run", nargs=3, metavar=("TYPE", "ID", "NAME"), action="append", default=[],
+                        help="按 User 或 Bot、写入人 ID 和完整名称核对必需 Check Run，需 --checks-in，可重复")
     args = parser.parse_args(argv)
+    validate_requirements(args)
     require(identifier(args.organization) and identifier(args.author_id)
             and number(args.source_id) and number(args.target_id), "请核对组织、作者和仓库 ID")
     require(args.upstream.startswith("codeup:") and len(args.upstream) <= 512, "上游必须是 Codeup 仓库标识")
@@ -303,7 +332,7 @@ def check_ci(ci, args, observed=None):
         name = item["taskName"]
         require(isinstance(name, str) and name.strip() and (kind, name) not in seen, "检查名称缺失或重复")
         seen.add((kind, name))
-    contexts, ids = set(), set()
+    contexts, ids = {}, set()
     for item in statuses:
         require(item["ciTestCheckType"] == "COMMIT_STATUS" and item["state"] == "success"
                 and number(item["projectId"]) and item["projectId"] in (args.source_id, args.target_id)
@@ -311,8 +340,20 @@ def check_ci(ci, args, observed=None):
         context = item["context"]
         require(isinstance(context, str) and context.strip() and context not in contexts
                 and number(item["id"]) and item["id"] not in ids, "提交状态标识缺失或重复")
-        contexts.add(context)
+        contexts[context] = item["projectId"]
         ids.add(item["id"])
+    for index, (kind, name) in enumerate(args.require_gate, 1):
+        require((kind, name) in seen, f"第 {index} 项约定检查缺失，请核对检查类型、任务名和可见权限")
+    for index, (side, context) in enumerate(args.require_status, 1):
+        project = args.source_id if side == "source" else args.target_id
+        require(contexts.get(context) == project,
+                f"第 {index} 项约定提交状态缺失，请核对仓库、上下文和可见权限")
+    if args.require_run:
+        # A repository may report runs independently of the MR's tiled list.
+        available = Counter((run.writer_type, run.writer, run.name) for run in (observed or {}).values())
+        for index, entry in enumerate(args.require_run, 1):
+            require(available[tuple(entry)] == 1,
+                    f"第 {index} 项约定 Check Run 未唯一匹配，请核对写入人、名称和重跑记录")
     return count
 
 
@@ -418,6 +459,9 @@ def main(argv=None):
     if runs:
         location = "来源库" if args.checks_in == "source" else "目标库"
         print(f"{location}该提交可见的 {runs} 项 Check Run 均成功，两次读取一致。")
+    if args.require_gate or args.require_status or args.require_run:
+        print(f"约定项目均已核对 · 流水线及代码扫描 {len(args.require_gate)} · "
+              f"提交状态 {len(args.require_status)} · Check Run {len(args.require_run)}")
     print(f"当前版本可核对的 {count} 项 CI 两次读取一致，均已通过。{result.merge_summary()}。")
     print(f"请独立审查差异、测试与合并要求，验收前复核并传入 --base-sha {result.base}")
     return 0

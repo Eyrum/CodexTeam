@@ -372,6 +372,34 @@ class PlatformCLI(unittest.TestCase):
         self.rejected(self.invoke(CODEUP_COMMAND, args, snapshot + codeup_ci(status="FAIL", runs=rows)), "CI 失败")
         print("PASS platform CLI · Codeup CI recheck")
 
+    def test_codeup_required_ci(self):
+        required = ["--require-gate", "FLOW", "build", "--require-status", "target", "fixture-test",
+                    "--require-run", "Bot", "fixture-ci", "fixture-101"]
+        args = CODEUP_ARGS + ["--checks-in", "source"] + required
+        # The required run is only on the last page and not embedded in the MR.
+        rows = [codeup_run(index, 42) for index in range(1, 102)]
+        snapshot = codeup_snapshot() + codeup_ci()
+        pages = codeup_pages(42, rows)
+        sequence = snapshot + pages + codeup_pages(42, rows[::-1]) + snapshot
+        result = self.invoke(CODEUP_COMMAND, args, sequence)
+        self.checked_base(result, "约定项目均已核对 · 流水线及代码扫描 1 · 提交状态 1 · Check Run 1")
+        self.assertNotIn("fixture-ci", result.stdout)
+
+        self.rejected(self.invoke(CODEUP_COMMAND, CODEUP_ARGS + required, []), "需要用 --checks-in")
+        self.rejected(self.invoke(CODEUP_COMMAND, args + required[:3], []), "--require-gate 重复")
+        for key, replacement, reason in [
+            ("FLOW", "CODE_SCAN", "约定检查缺失"),
+            ("target", "source", "约定提交状态缺失"),
+            ("fixture-ci", TOKEN, "约定 Check Run 未唯一匹配"),
+        ]:
+            with self.subTest(key=key):
+                wrong = [replacement if part == key else part for part in args]
+                self.rejected(self.invoke(CODEUP_COMMAND, wrong, snapshot + pages), reason)
+        new_ci = codeup_ci()
+        new_ci[0][1]["checkList"][0]["taskName"] = TOKEN
+        self.rejected(self.invoke(CODEUP_COMMAND, args, sequence[:-1] + new_ci), "约定检查缺失")
+        print("PASS platform CLI · Codeup required CI")
+
 
 if __name__ == "__main__":
     if sys.argv[1:2] in (["--fixture-gh"], ["--fixture-github"], ["--fixture-codeup"]):
