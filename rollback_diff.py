@@ -27,7 +27,7 @@ def fingerprint(fields):
 def read_events(db):
     # Compare the stored payload verbatim, including legacy event formats.
     events = {}
-    for scope, event, raw, pending in db.execute("SELECT s,i,j,p FROM e"):
+    for scope, event, raw, pending in db.execute("SELECT s,i,j,p FROM e ORDER BY rowid"):
         key = (scope, event)
         if key in events or not all(isinstance(v, str) for v in (scope, event, raw)):
             raise ValueError("invalid event")
@@ -35,6 +35,22 @@ def read_events(db):
             raise ValueError("invalid confirmation flag")
         events[key] = (hashlib.sha256(raw.encode("utf-8")).digest(), pending)
     return events
+
+
+def reordered_scopes(before, after):
+    # HistoryStore displays events by rowid within a scope. Compare only
+    # surviving IDs, ignoring renumbering and interleaving across scopes.
+    ranks = {key: position for position, key in enumerate(before)}
+    last = {}
+    changed = set()
+    for key in after:
+        if key not in ranks:
+            continue
+        scope = key[0]
+        if ranks[key] < last.get(scope, -1):
+            changed.add(scope)
+        last[scope] = ranks[key]
+    return len(changed)
 
 
 def read_plans(db):
@@ -133,8 +149,11 @@ def compare(before, after, *, expected=(None, None)):
                 lines.append(f"{label}新增 {len(right.keys() - left.keys())} 条 · 缺少 {len(left.keys() - right.keys())} 条 · 变化 {edits} 条")
     old_unconfirmed = sum(flag for _, flag in old_events.values())
     new_unconfirmed = sum(flag for _, flag in new_events.values())
-    unresolved = bool(old_unconfirmed or new_unconfirmed)
-    if unresolved:
+    reordered = reordered_scopes(old_events, new_events)
+    if reordered:
+        lines.append(f"原有共享事件相对顺序变化 {reordered} 个分区")
+    unresolved = bool(reordered or old_unconfirmed or new_unconfirmed)
+    if old_unconfirmed or new_unconfirmed:
         lines.append(f"未确认共享事件 · 升级前 {old_unconfirmed} 条 · 升级后 {new_unconfirmed} 条")
     for title, jobs, has_conflicts in (("升级前", old, old_conflicts), ("升级后", new, new_conflicts)):
         pending = sum("待发版本" in fields for fields in jobs.values())

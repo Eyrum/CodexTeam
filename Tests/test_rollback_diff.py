@@ -149,6 +149,23 @@ class RollbackDiffTests(unittest.TestCase):
         self.before = self.save("conflict")
         self.assertIn("升级后待发 0 单 · 接收冲突 1 单", self.report(self.save("conflict-again"), 1))
 
+    def test_event_order_is_local_to_each_scope(self):
+        self.db.executemany("INSERT INTO e VALUES(?,?,'private-content',0)",
+                            [(scope, event) for scope in ("private-a", "private-b")
+                             for event in ("first", "second", "third")])
+        self.before = self.save("ordered")
+        self.db.execute("UPDATE e SET rowid=rowid+20 WHERE s='private-a'")
+        self.report(self.save("interleaved"), 0)
+        self.db.execute("UPDATE e SET rowid=rowid+50 WHERE i='first'")
+        result = self.report(self.save("reversed"), 1)
+        self.assertIn("原有共享事件相对顺序变化 2 个分区", result)
+        self.assertIn("存储内容或确认标记变化 0 条", result)
+        self.db.execute("DELETE FROM e WHERE i='first' AND s='private-a'")
+        self.assertIn("相对顺序变化 1 个分区", self.report(self.save("partial"), 1))
+        self.db.execute("DELETE FROM e WHERE i='first'")
+        self.db.execute("INSERT INTO e VALUES('private-a','new','private-content',0)")
+        self.assertNotIn("相对顺序变化", self.report(self.save("replacement"), 1))
+
     def test_confirmed_event_content_and_scope_changes(self):
         self.db.execute("INSERT INTO e VALUES('private-scope','private-id','private-event',0)")
         self.before = self.save("original-events")
