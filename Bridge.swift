@@ -146,7 +146,7 @@ enum Bridge {
         "dev_block": ("本机领取后无法交付，用 text 回报可共享原因并结束本单。可信断线后若返回 syncPending=true 表示已存本机，等待对端确认。", ["taskId","text"])
     ]
 
-    private static let optionalFields = ["dev_submit":["taskId"], "dev_list":["filter"], "dev_sync_status":["roundId"],
+    private static let optionalFields = ["dev_submit":["taskId"], "dev_list":["filter"], "dev_sync_status":["roundId","includeIntake"],
                                          "dev_respond_review":["headSHA","tests"]]
 
     static func call(_ name: String, _ args: [String:Any]) throws -> Packet {
@@ -262,6 +262,8 @@ enum Bridge {
                     }
                     if name == "dev_sync_status" {
                         properties["roundId"] = ["type":"string","format":"uuid"]
+                        properties["includeIntake"] = ["type":"string","enum":["true"],
+                            "description":"传入字符串 true 可只读核对本机主连接文本任务、共享评审、新开发单开关及读取标记。不会更改开关或查询对端权限。"] as [String:Any]
                     }
                     if name == "dev_progress" {
                         properties["phase"] = ["type":"string", "enum":DevProgress.phases] as [String:Any]
