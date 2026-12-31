@@ -23,6 +23,28 @@ class TestInboxCheck(unittest.TestCase):
             check_inbox.check("fixture", "inbox", **options)
         return out.getvalue()
 
+    def test_build_baseline_requires_matching_local_tool_and_expected_remote(self):
+        local = dict(version="0.9.0-alpha.40", build="72")
+        tool = dict(local, state="matched")
+        self.status.update(local=local, remote=dict(build="69"), mcp=tool)
+        options = dict(require_ready=True, expect_builds=["72", "69"], expect=[0, 0, 0, 0])
+        self.assertIn("双方应用构建号符合预期", self.audit(self.sync, self.sync, **options))
+        for fields, reason in [(dict(local=dict(local, build="69")), "本机应用构建号"),
+                               (dict(remote={}), "对端应用构建号"), (dict(remote=local), "对端应用构建号"),
+                               (dict(mcp={}), "MCP"), (dict(mcp=dict(tool, state="different")), "MCP"),
+                               (dict(mcp=dict(tool, build="71")), "MCP"),
+                               (dict(mcp=dict(tool, version="0.9.0")), "MCP")]:
+            with self.subTest(fields=fields), patch.dict(self.status, fields), self.assertRaisesRegex(ValueError, reason):
+                self.audit(self.sync, self.sync, **options)
+
+    def test_invalid_build_baselines_stop_before_query(self):
+        for values in (["0", "72"], ["072", "72"], ["72", "７２"], ["72", "1234567890"],
+                       ["72", "69", "--expect-builds", "72", "72"]):
+            result = subprocess.run([sys.executable, "-B", check_inbox.__file__, "fixture", "inbox",
+                                     "--expect-builds", *values], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+
     def test_require_ready(self):
         self.assertIn("PASS", self.audit(self.sync, self.sync, require_ready=True))
         for state in ("waiting", "unsupported", "invitation", None):

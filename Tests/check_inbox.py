@@ -224,7 +224,25 @@ def check_rounds(rows, expectations):
             raise ValueError(f"{prefix} {label}轮数不符，预期 {count}，实际 {actual}")
 
 
-def check(project, conversation, *, require_ready=False, expect=None, expect_rounds=None):
+def build_number(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", value):
+        raise argparse.ArgumentTypeError("构建号须为 1–9 位半角正整数，不能有前导零")
+    return value
+
+
+def check_builds(status, expected):
+    local, remote = expected
+    app, tool = status["local"], status.get("mcp", {})
+    if app.get("build") != local:
+        raise ValueError("本机应用构建号缺失或与预期不符")
+    if status.get("remote", {}).get("build") != remote:
+        raise ValueError("对端应用构建号缺失或与预期不符")
+    if (tool.get("state") != "matched" or tool.get("build") != local
+            or not app.get("version") or tool.get("version") != app["version"]):
+        raise ValueError("无法确认本次脚本 MCP 与本机应用版本及构建号一致，请核对应用路径")
+
+
+def check(project, conversation, *, require_ready=False, expect=None, expect_rounds=None, expect_builds=None):
     start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start.get(side, {})
@@ -233,6 +251,9 @@ def check(project, conversation, *, require_ready=False, expect=None, expect_rou
     comparison = {"matched": "与本机应用一致", "different": "与本机应用不同，请检查 MCP 路径并重启 Codex"}
     print("本次脚本 MCP", tool.get("version", "未知"), tool.get("build", "未知"),
           comparison.get(tool.get("state"), "版本信息不全，请核对本机应用与 MCP 配置"))
+    if expect_builds is not None:
+        check_builds(start, expect_builds)
+        print("双方应用构建号符合预期，本次脚本 MCP 与本机应用一致")
     print("可信连接" if start["trusted"] else "普通邀请")
     print(summary)
     labels = task_labels(rows)
@@ -261,6 +282,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="只读核对当前绑定主题的开发单筛选", allow_abbrev=False)
     parser.add_argument("projectId")
     parser.add_argument("conversationId")
+    parser.add_argument("--expect-builds", action=StoreOnce, nargs=2, type=build_number, metavar=("LOCAL", "REMOTE"),
+                        help="核对本机、对端构建号，并要求本次脚本 MCP 与本机应用一致")
     parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
     parser.add_argument("--expect", action=StoreOnce, nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
                         help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
@@ -269,6 +292,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect,
-              expect_rounds=args.expect_rounds)
+              expect_rounds=args.expect_rounds, expect_builds=args.expect_builds)
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError) as exc:
         sys.exit(f"未通过 · {exc}")
