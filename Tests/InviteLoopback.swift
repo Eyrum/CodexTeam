@@ -328,6 +328,16 @@ private actor DelayedTrustStore: DeviceKeyStore {
         let other = try Topic("CodexTeam", "other")
         try a.host(address: "127.0.0.1", key: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }, port: 0)
         try await wait("listener") { !a.invitation.isEmpty }
+        // Reach the deadline before the queued network callbacks run.
+        let handshakeStart = ContinuousClock.now
+        b.testConnectionTime = handshakeStart
+        try b.join(a.invitation)
+        b.testConnectionTime = handshakeStart.advanced(by:.seconds(12))
+        try await wait("expired handshake") { b.status == "连接超时" }
+        precondition(!b.online && b.remoteInfo == nil && b.trustCode == nil && b.intake.isEmpty)
+        b.testConnectionTime = nil
+        try a.host(address:"127.0.0.1",key:SymmetricKey(size:.bits256).withUnsafeBytes { Data($0) },port:0)
+        try await wait("fresh listener") { !a.invitation.isEmpty }
         try b.join(a.invitation)
         try await wait("hello") { a.invites.supported && b.invites.supported }
         precondition(a.supportsDevelopment && b.supportsDevelopment)
@@ -335,6 +345,7 @@ private actor DelayedTrustStore: DeviceKeyStore {
             precondition(node.remoteInfo == RuntimeInfo.local && !node.canRetry)
             precondition(node.remoteInfo?.label != "未知" && node.supportsProgress)
         }
+        print("PASS handshake deadline · expired callback rejected and fresh connection accepted")
         let firstCode = a.trustCode!
         precondition(firstCode == b.trustCode)
         a.confirmTrust(firstCode)

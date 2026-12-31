@@ -971,14 +971,29 @@ struct RuntimeInfo: Encodable, Equatable {
         connect(NWConnection(host: .ipv4(ip), port: port, using: .tcp), host: false)
     }
 
+    private var handshakeDeadline = ContinuousClock.now
+
+    // A network callback can reach the main actor before the timeout task
+    // after wake. Only the current connection may finish its handshake.
+    private func acceptsCallback(_ c: NWConnection) -> Bool {
+        guard link === c else { return false }
+        guard online || connectionTime < handshakeDeadline else {
+            connectionLost("连接超时")
+            return false
+        }
+        return true
+    }
+
     private func connect(_ c: NWConnection, host: Bool) {
+        let deadline = connectionTime.advanced(by:.seconds(12))
+        handshakeDeadline = deadline
         status = "正在验证对端…"
         link = c
         tx = 0
         rx = 0
         c.stateUpdateHandler = { [weak self, weak c] state in
             DispatchQueue.main.async { [weak self, weak c] in
-                guard let self, let c, self.link === c else { return }
+                guard let self, let c, self.acceptsCallback(c) else { return }
                 switch state {
                 case .ready where self.sender == nil: self.handshake(c, host: host)
                 case .waiting where self.online && self.canRetry: self.connectionLost("网络连接中断")
@@ -988,15 +1003,17 @@ struct RuntimeInfo: Encodable, Equatable {
             }
         }
         c.start(queue: .main)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak c] in
-            if let self, let c, self.link === c, !self.online { self.connectionLost("连接超时") }
+        Task { [weak self, weak c] in
+            try await Task.sleep(until:deadline,clock:.continuous)
+            guard let self, let c, self.link === c, !self.online else { return }
+            self.connectionLost("连接超时")
         }
     }
 
     private func read(_ c: NWConnection, size: Int, then: @escaping @MainActor (Data) throws -> Void) {
         c.receive(minimumIncompleteLength: size, maximumLength: size) { [weak self, weak c] data, _, _, _ in
             DispatchQueue.main.async { [weak self, weak c] in
-                guard let self, let c, self.link === c else { return }
+                guard let self, let c, self.acceptsCallback(c) else { return }
                 guard let data, data.count == size else { self.connectionLost("连接已关闭"); return }
                 do { try then(data) }
                 catch { self.connectionLost("配对失败或消息校验失败", authenticationFailed: true) }
