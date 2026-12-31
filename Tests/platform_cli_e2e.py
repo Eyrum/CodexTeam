@@ -61,6 +61,8 @@ def serve_fixture(mode, args):
         return body, options[0] if options else {}
 
     if mode == "--fixture-gh":
+        # Each gh request starts a new process in this invocation.
+        exchanges = exchanges[len(trace.read_text(encoding="utf-8").splitlines()):]
         body, options = next_response(args)
         if options:
             raise AssertionError("unexpected response options for gh")
@@ -263,6 +265,19 @@ class PlatformCLI(unittest.TestCase):
         self.rejected(self.invoke(command, args, [[GH_REQUEST, duplicate]]), "重复字段")
         self.rejected(self.invoke(command, args, [[GH_REQUEST, "gh-error"]]), "无法读取 PR")
         print("PASS platform CLI · GitHub source branch")
+        strict = recheck + ["--require-ci"]
+        commit = f"repos/fixture/upstream/commits/{HEAD}"
+        checks = GH_REQUEST[:-1] + [commit + "/check-runs?filter=latest&per_page=100&page=1"]
+        statuses = GH_REQUEST[:-1] + [commit + "/status?per_page=100&page=1"]
+        run = dict(id=5, head_sha=HEAD, name=TOKEN, status="completed", conclusion="success")
+        ci = [[checks, dict(total_count=1, check_runs=[run])],
+              [statuses, dict(total_count=0, sha=HEAD, state="pending", statuses=[])]]
+        self.checked_base(self.invoke(command, strict, github_pr() + ci * 2 + github_pr()), "可见 CI")
+        self.rejected(self.invoke(command, strict, github_pr() + ci * 2 + github_pr(head=MOVED)), "head SHA")
+        self.rejected(self.invoke(command, strict, github_pr() + [[checks, "gh-error"]]), "无法读取")
+        repeated = self.invoke(command, strict + ["--require-ci"], [])
+        self.assertEqual(repeated.returncode, 2)
+        self.assertIn("--require-ci 重复", repeated.stderr)
         print("PASS platform CLI · GitHub recheck")
 
     def test_codeup_delivery_ci_and_recheck(self):
