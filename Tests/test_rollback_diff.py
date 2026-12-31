@@ -17,6 +17,7 @@ import rollback_diff
 TASK = "AAAAAAAA-1234-4321-8000-000000000001"
 NEXT = "AAAAAAAA-1234-4321-8000-000000000002"
 REVISION = "BBBBBBBB-1234-4321-8000-000000000003"
+PLAN = "CCCCCCCC-1234-4321-8000-000000000004"
 
 
 class RollbackDiffTests(unittest.TestCase):
@@ -50,6 +51,7 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertNotIn(str(self.root), result)
         self.assertNotIn(TASK, result)
         self.assertNotIn(REVISION, result)
+        self.assertNotIn(PLAN, result)
         return result
 
     def run_cli(self, args):
@@ -200,14 +202,19 @@ class RollbackDiffTests(unittest.TestCase):
         self.before = confirmed
         self.assertNotIn("未确认共享事件", self.report(self.save("same-confirmed"), 0))
 
+    def add_plan(self):
+        plan = dict(id=PLAN, title="private-plan",
+                    topic=dict(projectId="private-project", conversationId="inbox-72"))
+        self.db.execute("INSERT INTO dev_plan VALUES(?,?)", (PLAN, json.dumps(plan)))
+        self.db.execute("INSERT INTO dev_child VALUES(?,1,'private-scope',?)", (PLAN, TASK))
+
     def test_plan_and_member_reassignment_without_job_change(self):
         self.job.update(incoming=False)
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
-        self.db.execute("INSERT INTO dev_plan VALUES('private-plan',?)", (json.dumps(dict(id="private-plan")),))
-        self.db.execute("INSERT INTO dev_child VALUES('private-plan',1,'private-scope',?)", (TASK,))
+        self.add_plan()
         self.before = self.save("assigned")
         self.assertIn("记录一致", self.report(self.save("unchanged"), 0))
-        self.db.execute("UPDATE dev_plan SET j=?", (json.dumps(dict(id="private-plan", title="private-title")),))
+        self.db.execute("UPDATE dev_plan SET j=json_set(j,'$.title','private-title')")
         self.db.execute("UPDATE dev_child SET member=2")
         result = self.report(self.save("reassigned"), 1)
         self.assertIn("原单变化 0 单", result)
@@ -219,9 +226,8 @@ class RollbackDiffTests(unittest.TestCase):
         self.db.execute("UPDATE development SET j=?", (json.dumps(self.job),))
         self.db.execute("INSERT INTO development VALUES('other',?,?)",
                         (NEXT, json.dumps(dict(taskId=NEXT, incoming=False))))
-        self.db.execute("INSERT INTO dev_plan VALUES('work',?)", (json.dumps(dict(id="work")),))
-        self.db.execute("INSERT INTO dev_child VALUES('work',1,'private-scope',?)", (TASK,))
-        self.db.execute("INSERT INTO dev_child VALUES('work',2,'other',?)", (NEXT,))
+        self.add_plan()
+        self.db.execute("INSERT INTO dev_child VALUES(?,2,'other',?)", (PLAN, NEXT))
         self.db.execute("INSERT INTO dev_handoff VALUES(?,?)", (TASK, NEXT))
         self.before = self.save("handed-off")
         self.db.execute("DELETE FROM dev_handoff")

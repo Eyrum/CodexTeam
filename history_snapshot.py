@@ -69,6 +69,47 @@ def check_schema(db):
     return schema
 
 
+def topic_category():
+    # Use the same system ICU categories for stored plans and remembered
+    # bindings, including letters newer than the system Python database.
+    try:
+        category = ctypes.CDLL("/usr/lib/libicucore.dylib").u_charType
+    except (OSError, AttributeError):
+        raise ValueError("无法读取系统字符分类，未核对主题") from None
+    category.argtypes = [ctypes.c_int32]
+    category.restype = ctypes.c_int8
+    return category
+
+
+def check_plan_records(db):
+    invalid = "父任务编号、名称、主题或归档记录异常，请保留原库并核对备份"
+    category = None
+    for identifier, raw in db.execute("""
+            SELECT id, CASE WHEN typeof(j)='text' AND json_valid(j) THEN j END
+            FROM dev_plan"""):
+        if category is None:
+            category = topic_category()
+        try:
+            plan = json.loads(raw, object_pairs_hook=unique_fields)
+            if not (isinstance(plan, dict) and canonical_uuid(identifier) and plan.get("id") == identifier):
+                raise ValueError
+            title, topic = plan.get("title"), plan.get("topic")
+            if not (valid_single_line(title) and len(title.encode("utf-8")) <= 180
+                    and isinstance(topic, dict)
+                    and all(valid_remembered_name(topic.get(k), category) for k in ("projectId", "conversationId"))):
+                raise ValueError
+            # Build 25 has neither field. Restoring an archived plan clears
+            # the timestamp but deliberately keeps a new revision.
+            stamp, revision = plan.get("archivedAt"), plan.get("revision")
+            if revision is not None and not valid_uuid(revision):
+                raise ValueError
+            if stamp is not None and not (type(stamp) in (int, float) and abs(stamp) <= sys.float_info.max
+                                          and revision is not None):
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            raise ValueError(invalid) from None
+
+
 def check_plans(db):
     # These links have no foreign keys in version 1. A valid SQLite file can
     # still have a missing assignment or join two unrelated pieces of work.
@@ -80,9 +121,7 @@ def check_plans(db):
         if db.execute(f"SELECT 1 FROM {table} GROUP BY {column} COLLATE BINARY "
                       f"HAVING count(*) > 1 OR typeof({column}) != 'text' OR {column} = '' LIMIT 1").fetchone():
             raise ValueError(f"{label}编号重复或无效")
-    if db.execute("""SELECT 1 FROM dev_plan
-                     WHERE json_extract(j,'$.id') IS NOT id LIMIT 1""").fetchone():
-        raise ValueError("父任务与原记录不匹配")
+    check_plan_records(db)
     if db.execute("""SELECT 1 FROM dev_child c
                      LEFT JOIN dev_plan p ON p.id=c.parent
                      LEFT JOIN development d ON d.s=c.s AND d.i=c.i
@@ -359,14 +398,7 @@ def check_remembered_topics(db):
                 not isinstance(raw, str) or not isinstance(topic, dict)):
             raise ValueError(invalid)
         if category is None:
-            # Match Topic.init's ICU letter and number categories on this Mac,
-            # including letters newer than the system Python Unicode database.
-            try:
-                category = ctypes.CDLL("/usr/lib/libicucore.dylib").u_charType
-            except (OSError, AttributeError):
-                raise ValueError("无法读取系统字符分类，未核对记忆主题") from None
-            category.argtypes = [ctypes.c_int32]
-            category.restype = ctypes.c_int8
+            category = topic_category()
         for name in (topic.get("projectId"), topic.get("conversationId")):
             if not valid_remembered_name(name, category):
                 raise ValueError(invalid)

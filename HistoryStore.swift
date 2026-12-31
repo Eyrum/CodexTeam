@@ -202,7 +202,7 @@ final class HistoryStore {
     // A mismatched key could display another parent's children. Reject the
     // whole read, including ambiguous fields in the stored topic or revision.
     private static let planJSON = """
-        CASE WHEN NOT json_valid(p.j) THEN NULL
+        CASE WHEN typeof(p.j) != 'text' OR NOT json_valid(p.j) THEN NULL
              WHEN json_extract(p.j,'$.id') IS NOT p.id OR p.id != upper(p.id) THEN NULL
              WHEN EXISTS(SELECT 1 FROM json_tree(p.j) AS f
                          GROUP BY f.parent,f.key HAVING count(*)>1) THEN NULL

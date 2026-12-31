@@ -143,6 +143,23 @@ func testHistoryStore() throws {
     try check(sqlite3_exec(handle,"DELETE FROM dev_plan WHERE id!='\(parent)'",nil,nil,nil) == SQLITE_OK,"移除错位记录")
     try planList.reload(from:upgraded)
     try check(planList.plans == [saved] && planList.selected == saved,"修复后可重新读取原父任务")
+    try check(sqlite3_exec(handle,"CREATE TEMP TABLE baseline AS SELECT j FROM dev_plan",nil,nil,nil) == SQLITE_OK,
+              "保留归档原件")
+    for change in ["json_set(j,'$.title','\(String(repeating:"界",count:61))')",
+                   "json_set(j,'$.title','private' || char(10) || 'title')",
+                   "json_set(j,'$.topic.projectId','bad/path')",
+                   "json_set(j,'$.topic.conversationId',' release ')",
+                   "json_remove(j,'$.revision')",
+                   "json_set(j,'$.archivedAt',json('true'))",
+                   "CAST(j AS BLOB)"] {
+        try corruptPlan("UPDATE dev_plan SET j=\(change)")
+        try check((try? upgraded.setArchived(false,plan:saved)) == nil,"不能用旧选择覆盖异常父任务")
+        try check(sqlite3_exec(handle,"UPDATE dev_plan SET j=(SELECT j FROM baseline)",nil,nil,nil) == SQLITE_OK,
+                  "恢复归档原件")
+        try planList.reload(from:upgraded)
+        try check(planList.selected == saved,"重新加载时保留归档编号和修订")
+    }
+    print("PASS plan record validation · title, topic, archive revision and storage type")
     try corruptPlan(#"UPDATE dev_plan SET j=replace(j,'"projectId":"product"','"projectId":"product","projectId":"other"')"#)
     try check((try? upgraded.setArchived(false,plan:saved)) == nil,"拒绝用旧快照恢复歧义父任务")
     print("PASS plan list reload · damaged rows clear old plans and selection")
