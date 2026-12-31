@@ -171,7 +171,9 @@ extension InviteLoopback {
             "json_set(j,'$.taskId','\(UUID().uuidString)')",
             "'{\"tests\":\"private-duplicate\",' || substr(j,2)",
             "json_set(j,'$.prReviews[2].reviewId',json_extract(j,'$.prReviews[0].reviewId'),'$.prReplies[2].reviewId',json_extract(j,'$.prReviews[0].reviewId'))",
-            "replace(j,'\"private-review\"','\"private-review\",\"text\":\"private-review\"')"
+            "replace(j,'\"private-review\"','\"private-review\",\"text\":\"private-review\"')",
+            "json_set(j,'$.progress',json_object('seq',0,'phase','testing','message','private-progress','updatedAt',0))",
+            "json_set(j,'$.answers',json_array(json_object('questionId','\(UUID().uuidString)','text','private-orphan')))"
         ]
         for (index,expression) in cases.enumerated() {
             try edit(expression)

@@ -11,7 +11,7 @@ struct DevProgress: Codable, Equatable, Sendable {
     static let phases = ["developing", "testing", "waiting_approval", "publishing", "network_issue"]
 
     func validate() throws {
-        guard seq > 0, Self.phases.contains(phase),
+        guard seq > 0, Self.phases.contains(phase), updatedAt.timeIntervalSinceReferenceDate.isFinite,
               !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               message.utf8.count <= 240,
               message.rangeOfCharacter(from: .newlines) == nil,
@@ -452,7 +452,7 @@ struct DevJob: Codable, Identifiable, Equatable, Sendable {
         }
         if let update = other.progress {
             try update.validate()
-            guard [.claimed, .submitted, .blocked, .completed, .cancelled].contains(other.state),
+            guard other.canRetainUpdates,
                   update == progress || update.seq > (progress?.seq ?? 0) else {
                 throw Problem("开发单进度冲突")
             }
@@ -550,13 +550,27 @@ extension DevJob {
         return job
     }
 
+    private var canRetainUpdates: Bool {
+        [.claimed, .submitted, .blocked, .completed, .cancelled].contains(state)
+    }
+
+    // Only a complete local job has both question and answer streams.
+    // A wire snapshot can omit answers owned by the receiving peer.
+    func validateStoredUpdates() throws {
+        if let progress {
+            guard canRetainUpdates else { throw Problem("开发单状态不能保留进度") }
+            try progress.validate()
+        }
+        try validateClarifications()
+    }
+
     // Each side owns an append-only stream. Validate their join after restoring
     // locally owned fields, including when a reply crosses a result or cancellation.
     private func validateClarifications() throws {
         guard requiresClarification else { return }
         let replies = answers ?? []
         guard let questions, (1...DevClarification.limit).contains(questions.count),
-              [.claimed,.submitted,.completed,.blocked,.cancelled].contains(state),
+              canRetainUpdates,
               answers?.isEmpty != true, (0...1).contains(questions.count - replies.count),
               Set(questions.map(\.questionId)).count == questions.count,
               questions.allSatisfy({ $0.kind == nil || $0.kind == .help }),
