@@ -124,7 +124,8 @@ def main():
                "PASS E2E recovery review counts", "PASS inbox unanswered reviews", "PASS plan review filters",
                "PASS CI page diagnostics", "PASS CI binding preflight", "PASS import timeout", "PASS handshake deadline",
                "PASS sync refill", "PASS sync capability hint", "PASS intake closure filter",
-               "PASS quota topic history", "PASS help draft conflict"]
+               "PASS quota topic history", "PASS help draft conflict", "PASS invitation intake revision",
+               "PASS bound claim", "Encrypted recovery, migration and endpoint switch passed"]
     if legacy.is_dir():
         verify.extend(["--compat-dir", legacy])
         checks.extend(["PASS legacy 0.1", "PASS legacy 0.2", "PASS legacy 0.4", "PASS legacy inbox"])
@@ -133,10 +134,11 @@ def main():
 
     stages = [
         ("Swift 规则、搜索、唤醒前检查与设备隔离", [runner / "rules"], rules),
-        ("Python 备份、清单、交付与打包回归", [*python, "-m", "unittest", "discover", "-s", "Tests"], ["OK"]),
+        ("Python 备份、清单、交付与打包回归", [*python, "-m", "unittest", "discover", "-s", "Tests"],
+         ["OK", "PASS batch CLI", "PASS team rollback CLI"]),
         ("系统 Python 历史库兼容", ["/usr/bin/python3", "-B", "-m", "unittest", "Tests.test_history_snapshot"], ["OK"]),
         ("GitHub PR 与 Codeup MR 离线命令", [*python, scripts / "platform_cli_e2e.py"],
-         ["PASS platform CLI loopback", "PASS platform CLI · GitHub recheck",
+         ["PASS platform CLI loopback", "PASS platform CLI · GitHub recheck", "PASS platform CLI · GitHub CI recheck",
           "PASS platform CLI · GitHub source branch", "PASS platform CLI · Codeup duplicate fields",
           "PASS platform CLI · Codeup Check Run pagination", "PASS platform CLI · Codeup CI recheck"]),
         ("离线项目唤醒、分支与进度", [runner / "wake"],
@@ -145,6 +147,7 @@ def main():
         ("解压应用 MCP、收件箱接管与并发领取", verify, checks),
         ("邀请到期、心跳重连、双向文本、权限与主题恢复", [runner / "loopback", "--test-inbox-sync"],
          ["PASS E2E bidirectional text", "PASS E2E draft retry", "PASS E2E recovery overview", "PASS E2E topic roundtrip",
+          "PASS E2E wake rebind",
           "PASS E2E invitation timeout", "PASS E2E heartbeat reconnect", "PASS E2E refusal scope", "PASS E2E recovery filters",
           "PASS reconnect sleep", "PASS recovery sync overlap", "PASS removal impact", "PASS inbox conflict comparison",
           "PASS inbox build baseline", "PASS inbox round baselines", "PASS inbox unanswered questions",

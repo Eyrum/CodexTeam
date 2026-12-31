@@ -273,11 +273,16 @@ class PlatformCLI(unittest.TestCase):
         ci = [[checks, dict(total_count=1, check_runs=[run])],
               [statuses, dict(total_count=0, sha=HEAD, state="pending", statuses=[])]]
         self.checked_base(self.invoke(command, strict, github_pr() + ci * 2 + github_pr()), "可见 CI")
+        self.rejected(self.invoke(command, strict, wrong_branch), "来源分支缺失或不符")
+        self.rejected(self.invoke(command, strict, github_pr() + ci * 2 + wrong_branch), "来源分支缺失或不符")
+        rerun = [[checks, dict(total_count=1, check_runs=[dict(run, id=6)])], ci[1]]
+        self.rejected(self.invoke(command, strict, github_pr() + ci + rerun), "两次读取的 CI 明细不同")
         self.rejected(self.invoke(command, strict, github_pr() + ci * 2 + github_pr(head=MOVED)), "head SHA")
         self.rejected(self.invoke(command, strict, github_pr() + [[checks, "gh-error"]]), "无法读取")
         repeated = self.invoke(command, strict + ["--require-ci"], [])
         self.assertEqual(repeated.returncode, 2)
         self.assertIn("--require-ci 重复", repeated.stderr)
+        print("PASS platform CLI · GitHub CI recheck · head, source branch and rerun")
         print("PASS platform CLI · GitHub recheck")
 
     def test_codeup_delivery_ci_and_recheck(self):

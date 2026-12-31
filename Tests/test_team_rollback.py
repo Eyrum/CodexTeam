@@ -3,6 +3,8 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -65,6 +67,42 @@ class TeamRollbackTests(unittest.TestCase):
                 self.invoke(0, "check", session, *reversed(records))
                 self.invoke(1, "check", session, *records[1:])
                 self.invoke(1, "check", session, *records[:-1], self.record(session, size - 1, pending=True))
+
+    def test_cli_separates_local_details_and_reports_roles(self):
+        def run(code, *args):
+            result = subprocess.run([sys.executable, "-B", team_rollback.__file__, *args],
+                                    cwd=self.root, text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, code, result.stderr)
+            for private in ("private", TASK, str(self.root), self.before[1], self.after[1], self.pending[1]):
+                self.assertNotIn(private, result.stdout + result.stderr)
+            if args[0] == "check":
+                if code == 2:
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("回执重复", result.stderr)
+                else:
+                    self.assertEqual(result.stderr, "")
+                return result.stdout
+            if args[0] == "record":
+                self.assertIn("原单变化", result.stderr)
+            line, = result.stdout.splitlines()
+            return line
+
+        session = run(0, "start", "3")
+        def record(role, pair, code):
+            return run(code, "record", session, str(role), self.before[0], pair[0],
+                       "--expect-sha256", self.before[1], pair[1])
+
+        ok = [record(i, self.after, 0) for i in range(3)]
+        pending = record(2, self.pending, 1)
+        report = run(1, "check", session, pending, ok[1])
+        self.assertEqual(report.splitlines()[:3], [
+            "本轮已收 2/3 份回执", "缺少回执 · 协调者", "需在原机核对 · 成员 2"])
+        self.assertIn("请暂停回退", report)
+        run(2, "check", session, *ok, pending)
+        complete = run(0, "check", session, *reversed(ok))
+        self.assertIn("本轮已收 3/3 份回执", complete)
+        self.assertIn("不能据此直接回退", complete)
+        print("PASS team rollback CLI · separate receipt, missing coordinator, pending member and duplicate")
 
     def test_invalid_duplicate_and_foreign_receipts(self):
         session = self.invoke(0, "start", "3")
