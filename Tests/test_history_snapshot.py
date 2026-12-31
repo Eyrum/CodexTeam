@@ -503,7 +503,7 @@ class HistorySnapshotTests(unittest.TestCase):
     def add_help_attempt(self):
         task = "AAAAAAAA-1234-4321-8000-000000000001"
         question = "BBBBBBBB-1234-4321-8000-000000000002"
-        job = dict(taskId=task, incoming=False, state="completed", closed=True,
+        job = dict(taskId=task, incoming=False, state="completed", accepted=True, closed=True,
                    questions=[dict(questionId=question, kind="help", text="private-question")],
                    answers=[dict(questionId=question, kind="advice", text="private-advice")])
         self.db.execute("INSERT INTO development VALUES('private-scope',?,?)", (task, json.dumps(job)))
@@ -625,6 +625,46 @@ class HistorySnapshotTests(unittest.TestCase):
         original["tests"] += "x"
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
+
+    def test_lifecycle_without_pr_review(self):
+        snapshot.check_lifecycle(dict(state="pending"))
+        for state in ("submitted", "completed"):
+            snapshot.check_lifecycle(dict(state=state, accepted=True, closed=True))
+            snapshot.check_lifecycle(dict(state=state, accepted=True))
+            with self.assertRaisesRegex(ValueError, "关闭"):
+                snapshot.check_lifecycle(dict(state=state, closed=True))
+        for state in ("blocked", "rejected", "cancelled"):
+            snapshot.check_lifecycle(dict(state=state, closed=True))
+            with self.assertRaisesRegex(ValueError, "验收"):
+                snapshot.check_lifecycle(dict(state=state, accepted=True))
+        for state in ("sending", "pending", "approved", "claimed"):
+            for flags in (dict(accepted=True), dict(closed=True), dict(closed=0), dict(accepted="true")):
+                with self.subTest(state=state, flags=flags), self.assertRaises(ValueError):
+                    snapshot.check_lifecycle(dict(state=state, **flags))
+        snapshot.check_lifecycle(dict(state="claimed", cancelRequest="汉" * 200))
+        for request in ("", "   ", "private\ntext", "汉" * 201, 1):
+            with self.assertRaisesRegex(ValueError, "取消请求"):
+                snapshot.check_lifecycle(dict(state="claimed", cancelRequest=request))
+
+    def test_invalid_closure_blocks_backup_and_restore(self):
+        job = dict(taskId=TASK, state="completed", accepted=True, closed=True, text="private")
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        del job["accepted"]
+        with closing(sqlite3.connect(sealed)) as db:
+            for connection in (self.db, db):
+                connection.execute("UPDATE development SET j=?", (json.dumps(job),))
+                connection.commit()
+        saved["sha256"] = snapshot.digest(sealed)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError, "关闭"):
+            snapshot.backup(self.source, self.root / "invalid")
+        with self.assertRaisesRegex(ValueError, "关闭") as error:
+            snapshot.restore(self.copy, self.destination)
+        self.assertNotIn("private", str(error.exception))
+        self.assertFalse(self.destination.exists())
 
     def test_clarification_pairing_and_progress(self):
         question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="范围")

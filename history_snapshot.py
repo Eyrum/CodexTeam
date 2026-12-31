@@ -343,6 +343,27 @@ def check_remembered_topics(db):
                 raise ValueError(invalid)
 
 
+def check_lifecycle(job):
+    # Match DevLifecycle.validReview even when no PR review thread exists.
+    accepted, closed = job.get("accepted"), job.get("closed")
+    request = job.get("cancelRequest")
+    if request is not None and not valid_single_line(request):
+        raise ValueError("开发单取消请求无效")
+    if accepted is None and closed is None and request is None:
+        return
+    if any(value is not None and type(value) is not bool for value in (accepted, closed)):
+        raise ValueError("开发单验收或关闭标记类型无效")
+    state = job.get("state")
+    if state in ("completed", "submitted"):
+        valid = not closed or accepted
+    elif state in ("cancelled", "rejected", "blocked"):
+        valid = not accepted
+    else:
+        valid = state in ("sending", "pending", "approved", "claimed") and not accepted and not closed
+    if not valid:
+        raise ValueError("开发单状态与验收或关闭标记不符")
+
+
 def check_jobs(db):
     for task, raw in db.execute("SELECT i,j FROM development"):
         try:
@@ -354,6 +375,7 @@ def check_jobs(db):
         check_clarifications(job)
         if any(job.get(field) is not None for field in ("prReviews", "prReplies", "originalDelivery")):
             check_review(job)
+        check_lifecycle(job)
 
 
 def check_help_attempts(db):
