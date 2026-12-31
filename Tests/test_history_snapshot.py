@@ -243,6 +243,52 @@ class HistorySnapshotTests(unittest.TestCase):
                 self.inbox_store()
         snapshot.backup(source, self.copy)
 
+    def test_source_replaced_after_verification_prevents_publication(self):
+        source = self.inbox_store()
+        verify = snapshot.verify
+        moved = self.root / "moved"
+
+        def replace_after_verify(directory):
+            metadata = verify(directory)
+            source.parent.parent.rename(moved)
+            self.inbox_store()
+            return metadata
+
+        with patch.object(snapshot, "verify", replace_after_verify):
+            with self.assertRaisesRegex(ValueError, "收件箱路径已改变"):
+                snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
+        self.assertTrue((moved / "History" / snapshot.DATABASE).is_file())
+        self.assertTrue(source.is_file())
+        snapshot.backup(source, self.copy)
+
+    def test_detached_source_alias_changed_before_publish(self):
+        alias = self.root / "selected"
+        original = self.root / "original"
+        original.mkdir()
+        alias.symlink_to(original, target_is_directory=True)
+        source = alias / snapshot.DATABASE
+        with closing(sqlite3.connect(source)) as db:
+            self.db.backup(db)
+            db.execute("PRAGMA journal_mode=DELETE").fetchone()
+        other = self.root / "other"
+        other.mkdir()
+        shutil.copyfile(source, other / snapshot.DATABASE)
+        verify = snapshot.verify
+
+        def switch_alias(directory):
+            metadata = verify(directory)
+            alias.unlink()
+            alias.symlink_to(other, target_is_directory=True)
+            return metadata
+
+        with patch.object(snapshot, "verify", switch_alias):
+            with self.assertRaisesRegex(ValueError, "路径已改变"):
+                snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
+
     def test_closed_wal_reader_requires_stable_file_without_sidecars(self):
         source = self.inbox_store()
         # Reproduce the system SQLite failure on either Python version.

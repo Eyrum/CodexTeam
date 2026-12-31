@@ -454,6 +454,11 @@ def open_directory(path, *, lock):
         os.close(fd)
 
 
+def check_source(source, resolved, original):
+    if source.resolve(strict=True) != resolved or not os.path.samestat(original, resolved.lstat()):
+        raise ValueError("收件箱路径已改变，请重新核对后再试")
+
+
 @contextmanager
 def exclusive_source(source):
     """Match InboxOwner for <inbox>/History/events.sqlite, including inbox aliases."""
@@ -468,18 +473,20 @@ def exclusive_source(source):
     inbox = resolved.parent.parent
     original = resolved.stat()
     with open_directory(inbox, lock=True):
-        def check_path():
-            if source.resolve(strict=True) != resolved or not os.path.samestat(original, resolved.lstat()):
-                raise ValueError("收件箱路径已改变，请重新核对后再试")
-
-        check_path()
+        check_source(source, resolved, original)
         yield resolved
-        check_path()
+        check_source(source, resolved, original)
 
 
 def backup(source, directory):
-    with exclusive_source(source) as locked, new_directory(directory) as staged:
-        return _copy_history(locked, staged)
+    with exclusive_source(source) as locked:
+        original = locked.stat()
+        with new_directory(directory) as staged:
+            metadata = _copy_history(locked, staged)
+            # The directory is published on context exit. The outer lock's
+            # final path check alone would leave a misleading copy on failure.
+            check_source(source, locked, original)
+        return metadata
 
 
 def closed_wal_stamp(source):
