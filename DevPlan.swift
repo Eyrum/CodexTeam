@@ -206,7 +206,9 @@ struct DevPlan: Codable, Equatable, Identifiable {
         // Each handoff keeps the terminal record but replaces its share of the work.
         var total: Int { chains.count }
         var accepted: Int { chains.filter { stage($0.current) == .accepted }.count }
-        var awaitingReview: Int { chains.filter { stage($0.current) == .review }.count }
+        var reviewChains: [Chain] { chains.filter { stage($0.current) == .review } }
+        var revisionChains: [Chain] { chains.filter { stage($0.current) == .revision } }
+        var awaitingReview: Int { reviewChains.count }
         // A conflict wins the display stage but must not hide a pending receipt.
         func isPending(_ child: Child) -> Bool { pending.contains(child.id) }
         var pendingChains: [Chain] { chains.filter { isPending($0.current) } }
