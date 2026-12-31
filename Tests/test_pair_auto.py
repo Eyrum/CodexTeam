@@ -185,7 +185,34 @@ with patch.object(auto.subprocess, 'run'), patch.object(auto.subprocess, 'check_
         self.assertIn("已停止", result.stderr.decode())
         self.assertFalse(list(self.folder.glob("pair-auto-*")))
 
+    def pair_fixture(self, mode="lan"):
+        ids = ["00000001", "00000002", "00000003", "00000004"]
+        points = [dict(label=label, prefix=prefix) for label, prefix in zip(("01", "08a", "10a", "11a"), ids)]
+        path = self.folder / f"pair-{self.run}-A.json"
+        path.write_text(json.dumps(dict(self.a, points=points, build="72", mode=mode)))
+        kind = "双机局域网记录一致 · 现场仍需人工核对" if mode == "lan" else "本机回环记录一致 · 双机待验"
+        return (f"{kind} · 构建 72 · 轮次 {self.run} · 14 步 · 26 个检查点\n"
+                f"T1–T4 {' / '.join(ids)} · 重连和评审回执一致 · {auto.FINAL}\n")
+
+    def test_pair_report_matches_current_round_and_saved_copy_marker(self):
+        for mode, peer in (("lan", "test-mac"), ("local", None)):
+            report = self.pair_fixture(mode)
+            saved = "已另存 2 份脱敏 JSON · 临时记录已保留\n" + report
+            for output in (report, saved.replace("构建 72", "构建 71"), saved.replace(self.run, str(uuid4())),
+                           saved.replace("00000002", "00000001"), saved.replace("00000002", "00000009"),
+                           saved.replace("重连和评审回执一致", "private"), "private\n" + saved):
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output.encode())), \
+                        patch("builtins.print") as printed, self.assertRaises(auto.Failed) as caught:
+                    auto.verify(Path("unused"), self.folder, peer, self.folder / "saved")
+                printed.assert_not_called()
+                self.assertNotIn("private", str(caught.exception))
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, saved.encode())), \
+                    patch("builtins.print") as printed:
+                auto.verify(Path("unused"), self.folder, peer, self.folder / "saved")
+                self.assertIn("PASS", printed.call_args_list[0].args[0])
+
     def test_verifier_fails_closed(self):
+        self.pair_fixture()
         for code, output in ((1, b""), (0, b"PASS"), (0, "本机回环记录一致 · 14 步 · 26 个检查点".encode())):
             with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, output)):
                 with self.assertRaises(auto.Failed):
