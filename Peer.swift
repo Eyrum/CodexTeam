@@ -1430,7 +1430,9 @@ extension Peer {
                 pendingSync.removeValue(forKey:id)
                 rejectedSync.remove(id)
             }
-            _ = syncQueue.acknowledge(attempt)
+            // Refill the freed slot immediately. Stale replies and failed durable
+            // acknowledgements must not advance the queue.
+            if syncQueue.acknowledge(attempt) { flushSync() }
         default: break
         }
     }
