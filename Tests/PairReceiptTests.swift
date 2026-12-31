@@ -124,6 +124,26 @@ func testPairReceipts() throws {
         try Data(text.replacingOccurrences(of:from,with:to).utf8).write(to:second)
         reject(from)
     }
+    let failures = [
+        (text.replacingOccurrences(of:"check_execution",with:"private")
+             .replacingOccurrences(of:"\"needsReview\":true",with:"\"needsReview\":false"),
+         "04 · 恢复复核标记、待办类型不符"),
+        (text.replacingOccurrences(of:"\"seq\":1",with:"\"seq\":2"),"03 · 进度序号不符"),
+        (text.replacingOccurrences(of:"\"label\":\"04\"",with:"\"label\":\"private\""),"04 · 检查点顺序不符"),
+        (text.replacingOccurrences(of:"\"reply\":\"FFABC123\"",with:"\"reply\":\"EEABC123\""),"13 · 回应编号不符"),
+        (text.replacingOccurrences(of:"\"closed\":4",with:"\"closed\":3"),"14b · 关闭数不符")
+    ]
+    for (payload,reason) in failures {
+        try Data(payload.utf8).write(to:second)
+        reject(reason)
+        do {
+            _ = try PairReceipt.inspect(path:second.path)
+            require(false,"accepted invalid checkpoint")
+        } catch {
+            require(error.localizedDescription == "待验 · B 端步骤 " + reason,"wrong or unredacted checkpoint diagnostic")
+        }
+    }
+    print("PASS pair checkpoint diagnostics · progress, recovery, attention, reply and closure")
     try change(id.uuidString,UUID().uuidString)
     try change("local","bonjour")
     try change(AppVersion.version,"private")
