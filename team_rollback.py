@@ -31,27 +31,49 @@ def receipt(round_id, role, pending):
 
 
 def collect(round_id, people, codes):
-    seen = {}
+    # Validate each receipt independently. A bad copy must not hide a later
+    # review or supply a role that is otherwise missing.
+    by_role = [[] for _ in range(people)]
+    errors = []
     for position, code in enumerate(codes, 1):
-        match = re.fullmatch(r"([^.]+)\.([0-4])\.(ok|review)\.[0-9a-f]{8}", code)
-        if not match or match[1] != round_id:
-            raise InvalidInput(f"第 {position} 份回执格式错误或不属于本轮")
-        role, pending = int(match[2]), match[3] == "review"
-        if role >= people or code != receipt(round_id, role, pending):
-            raise InvalidInput(f"第 {position} 份回执角色越界或复制不完整")
-        if role in seen:
-            raise InvalidInput(f"{role_name(role)} 回执重复，请核实来源")
-        seen[role] = pending
+        match = re.fullmatch(r"([^.]+)\.([0-9])\.(ok|review)\.[0-9a-f]{8}", code)
+        if not match:
+            errors.append(f"第 {position} 份回执格式错误")
+            continue
+        role, status = int(match[2]), match[3]
+        if match[1] != round_id:
+            errors.append(f"第 {position} 份回执不属于本轮")
+        elif role >= people:
+            errors.append(f"第 {position} 份回执角色越界")
+        elif code != receipt(round_id, role, status == "review"):
+            errors.append(f"第 {position} 份回执校验失败，请重新复制完整回执码")
+        else:
+            by_role[role].append((position, status))
 
-    missing = [role_name(role) for role in range(people) if role not in seen]
-    pending = [role_name(role) for role in range(people) if seen.get(role)]
-    print(f"本轮已收 {len(seen)}/{people} 份回执")
+    missing, pending = [], []
+    for role, copies in enumerate(by_role):
+        outcomes = {status for _, status in copies}
+        if not copies:
+            missing.append(role_name(role))
+        if "review" in outcomes:
+            pending.append(role_name(role))
+        if len(copies) > 1:
+            positions = "、".join(str(position) for position, _ in copies)
+            conflict = "且结论冲突" if len(outcomes) > 1 else ""
+            errors.append(f"{role_name(role)} 回执重复{conflict}（第 {positions} 份），请核实来源")
+
+    notices = []
     if missing:
-        print("缺少回执 · " + "、".join(missing))
+        notices.append("缺少回执 · " + "、".join(missing))
     if pending:
-        print("需在原机核对 · " + "、".join(pending))
-    if missing or pending:
-        print("请暂停回退，核实各端记录后重新核对")
+        notices.append("需在原机核对 · " + "、".join(pending))
+    if errors or notices:
+        notices.append("请暂停回退，核实各端记录后重新核对")
+    if errors:
+        raise InvalidInput("\n".join(errors + notices))
+    print(f"本轮已收 {people - len(missing)}/{people} 份回执")
+    if notices:
+        print(*notices, sep="\n")
         return 1
     print("各角色本机比较均未发现差异 · 请另行确认设备、回执来源和备份时间，不能据此直接回退")
     return 0
