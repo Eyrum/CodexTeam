@@ -398,7 +398,10 @@ extension InviteLoopback {
                     return response
                 })
                 preconditionFailure("disconnected initial read")
-            } catch let error as Problem where error.localizedDescription.contains("连接、主题或原单") {}
+            } catch let error as Problem where error.localizedDescription.contains("连接、主题或原单") {
+                guard !error.localizedDescription.contains("读取失败") else { throw error }
+                print("PASS CI binding preflight · stale connection rejected before requesting CI")
+            }
             try await reconnect()
             a.dismissPRRecheck(reminder)
             precondition(a.prRecheck?.job == job && a.prRecheck?.binding != reminder.binding)

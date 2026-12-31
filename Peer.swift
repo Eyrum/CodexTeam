@@ -1659,7 +1659,11 @@ extension Peer {
     private func boundPRReader(_ read: @escaping GitHubPR.Reader) -> GitHubPR.Reader {
         { request,resource in
             try Task.checkCancellation()
-            try await self.validateDecision(request.job,binding:request.binding)
+            do {
+                try await self.validateDecision(request.job,binding:request.binding)
+            } catch let problem as Problem where resource != .metadata {
+                throw GitHubCI.PreflightFailure(problem:problem)
+            }
             return try await read(request,resource)
         }
     }

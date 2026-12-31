@@ -226,6 +226,12 @@ struct GitHubCI: Equatable, Sendable {
 
     typealias Load = @Sendable (GitHubPR.Resource) async throws -> Data
 
+    // The peer checks the local binding before starting each page. A failed
+    // preflight is not a platform read failure and has its own recovery action.
+    struct PreflightFailure: Error {
+        let problem: Problem
+    }
+
     static func fetch(sha: String, load: @escaping Load) async throws -> Self {
         async let checks = pages(checks:true,sha:sha,load:load)
         async let statuses = pages(checks:false,sha:sha,load:load)
@@ -247,6 +253,9 @@ struct GitHubCI: Equatable, Sendable {
                 data = try await load(checks ? .checks(page) : .statuses(page))
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let failure as PreflightFailure {
+                try Task.checkCancellation()
+                throw failure.problem
             } catch {
                 try Task.checkCancellation()
                 let reason = (error as? GitHubPR.ReadFailure)?.rawValue ?? "读取失败，请重新核对。"
