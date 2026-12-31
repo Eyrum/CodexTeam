@@ -230,7 +230,7 @@ struct RuntimeInfo: Encodable, Equatable {
     private(set) var bindingID = UUID()
     // Local read-only checks can detect a rebind without seeing either
     // device's protocol identifiers, including when the list stays empty.
-    private var inboxRevision = UUID() {
+    private(set) var inboxRevision = UUID() {
         didSet { refusedOffers.removeAll() }
     }
     // Evidence about the last offer only, never a live view of remote permissions.
@@ -1763,9 +1763,20 @@ extension Peer {
         }
     }
 
-    func decide(_ item: DevJob, approve: Bool) throws {
-        guard try job(item.id) == item else { throw Problem("状态已变化，请重新查看开发单") }
+    func decide(_ item: DevJob, approve: Bool, binding: UUID) throws {
+        // A remote rebind can reload the exact same job. Never accept a click
+        // from the old view. A fresh rejection can still withdraw approval.
+        guard online, binding == inboxRevision, try job(item.id) == item else {
+            throw Problem("主题绑定或原单已变化，请重新查看开发单")
+        }
+        if approve { try requireClaimReady() }
         try updateLocal(item.changing(approve ? "approve" : "reject"))
+    }
+
+    private func requireClaimReady() throws {
+        guard wakeBinding != nil else {
+            throw Problem("请先处理主题邀请并等待双方绑定同一主题，再批准或领取开发单")
+        }
     }
 
     var planTarget: DevPlan.Target? {
@@ -1930,6 +1941,7 @@ extension Peer {
                 return
             }
             if ["dev_claim","dev_progress","dev_report","dev_block"].contains(msg.kind) {
+                if msg.kind == "dev_claim" { try requireClaimReady() }
                 try checkEdits(id)
                 guard supports(item) else { throw Problem("此单需双方升级并使用可信连接") }
                 let changed = try item.changing(msg.kind,fields)
@@ -2100,7 +2112,7 @@ extension Peer {
         let output = Pipe()
         process.standardOutput = output
         let threadKey = wakeKey(item.id.uuidString)
-        try decide(item,approve:true)
+        try decide(item,approve:true,binding:binding)
         do {
             try await Task.detached { try plan.prepareBranch() }.value
             guard binding == wakeBinding, !wakeCancelled, link === connection, self.scope == scope, !syncBlocksEdits(item.id),
