@@ -38,8 +38,9 @@ def read_events(db):
 
 
 def reordered_scopes(before, after):
-    # HistoryStore displays events by rowid within a scope. Compare only
-    # surviving IDs, ignoring renumbering and interleaving across scopes.
+    # Both inputs iterate (scope, id) in rowid order. The app reverses some
+    # lists on display, but a relative order change is the same either way.
+    # Ignore renumbering, insertions, removals and cross-scope interleaving.
     ranks = {key: position for position, key in enumerate(before)}
     last = {}
     changed = set()
@@ -55,9 +56,10 @@ def reordered_scopes(before, after):
 
 def read_plans(db):
     groups = {}
+    child_order = []
     for label, query in (
-        ("父任务", "SELECT id,j FROM dev_plan"),
-        ("分工", "SELECT i,parent,member,s FROM dev_child"),
+        ("父任务", "SELECT id,j FROM dev_plan ORDER BY rowid"),
+        ("分工", "SELECT i,parent,member,s FROM dev_child ORDER BY rowid"),
         ("交接", "SELECT previous,successor FROM dev_handoff"),
     ):
         rows = {}
@@ -65,8 +67,12 @@ def read_plans(db):
             if key in rows:
                 raise ValueError("duplicate plan record")
             rows[key] = fingerprint(values)
+            if label == "分工":
+                # Keep identity by task for edits, but compare order only
+                # among tasks that still belong to the same parent.
+                child_order.append((values[0], key))
         groups[label] = rows
-    return groups
+    return groups, child_order
 
 
 def read_records(directory, expected_sha256=None):
@@ -81,7 +87,7 @@ def read_records(directory, expected_sha256=None):
         if "help_draft_attempt" in metadata["counts"]:
             attempts = set(db.execute("SELECT s,i,q FROM help_draft_attempt"))
         plans = read_plans(db) if "dev_plan" in metadata["counts"] else None
-        for scope, task, raw in db.execute("SELECT s,i,j FROM development"):
+        for scope, task, raw in db.execute("SELECT s,i,j FROM development ORDER BY rowid"):
             key = (scope, task)
             if key in jobs:
                 raise ValueError("duplicate job")
@@ -141,18 +147,30 @@ def compare(before, after, *, expected=(None, None)):
         lines.append("旧库未记录分工与交接，无法完整比较")
         plans_pending = True
     else:
-        plans_pending = old_plans != new_plans
-        for label, left in old_plans.items():
-            right = new_plans[label]
+        old_groups, old_children = old_plans
+        new_groups, new_children = new_plans
+        # All parent plans share a single list, regardless of project.
+        parents_reordered = reordered_scopes(((None, key) for key in old_groups["父任务"]),
+                                             ((None, key) for key in new_groups["父任务"]))
+        children_reordered = reordered_scopes(old_children, new_children)
+        plans_pending = old_groups != new_groups or parents_reordered or children_reordered
+        if parents_reordered:
+            lines.append("原有父任务相对顺序变化")
+        if children_reordered:
+            lines.append(f"原有分工单相对顺序变化 {children_reordered} 个父任务")
+        for label, left in old_groups.items():
+            right = new_groups[label]
             if left != right:
                 edits = sum(left[k] != right[k] for k in left.keys() & right.keys())
                 lines.append(f"{label}新增 {len(right.keys() - left.keys())} 条 · 缺少 {len(left.keys() - right.keys())} 条 · 变化 {edits} 条")
     old_unconfirmed = sum(flag for _, flag in old_events.values())
     new_unconfirmed = sum(flag for _, flag in new_events.values())
-    reordered = reordered_scopes(old_events, new_events)
-    if reordered:
-        lines.append(f"原有共享事件相对顺序变化 {reordered} 个分区")
-    unresolved = bool(reordered or old_unconfirmed or new_unconfirmed)
+    unresolved = bool(old_unconfirmed or new_unconfirmed)
+    for label, left, right in (("共享事件", old_events, new_events), ("开发单", old, new)):
+        reordered = reordered_scopes(left, right)
+        if reordered:
+            lines.append(f"原有{label}相对顺序变化 {reordered} 个分区")
+            unresolved = True
     if old_unconfirmed or new_unconfirmed:
         lines.append(f"未确认共享事件 · 升级前 {old_unconfirmed} 条 · 升级后 {new_unconfirmed} 条")
     for title, jobs, has_conflicts in (("升级前", old, old_conflicts), ("升级后", new, new_conflicts)):
