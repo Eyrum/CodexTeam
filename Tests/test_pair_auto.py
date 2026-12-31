@@ -72,6 +72,42 @@ class PairAutoTests(unittest.TestCase):
         with self.assertRaises(auto.Failed):
             auto.save_remote(self.folder, payload)
 
+    def test_role_failures_are_ordered_and_private(self):
+        async def fail(error):
+            raise error
+
+        jobs = {"协调者": fail(OSError("private-path")),
+                "成员 1": fail(auto.Failed(auto.REMOTE_ERRORS[22])),
+                "成员 2": fail(ValueError("private-host"))}
+        with self.assertRaises(auto.Failed) as caught:
+            asyncio.run(auto.run_jobs(jobs, 5))
+        self.assertEqual(str(caught.exception), "协调者 · 无法启动或读取验收进程；"
+                         "成员 1 · 远端程序摘要或签名不符；成员 2 · 无法启动或读取验收进程")
+
+    def test_timeout_names_only_unfinished_roles_and_cleans_up(self):
+        stopped = set()
+
+        async def wait(role):
+            try:
+                await asyncio.sleep(30)
+            finally:
+                stopped.add(role)
+
+        jobs = {"协调者": wait(0), "成员 1": asyncio.sleep(0), "成员 2": wait(2)}
+        with self.assertRaises(auto.Failed) as caught:
+            asyncio.run(auto.run_jobs(jobs, 0.1))
+        self.assertEqual(str(caught.exception), "自动验收超时 · 未结束的角色：协调者、成员 2")
+        self.assertEqual(stopped, {0, 2})
+
+    def test_pair_failure_identifies_joiner(self):
+        async def launch(command, *args, **kwargs):
+            if command[1] == "join":
+                raise auto.Failed("验收输出超出限制")
+            return b""
+
+        with patch.object(auto, "launch", launch), self.assertRaisesRegex(auto.Failed, "^B · 验收输出超出限制$"):
+            asyncio.run(auto.run_roles(self.folder / "fixture", None, self.folder, self.folder))
+
     def test_output_limit_error_and_timeout(self):
         async def run():
             async def child(code):

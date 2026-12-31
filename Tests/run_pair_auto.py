@@ -126,15 +126,26 @@ async def run_jobs(jobs, timeout):
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
     for sig in previous:
         loop.add_signal_handler(sig, stop)
-    tasks = [asyncio.create_task(job) for job in jobs]
+    # Preserve launch order and use only local role labels, never SSH targets.
+    tasks = {asyncio.create_task(job): role for role, job in jobs.items()}
     try:
         done, pending = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
-        for task in done:
+        failures = []
+        for task, role in tasks.items():
+            if task not in done:
+                continue
             error = task.exception()
-            if error is not None:
+            if isinstance(error, Failed):
+                failures.append(f"{role} · {error}")
+            elif isinstance(error, (OSError, ValueError, subprocess.SubprocessError)):
+                failures.append(f"{role} · 无法启动或读取验收进程")
+            elif error is not None:
                 raise error
+        if failures:
+            raise Failed("；".join(failures))
         if pending:
-            raise asyncio.TimeoutError
+            waiting = "、".join(role for task, role in tasks.items() if task in pending)
+            raise Failed(f"自动验收超时 · 未结束的角色：{waiting}")
         return [task.result() for task in tasks]
     finally:
         for task in tasks:
@@ -159,14 +170,14 @@ async def run_roles(binary, peer, folder, records):
     else:
         join = launch([binary, "join", mode, box], key, env=env)
     host = launch([binary, "host", mode, box], key, env=env)
-    a, b = await run_jobs((host, join), 390 if peer else 120)
+    a, b = await run_jobs({"A": host, "B": join}, 390 if peer else 120)
     if peer:
         save_remote(records, b)
     label = "双机局域网协议" if peer else "本机双进程（非双机）"
     for role, output in ([("A", a)] if peer else [("A", a), ("B", b)]):
         marker = f"[{role}] PASS {label} · {mode} · 14 步 · {FINAL} · "
         if not output.splitlines() or not output.splitlines()[-1].startswith(marker.encode()):
-            raise Failed("本机验收进程缺少完成标记")
+            raise Failed(f"{role} · 本机验收进程缺少完成标记")
 
 
 async def run_team_roles(binary, peers, count, folder, records):
@@ -186,7 +197,9 @@ async def run_team_roles(binary, peers, count, folder, records):
         members = [launch([binary, "member", mode, box, str(count), str(slot)], key, env=env)
                    for slot, key in enumerate(keys, 1)]
     coordinator = launch([binary, "coordinator", mode, box, str(count), "0"], b"".join(keys), env=env)
-    _, *outputs = await run_jobs([coordinator, *members], 510 if peers else 120)
+    jobs = {"协调者": coordinator}
+    jobs.update({f"成员 {slot}": job for slot, job in enumerate(members, 1)})
+    _, *outputs = await run_jobs(jobs, 510 if peers else 120)
     return collect_team(records, outputs if peers else [], count, mode)
 
 
