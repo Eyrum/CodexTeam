@@ -387,6 +387,21 @@ def check_help_attempts(db):
             raise ValueError(invalid)
 
 
+def check_event_receipts(db):
+    # Older snapshots can lack the primary key. Confirmation must still
+    # address exactly one event within the scope, independent of payload format.
+    if db.execute("""SELECT 1 FROM e WHERE typeof(p) != 'integer' OR p NOT IN (0,1)
+                     LIMIT 1""").fetchone():
+        raise ValueError("共享事件确认标记无效")
+    if db.execute("""SELECT 1 FROM e WHERE typeof(s) != 'text' OR typeof(i) != 'text'
+                     OR typeof(j) != 'text' OR i = '' OR j = ''
+                     OR instr(s,char(0)) OR instr(i,char(0)) LIMIT 1""").fetchone():
+        raise ValueError("共享事件分区、编号或内容无效")
+    if db.execute("""SELECT 1 FROM e GROUP BY s COLLATE BINARY,i COLLATE BINARY
+                     HAVING count(*) > 1 LIMIT 1""").fetchone():
+        raise ValueError("同一分区的共享事件编号重复")
+
+
 def describe(path):
     # Only sealed, single-file copies are opened immutable. A source may have
     # committed transactions in WAL and must always use SQLite's normal reader.
@@ -402,6 +417,7 @@ def describe(path):
                     f"SELECT 1 FROM {table} GROUP BY s COLLATE BINARY,i COLLATE BINARY "
                     "HAVING count(*) > 1 LIMIT 1").fetchone():
                 raise ValueError(f"同一分区内的{label}重复，请核对原库")
+        check_event_receipts(db)
         # The app acknowledges by exact scope, task UUID and revision UUID.
         for scope, task, revision, original in db.execute("""
                 SELECT p.s,p.i,p.r,d.i FROM development_pending p
