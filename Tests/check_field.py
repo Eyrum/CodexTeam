@@ -6,8 +6,20 @@ import stat
 import sys
 
 
-ITEMS = ("物理设备", "项目分工", "授权与撤销", "评审与交付", "GitHub PR", "Codeup MR",
-         "Codeup CI", "断线恢复", "成员退出", "升级", "回退")
+# Keep the offline checker standalone. Tests compare against the Swift template.
+ITEMS = {
+    "物理设备": "3–5 人及各自的 Mac、构建与包摘要、各端实际结果",
+    "项目分工": "真实任务、领取人、开发与测试结果、交接和关闭回执",
+    "授权与撤销": "各成员的项目范围、额度、撤销后拒绝新请求",
+    "评审与交付": "原单、差异、评审、修复后提交、验收及两端记录",
+    "GitHub PR": "任务、作者、来源与目标、提交、基准和可见 CI",
+    "Codeup MR": "本人权限、任务、作者、分支、源提交及目标基准",
+    "Codeup CI": "对应源版本、检查明细、重跑和验收前复核结果",
+    "断线恢复": "实际断网时间、重连前后计数、补发无重复、其他成员可继续",
+    "成员退出": "专用配对撤销、其他连接保留、替换设备隔离",
+    "升级": "独立备份、旧版到新版、钥匙串与原主题、待同步和评审",
+    "回退": "保留新版副本、旧版独立还原、原单与进度、重启接单关闭",
+}
 LIMIT = 256 * 1024
 HEADER = ["现场项目", "需核实的记录", "结论", "记录号"]
 
@@ -55,18 +67,20 @@ def lan_issues(lines, roles, metadata_row, first_row):
     return issues
 
 
-def audit(text, *, lan_roles=None):
+def audit(text, *, lan_roles=None, expected_build=None):
     lines = [line.strip() for line in text.splitlines()]
     if lines.count("# Codex Team 现场核对清单") != 1:
         raise ValueError
     metadata = [line for line in lines if line.startswith("验收程序 ")]
     if len(metadata) != 1:
         raise ValueError
-    match = re.fullmatch(r"验收程序 .+（构建 [0-9]+） · 日期 (.*?) · 项目代号 (.*?) · 复核人代号 (.*)", metadata[0])
+    match = re.fullmatch(r"验收程序 [^（）]+（构建 ([1-9][0-9]*)） · 日期 (.*?) · 项目代号 (.*?) · 复核人代号 (.*)", metadata[0])
     if not match:
         raise ValueError
-    issues = [name + "待填写" for name, value in zip(("日期", "项目代号", "复核人代号"), match.groups())
+    issues = [name + "待填写" for name, value in zip(("日期", "项目代号", "复核人代号"), match.groups()[1:])
               if not filled(value.strip())]
+    if expected_build is not None and match[1] != expected_build:
+        issues.append("验收程序构建号与预期不符")
     rows = []
     first_row = None
     for index, line in enumerate(lines):
@@ -95,6 +109,8 @@ def audit(text, *, lan_roles=None):
         requirement, result, reference = entries[0]
         if not requirement:
             issues.append(name + "缺核对内容")
+        elif requirement != ITEMS[name]:
+            issues.append(name + " · 核对内容与模板不符")
         if result != "通过":
             issues.append(name + " · " + (result if result in ("失败", "待验") else "结论无效"))
         if result in ("失败", "通过") and not filled(reference):
@@ -103,16 +119,20 @@ def audit(text, *, lan_roles=None):
 
 
 def main(args=None):
-    parser = argparse.ArgumentParser(description="离线检查多人菜单 6 的 Markdown 填写情况，不读取证据原件")
+    parser = argparse.ArgumentParser(description="离线检查多人菜单 6 的 Markdown 填写情况，不读取证据原件", allow_abbrev=False)
     parser.add_argument("sheet", help="本机内部清单文件")
     parser.add_argument("--expect-lan-roles", type=int, choices=(3, 4, 5), action="append",
                         help="要求多机局域网演练摘要与预期角色数一致，含协调者")
+    parser.add_argument("--expect-build", action="append", help="核对本次演练约定的验收程序构建号")
     options = parser.parse_args(args)
+    builds = options.expect_build
+    if builds and (len(builds) != 1 or not re.fullmatch(r"[1-9][0-9]*", builds[0])):
+        parser.error("--expect-build 只能指定一次，请填写无前导零的正整数")
     if options.expect_lan_roles and len(options.expect_lan_roles) != 1:
         parser.error("请只指定一次 --expect-lan-roles")
     roles = options.expect_lan_roles[0] if options.expect_lan_roles else None
     try:
-        issues = audit(read_sheet(options.sheet), lan_roles=roles)
+        issues = audit(read_sheet(options.sheet), lan_roles=roles, expected_build=builds[0] if builds else None)
     except (OSError, ValueError):
         print("无法检查，请提供一份菜单 6 原格式的 UTF-8 清单，使用不超过 256 KiB 的常规文件。", file=sys.stderr)
         return 2

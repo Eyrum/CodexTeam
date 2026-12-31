@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -126,15 +127,26 @@ async def run_jobs(jobs, timeout):
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
     for sig in previous:
         loop.add_signal_handler(sig, stop)
-    tasks = [asyncio.create_task(job) for job in jobs]
+    # Preserve launch order and use only local role labels, never SSH targets.
+    tasks = {asyncio.create_task(job): role for role, job in jobs.items()}
     try:
         done, pending = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION)
-        for task in done:
+        failures = []
+        for task, role in tasks.items():
+            if task not in done:
+                continue
             error = task.exception()
-            if error is not None:
+            if isinstance(error, Failed):
+                failures.append(f"{role} · {error}")
+            elif isinstance(error, (OSError, ValueError, subprocess.SubprocessError)):
+                failures.append(f"{role} · 无法启动或读取验收进程")
+            elif error is not None:
                 raise error
+        if failures:
+            raise Failed("；".join(failures))
         if pending:
-            raise asyncio.TimeoutError
+            waiting = "、".join(role for task, role in tasks.items() if task in pending)
+            raise Failed(f"自动验收超时 · 未结束的角色：{waiting}")
         return [task.result() for task in tasks]
     finally:
         for task in tasks:
@@ -159,14 +171,14 @@ async def run_roles(binary, peer, folder, records):
     else:
         join = launch([binary, "join", mode, box], key, env=env)
     host = launch([binary, "host", mode, box], key, env=env)
-    a, b = await run_jobs((host, join), 390 if peer else 120)
+    a, b = await run_jobs({"A": host, "B": join}, 390 if peer else 120)
     if peer:
         save_remote(records, b)
     label = "双机局域网协议" if peer else "本机双进程（非双机）"
     for role, output in ([("A", a)] if peer else [("A", a), ("B", b)]):
         marker = f"[{role}] PASS {label} · {mode} · 14 步 · {FINAL} · "
         if not output.splitlines() or not output.splitlines()[-1].startswith(marker.encode()):
-            raise Failed("本机验收进程缺少完成标记")
+            raise Failed(f"{role} · 本机验收进程缺少完成标记")
 
 
 async def run_team_roles(binary, peers, count, folder, records):
@@ -186,8 +198,30 @@ async def run_team_roles(binary, peers, count, folder, records):
         members = [launch([binary, "member", mode, box, str(count), str(slot)], key, env=env)
                    for slot, key in enumerate(keys, 1)]
     coordinator = launch([binary, "coordinator", mode, box, str(count), "0"], b"".join(keys), env=env)
-    _, *outputs = await run_jobs([coordinator, *members], 510 if peers else 120)
+    jobs = {"协调者": coordinator}
+    jobs.update({f"成员 {slot}": job for slot, job in enumerate(members, 1)})
+    _, *outputs = await run_jobs(jobs, 510 if peers else 120)
     return collect_team(records, outputs if peers else [], count, mode)
+
+
+def local_receipt(path, limit):
+    # Check the opened file, not a path that can change before the read.
+    # A stray FIFO must not hang the controller after its role timer stops.
+    invalid = "本机回执异常，请检查文件类型、大小及读取期间是否变化"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+                raise Failed(invalid)
+            raw = source.read(limit + 1)
+            current = path.lstat()
+            if (len(raw) != info.st_size or not os.path.samestat(info, current)
+                    or info.st_size != current.st_size or info.st_mtime_ns != current.st_mtime_ns):
+                raise Failed(invalid)
+            return raw
+    except OSError:
+        raise Failed(invalid) from None
 
 
 def collect_team(records, remote_records, count, mode):
@@ -215,10 +249,7 @@ def collect_team(records, remote_records, count, mode):
 
     local = {}
     for path in local_paths:
-        if path.is_symlink() or not path.is_file():
-            raise Failed("本机多人回执文件异常")
-        with path.open("rb") as file:
-            run, slot, filename = parse(file.read(TEAM_LIMIT + 1))
+        run, slot, filename = parse(local_receipt(path, TEAM_LIMIT))
         if path.name != filename or slot in local:
             raise Failed("本机多人回执角色异常")
         local[slot] = run
@@ -243,7 +274,7 @@ def save_remote(records, raw):
     if len(local) != 1 or not 0 < len(raw) <= LIMIT:
         raise Failed("两端未各返回一份回执")
     try:
-        first = json.loads(local[0].read_bytes())
+        first = json.loads(local_receipt(local[0], LIMIT))
         second = json.loads(raw)
         run = str(UUID(first["run"])).upper()
         if first["role"] != "A" or second["role"] != "B" or first["run"] != second["run"]:
@@ -257,19 +288,48 @@ def save_remote(records, raw):
         file.write(raw)
 
 
+def pair_report(records, peer, destination):
+    # Pin the expected verifier output to this run before launching Swift.
+    files = list(records.glob("pair-*-A.json"))
+    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+        raise Failed("缺少唯一的 A 端回执")
+    try:
+        with files[0].open("rb") as source:
+            raw = source.read(LIMIT + 1)
+        if len(raw) > LIMIT:
+            raise Failed("A 端回执过大")
+        record = json.loads(raw)
+        run = str(UUID(record["run"])).upper()
+        build = record["build"]
+        mode = "lan" if peer else "local"
+        if (record["role"] != "A" or record["mode"] != mode or record["run"] != run
+                or files[0].name != f"pair-{run}-A.json" or not re.fullmatch("[0-9]+", build)):
+            raise Failed("A 端回执的角色、模式、轮次或构建不符")
+        labels = ("01", "08a", "10a", "11a")
+        points = [point for point in record["points"] if point["label"] in labels]
+        ids = [point["prefix"] for point in points]
+        if (tuple(point["label"] for point in points) != labels or len(set(ids)) != 4
+                or not all(re.fullmatch("[0-9A-F]{8}", prefix) for prefix in ids)):
+            raise Failed("双端验收的四张模拟单编号异常")
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        raise Failed("A 端回执格式异常") from None
+    kind = "双机局域网记录一致 · 现场仍需人工核对" if peer else "本机回环记录一致 · 双机待验"
+    lines = ["已另存 2 份脱敏 JSON · 临时记录已保留"] if destination else []
+    return lines + [f"{kind} · 构建 {build} · 轮次 {run} · 14 步 · 26 个检查点",
+                    f"T1–T4 {' / '.join(ids)} · 重连和评审回执一致 · {FINAL}"]
+
+
 def verify(binary, records, peer, destination):
     # Swift checks canonical bytes, build, session counts, role-specific
     # expectations, all checkpoints, and agreement between the two receipts.
     env = local_env(records.parent, records.parent / "box", records)
+    expected = pair_report(records, peer, destination)
     command = [binary, "verify-pair", records]
     if destination:
         env["CODEXTEAM_RECEIPT_DESTINATION"] = str(destination)
         command.append("--save")
     result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-    text = result.stdout.decode("utf-8", errors="replace")
-    kind = "双机局域网记录一致" if peer else "本机回环记录一致"
-    if (result.returncode or kind not in text or "14 步 · 26 个检查点" not in text or
-            not text.rstrip().endswith(FINAL) or (destination and "已另存 2 份" not in text)):
+    if result.returncode or result.stdout.decode("utf-8", errors="replace").splitlines() != expected:
         raise Failed("双端回执未通过完整核对或另存失败")
     label = "双机局域网自动验收" if peer else "本机双进程自测（未执行跨机）"
     print(f"PASS {label} · 14 步 · 26 个检查点 · {FINAL}", flush=True)
@@ -277,7 +337,7 @@ def verify(binary, records, peer, destination):
         print("已另存两份本轮脱敏回执")
 
 
-def verify_team(binary, records, mode, count, run, destination):
+def verify_team(binary, records, mode, count, run, destination, *, build):
     env = local_env(records.parent, records.parent / "box", records)
     command = [binary, "verify-team", records]
     if destination:
@@ -298,15 +358,21 @@ def verify_team(binary, records, mode, count, run, destination):
         kind = "本机回环记录一致 · 多机待验"
         label = "本机多人自测"
         boots = 1
-    report = (rf"{re.escape(kind)} · 构建 [0-9]+ · 轮次 {re.escape(run)}"
+    report = (rf"{re.escape(kind)} · 构建 {re.escape(build)} · 轮次 {re.escape(run)}"
               rf" · {count} 名成员 · 启动会话 {boots}")
-    summary = (rf"交接 [0-9A-F]{{8}} → [0-9A-F]{{8}} → [0-9A-F]{{8}}"
+    summary = (r"交接 ([0-9A-F]{8}) → ([0-9A-F]{8}) → ([0-9A-F]{8})"
                rf" · 回执前后 {count - 1}/{count} → {count}/{count} · 已归档"
                rf" · 成员 {count} 退出 · 保留 {count - 1} 条连接")
-    if (result.returncode or len(lines) != 4 or not re.fullmatch(report, lines[0])
-            or not re.fullmatch(summary, lines[1])
+    handoff = re.fullmatch(summary, lines[1]) if len(lines) == 4 else None
+    if (result.returncode or not handoff or len(set(handoff.groups())) != 3
+            or not re.fullmatch(report, lines[0])
             or lines[2] != "重连启动会话复核 · 进度补发与验收回执两端记录一致"):
         raise Failed("多人回执未通过完整核对")
+    # TeamSession.Phase.acceptance interrupts one member. All the others must reply.
+    interrupted_slot = 1 if count == 2 else 3
+    responders = "、".join(str(slot) for slot in range(1, count + 1) if slot != interrupted_slot)
+    if lines[3] != f"验收回执中断期间 · 成员 {responders} 的响应记录与协调者一致":
+        raise Failed("验收回执中断期间的响应成员不符，请核对本轮各成员记录")
     print(f"PASS {label} · {count} 名成员 · 启动会话 {boots} · 已验收 {count}/{count} · 交接 2 次 · 已归档",
           flush=True)
     if destination:
@@ -361,7 +427,8 @@ def main():
             records.mkdir(mode=0o700)
             if count:
                 run = asyncio.run(run_team_roles(binary, args.team, count, folder, records))
-                verify_team(binary, records, "lan" if args.team else "local", count, run, destination)
+                verify_team(binary, records, "lan" if args.team else "local", count, run, destination,
+                            build=version.split()[-1])
             else:
                 asyncio.run(run_roles(binary, args.peer, folder, records))
                 verify(binary, records, args.peer, destination)

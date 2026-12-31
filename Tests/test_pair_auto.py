@@ -72,6 +72,85 @@ class PairAutoTests(unittest.TestCase):
         with self.assertRaises(auto.Failed):
             auto.save_remote(self.folder, payload)
 
+    def test_role_failures_are_ordered_and_private(self):
+        async def fail(error):
+            raise error
+
+        jobs = {"协调者": fail(OSError("private-path")),
+                "成员 1": fail(auto.Failed(auto.REMOTE_ERRORS[22])),
+                "成员 2": fail(ValueError("private-host"))}
+        with self.assertRaises(auto.Failed) as caught:
+            asyncio.run(auto.run_jobs(jobs, 5))
+        self.assertEqual(str(caught.exception), "协调者 · 无法启动或读取验收进程；"
+                         "成员 1 · 远端程序摘要或签名不符；成员 2 · 无法启动或读取验收进程")
+
+    def test_timeout_names_only_unfinished_roles_and_cleans_up(self):
+        stopped = set()
+
+        async def wait(role):
+            try:
+                await asyncio.sleep(30)
+            finally:
+                stopped.add(role)
+
+        jobs = {"协调者": wait(0), "成员 1": asyncio.sleep(0), "成员 2": wait(2)}
+        with self.assertRaises(auto.Failed) as caught:
+            asyncio.run(auto.run_jobs(jobs, 0.1))
+        self.assertEqual(str(caught.exception), "自动验收超时 · 未结束的角色：协调者、成员 2")
+        self.assertEqual(stopped, {0, 2})
+
+    def test_pair_failure_identifies_joiner(self):
+        async def launch(command, *args, **kwargs):
+            if command[1] == "join":
+                raise auto.Failed("验收输出超出限制")
+            return b""
+
+        with patch.object(auto, "launch", launch), self.assertRaisesRegex(auto.Failed, "^B · 验收输出超出限制$"):
+            asyncio.run(auto.run_roles(self.folder / "fixture", None, self.folder, self.folder))
+
+    def test_local_receipt_rejected_before_saving_remote(self):
+        local = self.folder / "private-A.json"
+        payload = json.dumps(self.a).encode()
+        reply = json.dumps(self.b).encode()
+        with tempfile.TemporaryDirectory() as outside:
+            original = Path(outside) / "source"
+            original.write_bytes(payload)
+            local.symlink_to(original)
+            for kind in ("link", "oversized", "empty", "directory"):
+                if kind == "oversized":
+                    local.write_bytes(payload.ljust(auto.LIMIT + 1))
+                elif kind == "empty":
+                    local.touch()
+                elif kind == "directory":
+                    local.mkdir()
+                with self.subTest(kind=kind), self.assertRaisesRegex(auto.Failed, "本机回执") as caught:
+                    auto.save_remote(self.folder, reply)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(list(self.folder.iterdir()), [local])
+                if kind != "directory":
+                    local.unlink()
+            self.assertEqual(original.read_bytes(), payload)
+
+    def test_local_receipt_fifo_does_not_wait_for_writer(self):
+        fifo = self.folder / "private-fifo"
+        os.mkfifo(fifo)
+        probe = ("from Tests import run_pair_auto as auto; from pathlib import Path; import sys\n"
+                 "try: auto.local_receipt(Path(sys.argv[1]), auto.LIMIT)\n"
+                 "except auto.Failed: sys.exit(0)\n"
+                 "sys.exit(1)")
+        result = subprocess.run([sys.executable, "-B", "-c", probe, str(fifo)], timeout=5,
+                                cwd=Path(__file__).resolve().parents[1], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_local_receipt_replacement_during_read(self):
+        path = self.folder / "receipt"
+        path.write_bytes(b"1234")
+        self.assertEqual(auto.local_receipt(path, 4), b"1234")
+        other = self.folder / "other"
+        other.write_bytes(b"5678")
+        with patch.object(Path, "lstat", return_value=other.stat()), self.assertRaises(auto.Failed):
+            auto.local_receipt(path, 4)
+
     def test_output_limit_error_and_timeout(self):
         async def run():
             async def child(code):
@@ -185,7 +264,34 @@ with patch.object(auto.subprocess, 'run'), patch.object(auto.subprocess, 'check_
         self.assertIn("已停止", result.stderr.decode())
         self.assertFalse(list(self.folder.glob("pair-auto-*")))
 
+    def pair_fixture(self, mode="lan"):
+        ids = ["00000001", "00000002", "00000003", "00000004"]
+        points = [dict(label=label, prefix=prefix) for label, prefix in zip(("01", "08a", "10a", "11a"), ids)]
+        path = self.folder / f"pair-{self.run}-A.json"
+        path.write_text(json.dumps(dict(self.a, points=points, build="72", mode=mode)))
+        kind = "双机局域网记录一致 · 现场仍需人工核对" if mode == "lan" else "本机回环记录一致 · 双机待验"
+        return (f"{kind} · 构建 72 · 轮次 {self.run} · 14 步 · 26 个检查点\n"
+                f"T1–T4 {' / '.join(ids)} · 重连和评审回执一致 · {auto.FINAL}\n")
+
+    def test_pair_report_matches_current_round_and_saved_copy_marker(self):
+        for mode, peer in (("lan", "test-mac"), ("local", None)):
+            report = self.pair_fixture(mode)
+            saved = "已另存 2 份脱敏 JSON · 临时记录已保留\n" + report
+            for output in (report, saved.replace("构建 72", "构建 71"), saved.replace(self.run, str(uuid4())),
+                           saved.replace("00000002", "00000001"), saved.replace("00000002", "00000009"),
+                           saved.replace("重连和评审回执一致", "private"), "private\n" + saved):
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output.encode())), \
+                        patch("builtins.print") as printed, self.assertRaises(auto.Failed) as caught:
+                    auto.verify(Path("unused"), self.folder, peer, self.folder / "saved")
+                printed.assert_not_called()
+                self.assertNotIn("private", str(caught.exception))
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, saved.encode())), \
+                    patch("builtins.print") as printed:
+                auto.verify(Path("unused"), self.folder, peer, self.folder / "saved")
+                self.assertIn("PASS", printed.call_args_list[0].args[0])
+
     def test_verifier_fails_closed(self):
+        self.pair_fixture()
         for code, output in ((1, b""), (0, b"PASS"), (0, "本机回环记录一致 · 14 步 · 26 个检查点".encode())):
             with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, output)):
                 with self.assertRaises(auto.Failed):

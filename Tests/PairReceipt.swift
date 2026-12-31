@@ -95,18 +95,28 @@ struct PairReceipt: AcceptanceReceipt {
         for (point,step) in zip(points,Self.steps) {
             if prefixes.count < step.task { prefixes.append(point.prefix) }
             if step.reviews > 0 && review == nil {
-                guard let id = point.review, Self.validPrefix(id) else { throw Problem("待验 · 缺少评审编号") }
+                guard let id = point.review, Self.validPrefix(id) else { throw Problem("待验 · \(role) 端步骤 \(step.label) · 评审编号缺失或无效") }
                 review = id
             }
             let expected = role == "A" ? step.a : step.b
-            guard point.label == step.label, point.total == step.task,
-                  point.prefix == prefixes[step.task-1], point.incoming == (step.task == 3 ? role == "A" : role == "B"),
-                  point.state == step.state, point.seq == step.seq, point.needsReview == step.recovered,
-                  point.accepted == step.accepted, point.review == review,
-                  point.reply == (step.responses == 0 ? nil : review), point.attention == expected,
-                  point.todo == (expected == nil ? 0 : 1), point.pending == 0,
-                  point.closed == (step.closed ? step.task : step.task-1)
-            else { throw Problem("待验 · \(role) 端步骤 \(step.label) 的单据、待办或回执不符") }
+            // Only describe expected steps and field names. Never echo file values.
+            let location = "待验 · \(role) 端步骤 \(step.label)"
+            guard point.label == step.label else { throw Problem(location + " · 检查点顺序不符") }
+            var issues = [String]()
+            if point.prefix != prefixes[step.task-1] { issues.append("单号") }
+            if point.incoming != (step.task == 3 ? role == "A" : role == "B") { issues.append("方向") }
+            if point.state != step.state { issues.append("单据状态") }
+            if point.seq != step.seq { issues.append("进度序号") }
+            if point.needsReview != step.recovered { issues.append("恢复复核标记") }
+            if point.accepted != step.accepted { issues.append("验收标记") }
+            if point.review != review { issues.append("评审编号") }
+            if point.reply != (step.responses == 0 ? nil : review) { issues.append("回应编号") }
+            if point.attention != expected { issues.append("待办类型") }
+            if point.total != step.task { issues.append("总单数") }
+            if point.todo != (expected == nil ? 0 : 1) { issues.append("待办数") }
+            if point.pending != 0 { issues.append("待同步数") }
+            if point.closed != (step.closed ? step.task : step.task-1) { issues.append("关闭数") }
+            if !issues.isEmpty { throw Problem(location + " · " + issues.joined(separator:"、") + "不符") }
         }
         guard Set(prefixes).count == 4, prefixes.allSatisfy(Self.validPrefix) else {
             throw Problem("待验 · 四张模拟单的编号无效或重复")
