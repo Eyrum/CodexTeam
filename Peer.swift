@@ -153,9 +153,22 @@ struct RuntimeInfo: Encodable, Equatable {
             throw Problem("Codeup 开发单需要双方支持 codeupMRV1 并绑定同一可信主题")
         }
     }
+    // Report the first unmet prerequisite, not every dependent feature.
+    // Ordinary jobs can still use the legacy flow without trusted replay.
+    private func missingCapability(for job: DevJob, replay: Bool = false) -> String? {
+        if replay && !supportsSync { return "可信开发单补发（devSyncV1）" }
+        if (job.requiresLifecycle || (replay && !job.incoming)) && !supportsLifecycle {
+            return "开发单生命周期（devLifecycleV1）"
+        }
+        if job.isCodeup && !supportsCodeup { return "Codeup MR（codeupMRV1）" }
+        if job.requiresClarification && !supportsClarification { return "原单澄清（devClarificationV1）" }
+        if job.requiresHelp && !supportsHelp { return "原单求助（devHelpV1）" }
+        if job.requiresPRReview && !supportsPRReview { return "交付评审（devPRReviewV1）" }
+        return nil
+    }
+
     func supports(_ job: DevJob) -> Bool {
-        (!job.isCodeup || supportsCodeup) && (!job.requiresLifecycle || supportsLifecycle) && (!job.requiresClarification || supportsClarification)
-            && (!job.requiresHelp || supportsHelp) && (!job.requiresPRReview || supportsPRReview)
+        missingCapability(for:job) == nil
     }
     @Published private(set) var lifecycleBinding: UUID?
     @Published private(set) var pendingSync = [UUID:UUID]()
@@ -182,8 +195,8 @@ struct RuntimeInfo: Encodable, Equatable {
         if rejectedSync.contains(id) {
             notes.append("发送冲突：对端未接受本机版本。请先确认对端有对应原单，再核对状态。")
         } else if pendingSync[id] != nil {
-            if !supportsSync || !supports(job) || (!job.incoming && !supportsLifecycle) {
-                notes.append("本机有待发记录，当前连接不支持此单的补发。请核对可信连接和双方版本。")
+            if let missing = missingCapability(for:job,replay:true) {
+                notes.append("本机有待发记录，双方未协商\(missing)。请核对可信连接和双方版本后重连。")
             } else if remoteBinding == nil {
                 notes.append("本机有待发记录，正在等待对端绑定同一主题。")
             } else {
@@ -537,7 +550,7 @@ struct RuntimeInfo: Encodable, Equatable {
             replaying = Set(pending.keys)
             pendingSync = pending
             if supportsSync {
-                for item in loadedJobs.reversed() where supports(item) && (item.incoming || supportsLifecycle) {
+                for item in loadedJobs.reversed() where missingCapability(for:item,replay:true) == nil {
                     if let revision = pending[item.id] { syncQueue.enqueue(taskID:item.id, revision:revision) }
                 }
             }
@@ -1348,7 +1361,7 @@ extension Peer {
         for attempt in syncQueue.poll(now:uptime) {
             guard pendingSync[attempt.taskID] == attempt.revision,
                   let item = try? job(attempt.taskID),
-                  supports(item), item.incoming || supportsLifecycle,
+                  missingCapability(for:item,replay:true) == nil,
                   let payload = try? (item.incoming ? item.executionOnly : item.reviewPacket()).json() else { continue }
             send(Packet(id:attempt.id, kind:item.incoming ? "dev_sync" : "dev_review", text:payload, topic:topic,
                         syncBinding:remoteBinding, syncRevision:attempt.revision,
