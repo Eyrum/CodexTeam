@@ -151,6 +151,13 @@ extension InviteLoopback {
         precondition(debits.map(\.action) == [.ask,.draft,.delegate])
         precondition(debits.map(\.topic) == ["first","first","next"])
         precondition(charges(c).map(\.action) == [.draft])
+        let usage = a.projectBudget!.usage
+        precondition(usage.recentCharges(topic:nil) == Array(debits.reversed()))
+        precondition(usage.recentCharges(topic:"first") == [debits[1],debits[0]])
+        precondition(usage.recentCharges(topic:"next") == [debits[2]])
+        precondition(usage.recentCharges(topic:"fir").isEmpty)
+        precondition(usage.used == 3 && a.remaining == 0 && shared.remaining == 4)
+        print("PASS quota topic history · exact topic, newest first, unchanged limits")
         let previous = a.projectBudget!
         b.stop()
         a.stop()

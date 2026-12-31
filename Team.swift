@@ -99,6 +99,41 @@ struct IntakeControls: View {
     }
 }
 
+private struct ProjectCharges: View {
+    let usage: ModelQuota.Usage
+    let topic: String
+    @State private var currentOnly = false
+
+    var body: some View {
+        let visible = usage.recentCharges(topic:currentOnly ? topic : nil)
+        DisclosureGroup("本次启动 · 此成员在本项目已用 \(usage.used) 次") {
+            HStack {
+                Toggle("仅看当前主题的扣减",isOn:$currentOnly)
+                Spacer()
+                Text("\(visible.count) / \(usage.used) 次").monospacedDigit()
+            }
+            if visible.isEmpty {
+                Text("当前主题未扣减次数。").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:6) {
+                        ForEach(visible) { charge in
+                            HStack(alignment:.firstTextBaseline) {
+                                Text(charge.date.formatted(date:.omitted,time:.standard))
+                                    .monospacedDigit().foregroundStyle(.secondary)
+                                Text(verbatim:"\(charge.action.rawValue) · \(charge.topic)")
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.frame(height:min(120,CGFloat(visible.count) * 32))
+            }
+            Text("每条扣 1 次，启动后失败也计入。仅本机可见。")
+                .font(.caption).foregroundStyle(.secondary)
+        }.font(.callout)
+    }
+}
+
 struct IntakeHistoryButton: View {
     @ObservedObject var peer: Peer
     let binding: UUID
@@ -123,22 +158,7 @@ struct IntakeHistoryButton: View {
                             Button("完成") { showing = false }.keyboardShortcut(.cancelAction)
                         }
                         if let usage = peer.projectBudget?.usage, !usage.charges.isEmpty {
-                            DisclosureGroup("本次启动 · 此成员在本项目已用 \(usage.used) 次") {
-                                ScrollView {
-                                    VStack(alignment:.leading,spacing:6) {
-                                        ForEach(usage.charges.reversed()) { charge in
-                                            HStack(alignment:.firstTextBaseline) {
-                                                Text(charge.date.formatted(date:.omitted,time:.standard))
-                                                    .monospacedDigit().foregroundStyle(.secondary)
-                                                Text(verbatim:"\(charge.action.rawValue) · \(charge.topic)")
-                                                    .textSelection(.enabled)
-                                            }
-                                        }
-                                    }.frame(maxWidth:.infinity,alignment:.leading)
-                                }.frame(height:min(120,CGFloat(usage.used) * 32))
-                                Text("每条扣 1 次，启动后失败也计入。仅本机可见。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.font(.callout)
+                            ProjectCharges(usage:usage,topic:topic.conversationId)
                         }
                         if peer.member == 1 {
                             let version = peer.intakeVersion
