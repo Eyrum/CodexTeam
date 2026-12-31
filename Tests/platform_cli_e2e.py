@@ -117,7 +117,7 @@ def github_pr(*, head=HEAD, base=BASE):
         "number": 7, "state": "open", "draft": False, "body": f"Task\n{TASK}\n",
         "user": {"login": "fixture-dev"},
         "base": {"repo": {"full_name": "fixture/upstream"}, "ref": "main", "sha": base},
-        "head": {"repo": {"full_name": "fixture-dev/upstream", "fork": True}, "sha": head},
+        "head": {"repo": {"full_name": "fixture-dev/upstream", "fork": True}, "ref": "feature/ui", "sha": head},
     }]]
 
 
@@ -238,7 +238,10 @@ class PlatformCLI(unittest.TestCase):
                 "--url", "https://github.com/fixture/upstream/pull/7"]
         initial = self.invoke(command, args, github_pr())
         baseline = self.checked_base(initial, "PR 元数据匹配")
-        recheck = args + baseline
+        recheck = args + baseline + ["--source-branch", "feature/ui"]
+        wrong_branch = github_pr()
+        wrong_branch[0][1]["head"]["ref"] = "feature/other"
+        self.rejected(self.invoke(command, recheck, wrong_branch), "来源分支缺失或不符")
         self.checked_base(self.invoke(command, recheck, github_pr()), "PR 元数据匹配")
         self.rejected(self.invoke(command, recheck, github_pr(head=MOVED)), "head SHA 已变化或不符")
         self.rejected(self.invoke(command, recheck, github_pr(base=MOVED)), "基准提交已变化")
