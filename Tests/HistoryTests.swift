@@ -25,6 +25,20 @@ func testHistoryStore() throws {
             try db.put(SharedEvent(id:id,kind:"ask",text:"private",parent:nil),in:"receipts",pending:true)
         }
         try check(db.pendingReceipts(in:"receipts").map(\.id) == Array(receiptIDs.reversed()), "未确认列表被截断")
+        let matching = ["AB123456-0000-4000-8000-000000000001","AB123456-0000-4000-8000-000000000002"]
+        for (id,kind) in zip(matching,["review","delegate"]) {
+            try db.put(SharedEvent(id:id,kind:kind,text:"private",parent:nil),in:"receipts",pending:true)
+        }
+        let saved = try db.pendingReceipts(in:"receipts")
+        typealias Filter = HistoryStore.PendingReceipt.Filter
+        try check(Filter.all.select(saved,prefix:"  ").count == 33,"空搜索漏单")
+        try check(Filter.ask.select(saved,prefix:"").map(\.id) == Array(receiptIDs.reversed()),"提问筛选顺序")
+        try check(Filter.all.select(saved,prefix:" ab123456-0000-4000-8000-00000000000\n").map(\.id) == Array(matching.reversed()),"同前缀回执")
+        try check(Filter.review.select(saved,prefix:"ab12").map(\.id) == [matching[0]],"类型与前缀")
+        try check(Filter.delegate.select(saved,prefix:matching[0]).isEmpty,"错误类型")
+        try check(Filter.all.select(saved,prefix:"private").isEmpty,"不按正文搜索")
+        try check(db.pendingReceipts(in:"receipts") == saved,"筛选改变回执")
+        print("PASS pending receipt search · combined filters, shared prefix and original order")
         try check(db.pendingReceipts(in:s).isEmpty, "其他主题混入未确认列表")
         try check(db.put(a, in: s, pending: true), "首次写入")
         try check((try? db.pendingReceipts(in:s)) == nil, "无效编号不应允许取回")

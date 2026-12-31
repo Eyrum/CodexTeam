@@ -310,6 +310,8 @@ private struct PendingReceiptsButton: View {
     @Binding var tip: String
     @State private var showing = false
     @State private var receipts = [HistoryStore.PendingReceipt]()
+    @State private var filter = HistoryStore.PendingReceipt.Filter.all
+    @State private var prefix = ""
     @State private var error = ""
 
     private func refresh() {
@@ -332,7 +334,7 @@ private struct PendingReceiptsButton: View {
     }
 
     var body: some View {
-        Button("未确认…") { refresh(); showing = true }
+        Button("未确认…") { filter = .all; prefix = ""; refresh(); showing = true }
             .popover(isPresented:$showing) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
@@ -348,15 +350,28 @@ private struct PendingReceiptsButton: View {
                     } else if receipts.isEmpty {
                         Text("当前主题没有未确认的请求。")
                     } else {
-                        Text(verbatim:topic.projectId + " / " + topic.conversationId + " · 共 \(receipts.count) 条")
+                        let visible = filter.select(receipts,prefix:prefix)
+                        Text(verbatim:topic.projectId + " / " + topic.conversationId + " · \(visible.count) / \(receipts.count) 条")
+                        HStack {
+                            Picker("类型",selection:$filter) {
+                                ForEach(HistoryStore.PendingReceipt.Filter.allCases,id:\.self) { kind in
+                                    Text(kind.label).tag(kind)
+                                }
+                            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                            TextField("编号前缀",text:$prefix).textFieldStyle(.roundedBorder)
+                            if filter != .all || !prefix.isEmpty {
+                                Button("清除") { filter = .all; prefix = "" }
+                            }
+                        }
                         Text("列表只读本机。点「取回」只向对端查询该条已保存的结果，不会重新执行。")
                             .font(.callout).fixedSize(horizontal:false,vertical:true)
                         if peer.waitingForTopic { Text("请等待双方绑定同一主题。") }
                         ScrollView {
                             LazyVStack(spacing:8) {
-                                ForEach(receipts) { item in
+                                if visible.isEmpty { Text("没有匹配的回执，请核对类型或编号。").foregroundStyle(.secondary) }
+                                ForEach(visible) { item in
                                     HStack {
-                                        Text(item.kind == "review" ? "评审" : item.kind == "ask" ? "提问" : "委派")
+                                        Text(HistoryStore.PendingReceipt.Filter(rawValue:item.kind)?.label ?? "未知")
                                         Text(verbatim:item.id).font(.caption.monospaced()).textSelection(.enabled)
                                         Spacer()
                                         Button("取回") { recover(item) }
@@ -364,7 +379,7 @@ private struct PendingReceiptsButton: View {
                                     }
                                 }
                             }
-                        }.frame(height:min(260,CGFloat(receipts.count) * 36))
+                        }.frame(height:min(260,CGFloat(max(1,visible.count)) * 36))
                     }
                 }.padding(18).frame(width:460).fixedSize(horizontal:false,vertical:true)
             }
