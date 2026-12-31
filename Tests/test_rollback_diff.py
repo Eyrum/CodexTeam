@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+import base64
 import io
 import json
 from pathlib import Path
@@ -53,6 +54,26 @@ class RollbackDiffTests(unittest.TestCase):
     def run_cli(self, args):
         return subprocess.run([sys.executable, "-B", rollback_diff.__file__, *args],
                               capture_output=True, text=True, timeout=20)
+
+    def test_remembered_topics_by_device(self):
+        first, second = [base64.b64encode(bytes([i]) * 32).decode() for i in (1, 2)]
+        topic = dict(projectId="private-project", conversationId="private-inbox")
+        self.db.execute("INSERT INTO remembered_topic VALUES(?,?)", (first, json.dumps(topic)))
+        saved = self.save("bound")
+        self.assertIn("记忆主题新增 1 台", self.report(saved, 1))
+        self.before = saved
+        self.db.execute("UPDATE remembered_topic SET j=?", (json.dumps(topic, sort_keys=True),))
+        self.assertIn("记录一致", self.report(self.save("reordered"), 0))
+        self.db.execute("UPDATE remembered_topic SET device=?", (second,))
+        result = self.report(self.save("different-device"), 1)
+        self.assertIn("记忆主题新增 1 台 · 缺少 1 台 · 变化 0 台", result)
+        self.assertNotIn(first, result)
+        self.assertNotIn(second, result)
+        topic["conversationId"] = "private-other"
+        self.db.execute("UPDATE remembered_topic SET device=?,j=?", (first, json.dumps(topic)))
+        result = self.report(self.save("rebound"), 1)
+        self.assertIn("记忆主题新增 0 台 · 缺少 0 台 · 变化 1 台", result)
+        self.assertIn("原单变化 0 单", result)
 
     def help_job(self):
         self.job.update(incoming=False, questions=[
