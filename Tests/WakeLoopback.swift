@@ -279,6 +279,20 @@ import CryptoKit
             throw Problem("Interrupt did not preserve the working copy and last progress on both nodes")
         }
         print("PASS E2E wake interruption")
+        // The automatic call attempted during SIGTERM was refused. An ordinary
+        // approved project session can still update the claimed order.
+        let fields = ["taskId":stopped.id.uuidString,"phase":"testing","message":"manual continuation"]
+        let packet = Packet(id:UUID(),kind:"dev_progress",text:String(decoding:try JSONEncoder().encode(fields),as:UTF8.self),topic:topic)
+        var updated = false
+        receiver.submit(packet) { ok,_ in updated = ok }
+        for _ in 0..<100 where try remote(stopped.id)?.progress?.seq != 2 {
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        guard updated, let next = local(stopped.id)?.progress, next.seq == 2,
+              next.message == fields["message"], try remote(stopped.id)?.progress == next else {
+            throw Problem("Manual continuation failed after stopping the automated session")
+        }
+        print("PASS E2E wake launch scope · stale calls refused and manual continuation preserved")
     }
 #endif
 }

@@ -78,6 +78,13 @@ struct MCPVersionCheck {
 }
 
 enum Bridge {
+    // Only the local inbox understands this envelope. A launch ID must never
+    // enter a tool argument, a peer packet, shared history or a regular call.
+    private struct WakeCall: Codable {
+        let launch: UUID
+        let message: Packet
+    }
+
     static let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TEAM_BOX"] ??
         NSHomeDirectory() + "/Library/Application Support/CodexTeam/Inbox", isDirectory: true)
 
@@ -94,20 +101,26 @@ enum Bridge {
         guard peer.member == 1 else { return }
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        for file in files where ["request","scoped","reply"].contains(file.pathExtension) {
+        for file in files where ["request","scoped","wake","reply"].contains(file.pathExtension) {
             guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
                   let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { continue }
             if Date().timeIntervalSince(date) > (file.pathExtension == "reply" ? 150 : 5) {
                 try? fm.removeItem(at: file)
                 continue
             }
-            guard file.pathExtension != "reply", let data = try? Data(contentsOf: file),
-                  let msg = try? JSONDecoder().decode(Packet.self, from: data), msg.id == id,
-                  (try? fm.removeItem(at: file)) != nil else { continue }
+            guard file.pathExtension != "reply", let data = try? Data(contentsOf:file) else { continue }
             func respond(_ ok: Bool, _ text: String) {
                 let result = Packet(id: id, kind: ok ? "ok" : "error", text: text)
                 try? JSONEncoder().encode(result).write(to: url(id, "reply"), options: .atomic)
             }
+            if file.pathExtension == "wake" {
+                guard let call = try? JSONDecoder().decode(WakeCall.self,from:data), call.message.id == id,
+                      (try? fm.removeItem(at:file)) != nil else { continue }
+                peer.submitWake(call.message,launch:call.launch,reply:respond)
+                continue
+            }
+            guard let msg = try? JSONDecoder().decode(Packet.self,from:data), msg.id == id,
+                  (try? fm.removeItem(at:file)) != nil else { continue }
             if msg.kind == "connection_status" {
                 let tool = RuntimeInfo(version:msg.appVersion, build:msg.appBuild)
                 peer.lastMCPQuery = (MCPVersionCheck(tool:tool, app:.local), Date())
@@ -151,10 +164,13 @@ enum Bridge {
 
     static func call(_ name: String, _ args: [String:Any]) throws -> Packet {
         guard let fields = args as? [String:String] else { throw Problem("参数须为字符串") }
+        var launch: UUID?
         if let token = ProcessInfo.processInfo.environment["CODEX_TEAM_WAKE"] {
             guard let data = Data(base64Encoded:token),
                   let binding = try? JSONDecoder().decode([String:String].self,from:data),
+                  let id = UUID(uuidString:binding["launchId"] ?? ""),
                   ProjectWake.allowed(name,fields,binding) else { throw Problem("唤醒会话仅可领取本单和上报进度") }
+            launch = id
         }
         let id = UUID()
         let msg: Packet
@@ -185,9 +201,13 @@ enum Bridge {
                          parentTaskId: fields["parentTaskId"]?.uppercased(), reviewId: fields["reviewId"]?.uppercased())
         }
         try prepare()
-        let ask = url(id, msg.topic == nil ? "request" : "scoped"), reply = url(id, "reply")
-        defer { try? FileManager.default.removeItem(at: ask); try? FileManager.default.removeItem(at: reply) }
-        try JSONEncoder().encode(msg).write(to: ask, options: .atomic)
+        let ext = launch != nil ? "wake" : (msg.topic == nil ? "request" : "scoped")
+        let ask = url(id,ext), reply = url(id,"reply")
+        defer { try? FileManager.default.removeItem(at:ask); try? FileManager.default.removeItem(at:reply) }
+        let data: Data
+        if let launch { data = try JSONEncoder().encode(WakeCall(launch:launch,message:msg)) }
+        else { data = try JSONEncoder().encode(msg) }
+        try data.write(to:ask,options:.atomic)
         for i in 0..<660 {
             if let data = try? Data(contentsOf: reply) {
                 var result = try JSONDecoder().decode(Packet.self, from:data)

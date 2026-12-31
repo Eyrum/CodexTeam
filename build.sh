@@ -235,6 +235,20 @@ if [[ $# == 0 || "${1:-}" == "--app-kit" || "${1:-}" == "--test-app-kit" ]]; the
     fi
     exit 0
 fi
+if [[ "${1:-}" == "--test-wake-offline" ]]; then
+    if [[ $# != 1 ]]; then echo "离线项目唤醒测试不接受额外参数" >&2; exit 2; fi
+    runner="$temp/inbox"
+    mkdir -m 700 "$runner" "$runner/Tests" "$runner/box" "$runner/home" "$runner/tmp"
+    build_app_bundle "$runner/$app" native "$runner"
+    install -m 700 Tests/wake_fixture.py "$runner/Tests/wake_fixture.py"
+    compile_wake_test "$runner/wake" -target "$(uname -m)-apple-macos14.0" -D OFFLINE_WAKE
+    (
+        cd "$runner"
+        env -i PATH=/usr/bin:/bin LANG=en_US.UTF-8 TMPDIR="$PWD/tmp" HOME="$PWD/home" \
+            CODEX_HOME="$PWD/home" TEAM_BOX="$PWD/box" ./wake
+    )
+    exit 0
+fi
 flags+=(-target "$(uname -m)-apple-macos14.0")
 if [[ "${1:-}" == "--test-wake" ]]; then
     compile_wake_test "$temp/check"
