@@ -176,6 +176,7 @@ struct RecoveryOverview {
         let questions: Int
         let answers: Int
         let reviews, replies: Int
+        let missingReply: Bool
         let groups: Set<DevInboxItem.Filter>
         let status: String
 
@@ -186,10 +187,13 @@ struct RecoveryOverview {
             answers = item.job.answers?.count ?? 0
             reviews = item.job.prReviews?.count ?? 0
             replies = item.job.prReplies?.count ?? 0
+            missingReply = item.job.unanswered != nil || item.job.pendingPRReview != nil
             groups = Set(DevInboxItem.Filter.allCases.filter { item.matches($0) })
             var labels = [item.job.incoming ? "接单方" : "发单方"]
             if groups.contains(.closed) { labels.append("已关闭") }
             if groups.contains(.attention) { labels.append("待我处理") }
+            if item.job.unanswered != nil { labels.append("提问未见回复") }
+            if item.job.pendingPRReview != nil { labels.append("评审未见回应") }
             switch item.sync {
             case .conflict: labels.append("同步冲突")
             case .pending: labels.append(item.replaying ? "补发待确认" : "等待回执")
@@ -209,8 +213,8 @@ struct RecoveryOverview {
         closed = rows.filter { $0.groups.contains(.closed) }.count
     }
 
-    func visible(_ filter: DevInboxItem.Filter) -> [Row] {
-        rows.filter { $0.groups.contains(filter) }
+    func visible(_ filter: DevInboxItem.Filter, missingReplyOnly: Bool = false) -> [Row] {
+        rows.filter { $0.groups.contains(filter) && (!missingReplyOnly || $0.missingReply) }
     }
 }
 

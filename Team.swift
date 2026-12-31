@@ -200,13 +200,14 @@ struct IntakeHistoryButton: View {
 }
 
 private struct RecoveryButton: View {
+    @State private var missingReplyOnly = false
     @State private var filter = DevInboxItem.Filter.all
     @ObservedObject var peer: Peer
     let binding: UUID
     @State private var showing = false
 
     var body: some View {
-        Button("核对恢复") { filter = .all; showing = true }
+        Button("核对恢复") { filter = .all; missingReplyOnly = false; showing = true }
             .popover(isPresented:$showing) {
                 VStack(alignment:.leading,spacing:10) {
                     HStack {
@@ -236,7 +237,10 @@ private struct RecoveryButton: View {
                                         Text(group.label).tag(group)
                                     }
                                 }.pickerStyle(.segmented).labelsHidden()
-                                let visible = report.visible(filter)
+                                let unanswered = report.visible(filter,missingReplyOnly:true)
+                                Toggle("仅看本机未见提问回复或评审回应的原单（\(unanswered.count)）",isOn:$missingReplyOnly)
+                                    .toggleStyle(.checkbox)
+                                let visible = missingReplyOnly ? unanswered : report.visible(filter)
                                 ScrollView {
                                     LazyVStack(alignment:.leading,spacing:9) {
                                         if visible.isEmpty { Text("当前筛选没有匹配的原单。").foregroundStyle(.secondary) }
