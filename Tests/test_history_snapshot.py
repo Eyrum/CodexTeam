@@ -735,6 +735,49 @@ class HistorySnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.check_review(job)
 
+    def test_progress_matches_dev_progress(self):
+        progress = dict(seq=1, phase="testing", message="汉" * 80, updatedAt=0.25)
+        job = dict(state="claimed", progress=progress)
+        snapshot.check_progress({})
+        for phase in ("developing", "testing", "waiting_approval", "publishing", "network_issue"):
+            for state in ("claimed", "submitted", "blocked", "completed", "cancelled"):
+                snapshot.check_progress(dict(state=state, progress=dict(progress, phase=phase)))
+        snapshot.check_progress(dict(job, progress=dict(progress, seq=2**63-1, updatedAt=0)))
+        for change in (dict(seq=0), dict(seq=True), dict(seq=1.5), dict(seq=2**63),
+                       dict(phase="private"), dict(message="汉" * 80 + "a"), dict(message="  "),
+                       dict(message="a\u2028b"), dict(message="a\x00b"), dict(updatedAt=True),
+                       dict(updatedAt="private"), dict(updatedAt=float("inf")), dict(updatedAt=float("nan"))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "进度"):
+                snapshot.check_progress(dict(job, progress=dict(progress, **change)))
+        for field in progress:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "进度"):
+                snapshot.check_progress(dict(job, progress={k:v for k,v in progress.items() if k != field}))
+        with self.assertRaisesRegex(ValueError, "进度"):
+            snapshot.check_progress(dict(job, state="pending"))
+
+    def test_damaged_progress_blocks_create_verify_and_restore(self):
+        job = dict(taskId=TASK, state="completed",
+                   progress=dict(seq=1, phase="testing", message="private", updatedAt=1))
+        self.db.execute("UPDATE development SET j=?", (json.dumps(job),))
+        self.db.commit()
+        metadata = snapshot.backup(self.source, self.copy)
+        sealed = self.copy / snapshot.DATABASE
+        job["progress"]["seq"] = -1
+        with closing(sqlite3.connect(sealed)) as db:
+            for connection in (self.db, db):
+                connection.execute("UPDATE development SET j=?", (json.dumps(job),))
+                connection.commit()
+        metadata["sha256"] = snapshot.digest(sealed)
+        (self.copy / snapshot.MANIFEST).write_text(json.dumps(metadata))
+        target = self.root / "damaged"
+        for action, args in ((snapshot.backup, (self.source, target)), (snapshot.verify, (self.copy,)),
+                             (snapshot.restore, (self.copy, self.destination))):
+            with self.subTest(action=action.__name__), self.assertRaisesRegex(ValueError, "进度") as error:
+                action(*args)
+            self.assertNotIn("private", str(error.exception))
+        self.assertFalse(target.exists())
+        self.assertFalse(self.destination.exists())
+
     def test_clarification_pairing_and_progress(self):
         question = dict(questionId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", text="范围")
         reply = dict(questionId=question["questionId"].upper(), text="汉" * 200)
