@@ -1,7 +1,21 @@
 import CryptoKit
 import Foundation
+import SQLite3
 
 extension InviteLoopback {
+    private static func rebuildDraftsWithoutKey(_ file: URL) throws {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(file.path,&handle,SQLITE_OPEN_READWRITE,nil) == SQLITE_OK,
+              sqlite3_exec(handle,"""
+                  BEGIN IMMEDIATE;
+                  CREATE TABLE saved_drafts AS SELECT s,i,q FROM help_draft_attempt;
+                  DROP TABLE help_draft_attempt;
+                  ALTER TABLE saved_drafts RENAME TO help_draft_attempt;
+                  COMMIT;
+                  """,nil,nil,nil) == SQLITE_OK else { throw Problem("重建临时起草记录失败") }
+    }
+
     static func checkQuota() async throws {
         let first = try Topic("mobile","first")
         let second = try Topic("mobile","next")
@@ -127,7 +141,17 @@ extension InviteLoopback {
         precondition(a.quotaRestriction == nil && a.intake.contains(.text))
         let duplicate = try? await a.draftHelp(job:job,binding:binding) { _ in fatalError("draft repeated") }
         precondition(duplicate == nil && a.remaining == 1 && shared.remaining == 6)
+        // A restored table without UNIQUE still has to enforce the saved attempt.
+        // Keep an allowance available to ensure it is the history that refuses.
+        try rebuildDraftsWithoutKey(local)
+        guard try writer.usedHelpDraft(job,in:scope) else { throw Problem("重建后起草记录丢失") }
+        do {
+            _ = try await a.draftHelp(job:job,binding:binding) { _ in fatalError("draft repeated after restore") }
+            throw Problem("重建后重复起草未被拒绝")
+        } catch let issue as Problem where issue.localizedDescription.contains("已尝试起草") {}
+        precondition(a.remaining == 1 && shared.remaining == 6)
         precondition(charges(a).map(\.action) == [.ask,.draft])
+        print("PASS help draft restored without key · one attempt and one charge")
         try a.resolveHelp(job:job,binding:binding,advice:nil)
         try await settle()
 

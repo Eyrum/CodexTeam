@@ -337,7 +337,7 @@ final class HistoryStore {
 
     func usedHelpDraft(_ job: DevJob, in scope: String) throws -> Bool {
         guard let request = job.helpToReview else { throw Problem("当前没有待处理的求助") }
-        return try !rows("SELECT 1 FROM help_draft_attempt WHERE s=? AND i=? AND q=?",
+        return try !rows("SELECT 1 FROM help_draft_attempt WHERE s=? AND i=? AND q=? LIMIT 1",
                          [scope,job.id.uuidString,request.questionId.uuidString],Int.self).isEmpty
     }
 
@@ -345,21 +345,20 @@ final class HistoryStore {
     func reserveHelpDraft(_ job: DevJob, in scope: String) throws {
         guard let request = job.helpToReview else { throw Problem("当前没有待处理的求助") }
         let key = [scope,job.id.uuidString]
-        _ = try run("BEGIN IMMEDIATE", [])
-        do {
+        try transaction {
             guard try rows("SELECT j FROM development WHERE s=? AND i=?",key,DevJob.self).first == job else {
                 throw Problem("原单已变化，请重新核对")
             }
             guard try rows("SELECT 1 FROM development_inbound_conflict WHERE s=? AND i=? LIMIT 1",key,Int.self).isEmpty else {
                 throw Problem("请先核对同步冲突，再起草求助建议")
             }
-            _ = try run("INSERT INTO help_draft_attempt VALUES(?,?,?) ON CONFLICT DO NOTHING",
-                        key + [request.questionId.uuidString])
-            guard sqlite3_changes(db) == 1 else { throw Problem("本次求助已尝试起草，请手写建议或拒绝") }
-            _ = try run("COMMIT", [])
-        } catch {
-            _ = try? run("ROLLBACK", [])
-            throw error
+            // A restored table may retain the rows but lack the original primary key.
+            // Check under BEGIN IMMEDIATE so another connection cannot claim this turn.
+            guard try !usedHelpDraft(job,in:scope) else {
+                throw Problem("本次求助已尝试起草，请手写建议或拒绝")
+            }
+            _ = try run("INSERT INTO help_draft_attempt(s,i,q) VALUES(?,?,?)",key + [request.questionId.uuidString])
+            guard sqlite3_changes(db) == 1 else { throw err }
         }
     }
 
