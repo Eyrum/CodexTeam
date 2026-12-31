@@ -291,14 +291,10 @@ def save_remote(records, raw):
 def pair_report(records, peer, destination):
     # Pin the expected verifier output to this run before launching Swift.
     files = list(records.glob("pair-*-A.json"))
-    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+    if len(files) != 1:
         raise Failed("缺少唯一的 A 端回执")
     try:
-        with files[0].open("rb") as source:
-            raw = source.read(LIMIT + 1)
-        if len(raw) > LIMIT:
-            raise Failed("A 端回执过大")
-        record = json.loads(raw)
+        record = json.loads(local_receipt(files[0], LIMIT))
         run = str(UUID(record["run"])).upper()
         build = record["build"]
         mode = "lan" if peer else "local"

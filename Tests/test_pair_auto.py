@@ -290,6 +290,16 @@ with patch.object(auto.subprocess, 'run'), patch.object(auto.subprocess, 'check_
                 auto.verify(Path("unused"), self.folder, peer, self.folder / "saved")
                 self.assertIn("PASS", printed.call_args_list[0].args[0])
 
+    def test_pair_report_rejects_replaced_a_before_verification(self):
+        report = self.pair_fixture()
+        other = self.folder / "other.json"
+        other.write_text("private")
+        with patch.object(Path, "lstat", return_value=other.stat()), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, report.encode())) as run:
+            with self.assertRaisesRegex(auto.Failed, "本机回执"):
+                auto.verify(Path("unused"), self.folder, "test-mac", None)
+            run.assert_not_called()
+
     def test_verifier_fails_closed(self):
         self.pair_fixture()
         for code, output in ((1, b""), (0, b"PASS"), (0, "本机回环记录一致 · 14 步 · 26 个检查点".encode())):

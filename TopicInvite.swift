@@ -35,6 +35,11 @@ struct TopicInvites {
         let id = packet.id
         switch packet.kind {
         case "topic_invite":
+            // A fresh offer can arrive before either timer runs after wake.
+            // Expiry also caches the decision for a replay of the old offer.
+            if let current = incoming ?? outgoing, let deadline, now >= deadline {
+                _ = expire(current.id)
+            }
             var refusal = Packet(id: id, kind: "topic_reject", text: "", topic: topic)
             if let prior = replies[id] {
                 guard prior.topic == topic, prior.kind != "topic_accept" || bound == topic else { return refusal }
@@ -42,7 +47,6 @@ struct TopicInvites {
             }
             if incoming?.id == id {
                 guard incoming?.topic == topic else { return refusal }
-                guard let limit = deadline, now < limit else { return expire(id) }
                 return nil
             }
             // Never evict an ID and treat a replay as a fresh request on the same connection.

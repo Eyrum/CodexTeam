@@ -1268,7 +1268,9 @@ struct RuntimeInfo: Encodable, Equatable {
         case "topic_invite", "topic_accept", "topic_reject":
             var state = invites
             let reply = state.receive(msg, bound: topic, available: canNegotiate, now:connectionTime) { try applyBinding($0) }
-            if invites.incoming == nil, let request = state.incoming { expireInvite(request.id, at:state.deadline) }
+            if let request = state.incoming, invites.incoming?.id != request.id {
+                expireInvite(request.id, at:state.deadline)
+            }
             invites = state
             if let reply { send(reply) }
         case "history_import":

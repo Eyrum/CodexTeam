@@ -242,7 +242,16 @@ struct GitHubCI: Equatable, Sendable {
         let decoder = JSONDecoder()
         for page in 1...10 {
             try Task.checkCancellation()
-            let data = try await load(checks ? .checks(page) : .statuses(page))
+            let data: Data
+            do {
+                data = try await load(checks ? .checks(page) : .statuses(page))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                let reason = (error as? GitHubPR.ReadFailure)?.rawValue ?? "读取失败，请重新核对。"
+                throw Problem("CI \(source)第 \(page) 页 · \(reason)")
+            }
             try Task.checkCancellation()
             // Report only local labels and page numbers, never the response payload.
             func issue(_ reason: String) -> Problem {

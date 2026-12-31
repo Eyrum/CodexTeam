@@ -171,13 +171,23 @@ struct GitHubPR: Sendable, Equatable {
         return try await Task.detached(priority:.userInitiated) { try Self.get(path,fields:fields) }.value
     }
 
+    // Only fixed, local diagnostics may be included in a CI page error.
+    enum ReadFailure: String, LocalizedError {
+        case missingCLI = "未找到 GitHub CLI。请安装 gh 并登录 github.com，或使用独立人工核对。"
+        case launch = "无法运行 GitHub CLI，请检查本机安装。"
+        case oversized = "GitHub 返回的数据过大，已停止核对。"
+        case unavailable = "未能读取 GitHub，请核对 gh 登录、仓库权限和网络后重试。"
+
+        var errorDescription: String? { rawValue }
+    }
+
     static func get(_ path: String, fields: String? = nil) throws -> Data {
         guard path.hasPrefix("repos/") else { throw Problem("GitHub 请求路径无效。") }
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", home.appendingPathComponent(".local/bin/gh").path]
         guard let gh = candidates.first(where:fm.isExecutableFile(atPath:)) else {
-            throw Problem("未找到 GitHub CLI。请安装 gh 并登录 github.com，或使用独立人工核对。")
+            throw ReadFailure.missingCLI
         }
         let process = Process()
         let pipe = Pipe()
@@ -193,7 +203,7 @@ struct GitHubPR: Sendable, Equatable {
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.standardOutput = pipe
-        do { try process.run() } catch { throw Problem("无法运行 GitHub CLI，请检查本机安装。") }
+        do { try process.run() } catch { throw ReadFailure.launch }
         let timeout = DispatchWorkItem {
             if process.isRunning { kill(process.processIdentifier,SIGKILL) }
         }
@@ -207,12 +217,12 @@ struct GitHubPR: Sendable, Equatable {
             if data.count > 1_048_576 {
                 if process.isRunning { kill(process.processIdentifier,SIGKILL) }
                 process.waitUntilExit()
-                throw Problem("GitHub 返回的数据过大，已停止核对。")
+                throw ReadFailure.oversized
             }
         }
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw Problem("未能读取 GitHub，请核对 gh 登录、仓库权限和网络后重试。")
+            throw ReadFailure.unavailable
         }
         return data
     }

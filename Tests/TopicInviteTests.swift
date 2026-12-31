@@ -110,6 +110,41 @@ func testTopicInvites() throws {
             "crossed invitations")
     require(deliver(&b,first)?.text == "crossed" && deliver(&a,second)?.text == "crossed",
             "crossed replay changed result")
+    for delay in [74, 75, 3600] {
+        var receiver = fresh(), sender = fresh()
+        let previous = try receiver.propose(topic,now:start)
+        let now = start.advanced(by:.seconds(delay))
+        let offer = try sender.propose(other,now:now)
+        let reply = receiver.receive(offer,bound:nil,available:true,now:now,bind:never)
+        if delay < 75 {
+            require(reply?.text == "crossed" && receiver.outgoing?.id == previous.id,
+                    "live outgoing invitation lost")
+        } else {
+            require(reply == nil && receiver.outgoing == nil && receiver.incoming?.id == offer.id,
+                    "expired outgoing invitation blocked a fresh incoming invitation")
+            _ = receiver.expire(previous.id)
+            require(receiver.incoming?.id == offer.id && receiver.deadline == now.advanced(by:.seconds(60)),
+                    "old timer changed the fresh incoming invitation")
+        }
+    }
+    for delay in [59, 60, 3600] {
+        var receiver = fresh(), original = fresh(), next = fresh()
+        let old = try original.propose(topic,now:start)
+        _ = receiver.receive(old,bound:nil,available:true,now:start,bind:never)
+        let now = start.advanced(by:.seconds(delay))
+        let offer = try next.propose(other,now:now)
+        let reply = receiver.receive(offer,bound:nil,available:true,now:now,bind:never)
+        if delay < 60 {
+            require(reply?.kind == "topic_reject" && receiver.incoming?.id == old.id, "live incoming lost")
+        } else {
+            require(reply == nil && receiver.incoming?.id == offer.id, "expired incoming blocked replacement")
+            let replay = receiver.receive(old,bound:nil,available:true,now:now,bind:never)
+            require(replay?.text == "expired" && receiver.expire(old.id) == nil, "old decision lost")
+            require(receiver.incoming?.id == offer.id && receiver.deadline == now.advanced(by:.seconds(60)),
+                    "stale callback changed replacement")
+        }
+    }
+    print("PASS crossed invitation deadline · live offers preserved, expired offers replaced")
     var full = fresh(), sender = fresh()
     let declined = try sender.propose(topic)
     _ = deliver(&full,declined)

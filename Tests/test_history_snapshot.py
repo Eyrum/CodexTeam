@@ -287,6 +287,58 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertTrue(source.is_file())
         snapshot.backup(source, self.copy)
 
+    def test_source_replaced_at_final_rename_prevents_publication(self):
+        source = self.inbox_store()
+        publish = snapshot.publish_exclusive
+        moved = source.with_name("original.sqlite")
+
+        def replace_at_publish(fd, staged, name, **options):
+            if name == self.copy.name:
+                source.rename(moved)
+                shutil.copyfile(moved, source)
+            publish(fd, staged, name, **options)
+
+        with patch.object(snapshot, "publish_exclusive", replace_at_publish):
+            with self.assertRaisesRegex(ValueError, "收件箱路径已改变"):
+                snapshot.backup(source, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertFalse(list(self.root.glob(".history-*")))
+        self.assertTrue(moved.is_file())
+        self.assertTrue(source.is_file())
+
+    def test_backup_detects_destination_alias_changes_at_publication(self):
+        publish = snapshot.publish_exclusive
+        for after_rename in (False, True):
+            with self.subTest(after_rename=after_rename):
+                root = self.root / str(after_rename)
+                original, replacement, alias = (root / name for name in ("original", "replacement", "alias"))
+                original.mkdir(parents=True)
+                replacement.mkdir()
+                alias.symlink_to(original, target_is_directory=True)
+                destination = alias / "backup"
+
+                def switch_alias():
+                    alias.unlink()
+                    alias.symlink_to(replacement, target_is_directory=True)
+
+                def publish_with_switch(fd, staged, name, **options):
+                    if name == destination.name and not after_rename:
+                        switch_alias()
+                    publish(fd, staged, name, **options)
+                    if name == destination.name and after_rename:
+                        switch_alias()
+
+                with patch.object(snapshot, "publish_exclusive", publish_with_switch):
+                    with self.assertRaisesRegex(ValueError, "目标目录路径已改变"):
+                        snapshot.backup(self.source, destination)
+                self.assertFalse(destination.exists())
+                self.assertFalse(list(original.glob(".history-*")))
+                old_target = original / destination.name
+                if after_rename:
+                    snapshot.verify(old_target)
+                else:
+                    self.assertFalse(old_target.exists())
+
     def test_detached_source_alias_changed_before_publish(self):
         alias = self.root / "selected"
         original = self.root / "original"

@@ -5,8 +5,7 @@ import UniformTypeIdentifiers
     let members: [Peer]
     @Environment(\.dismiss) private var dismiss
     @State private var store: HistoryStore?
-    @State private var plans = [DevPlan]()
-    @State private var selected: DevPlan?
+    @State private var planList = DevPlan.List()
     @State private var progress = DevPlan.Progress(children:[],conflicts:[])
     @State private var targets = [DevPlan.Target]()
     @State private var creating = false
@@ -19,6 +18,8 @@ import UniformTypeIdentifiers
     @State private var expanded = Set<UUID>()
     @State private var problem = ""
     @State private var notice = ""
+
+    private var selected: DevPlan? { planList.selected }
 
     private enum Filter { case all, attention, handoffs, pending, exceptions, review, revision }
     private struct OpenJob: Identifiable {
@@ -40,15 +41,19 @@ import UniformTypeIdentifiers
             guard let primary = members.first else { return }
             let db = try store ?? primary.historyStore()
             store = db
-            plans = try db.plans()
-            let preferred = plan?.id ?? selected?.id
-            selected = plans.first { $0.id == preferred } ?? plans.first { !$0.archived } ?? plans.first
+            try planList.reload(from:db,select:plan?.id)
             problem = ""
-            refresh()
-        } catch { problem = error.localizedDescription }
+            refreshChildren()
+        } catch {
+            progress = .init(children:[],conflicts:[])
+            confirmArchive = false
+            handoff = nil
+            opened = nil
+            problem = error.localizedDescription
+        }
     }
 
-    private func refresh() {
+    private func refreshChildren() {
         do {
             guard let store, let selected else { return }
             let current = try store.children(of:selected)
@@ -83,14 +88,13 @@ import UniformTypeIdentifiers
     @ViewBuilder private func planMenu(_ current: DevPlan) -> some View {
         Menu {
             ForEach([false,true],id:\.self) { archived in
-                let group = plans.filter { $0.archived == archived }
+                let group = planList.plans.filter { $0.archived == archived }
                 if !group.isEmpty {
                     Section(archived ? "已归档" : "进行中") {
                         ForEach(group) { plan in
                             Button("\(plan.title) · \(plan.topic.projectId) / \(plan.topic.conversationId) · \(plan.id.uuidString.prefix(8))") {
-                                selected = plan
                                 notice = ""
-                                refresh()
+                                loadPlans(select:plan)
                             }
                         }
                     }
@@ -149,7 +153,7 @@ import UniformTypeIdentifiers
                 ForEach(members,id:\.member) { peer in
                     PlanMemberRow(peer:peer,plan:problem.isEmpty ? selected : nil,children:progress.children) { result in
                         if let result { notice = result }
-                        refresh()
+                        loadPlans()
                     }
                 }
             }.padding(12).background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:12))
@@ -191,7 +195,7 @@ import UniformTypeIdentifiers
             AssignmentPanel(peer:item.peer,plan:item.plan,target:item.target,source:item.source,
                             sourceConflict:!progress.canHandOff(item.source)) { result in
                 notice = result
-                refresh()
+                loadPlans()
             }
         }
     }
@@ -242,7 +246,7 @@ import UniformTypeIdentifiers
                     guard let peer = members.first(where:{ $0.planTarget == connected }),
                           peer.jobs.contains(where:{ $0.id == child.id }) else {
                         notice = "原连接或开发单已变化，请重新核对。"
-                        refresh()
+                        loadPlans()
                         return
                     }
                     opened = OpenJob(id:child.id,target:connected,peer:peer)
@@ -607,6 +611,7 @@ private struct PlanMemberRow: View {
         .onChange(of:peer.jobs) { _,_ in report(nil) }
         .onChange(of:peer.pendingSync) { _,_ in report(nil) }
         .onChange(of:peer.syncConflicts) { _,_ in report(nil) }
+        .onChange(of:plan) { _, current in if current == nil { draft = nil } }
         .sheet(item:$draft) { item in
             AssignmentPanel(peer:peer,plan:item.plan,target:item.target) { report($0) }
         }

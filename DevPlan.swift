@@ -29,6 +29,22 @@ struct DevPlan: Codable, Equatable, Identifiable {
         self.topic = topic
     }
 
+    struct List {
+        private(set) var plans = [DevPlan]()
+        private(set) var selected: DevPlan?
+
+        mutating func reload(from store: HistoryStore, select preferred: UUID? = nil) throws {
+            let selectedID = preferred ?? selected?.id
+            do {
+                plans = try store.plans()
+                selected = plans.first { $0.id == selectedID } ?? plans.first { !$0.archived } ?? plans.first
+            } catch {
+                self = .init()
+                throw error
+            }
+        }
+    }
+
     // Freeze the connection at the time the user starts writing a child task.
     struct Target: Equatable {
         let member: Int

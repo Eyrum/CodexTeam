@@ -101,7 +101,28 @@ func testGitHubCI() async throws {
             try check(error.localizedDescription.contains(reason) && !error.localizedDescription.contains("private"))
         }
     }
-    print("PASS CI page diagnostics · source, page, pagination drift and private fields")
+    for checks in [true,false] {
+        do {
+            _ = try await GitHubCI.fetch(sha:sha) { resource in
+                switch resource {
+                case .checks(1): return checks ? many : passed
+                case .statuses(1): return checks ? green : contexts
+                case .checks(2): throw GitHubPR.ReadFailure.oversized
+                case .statuses(2): throw Problem("private-response")
+                default: preconditionFailure("unexpected page")
+                }
+            }
+            throw Problem("未拦截 CI 读取失败")
+        } catch let error as Problem {
+            let expected = checks ? "检查运行第 2 页 · GitHub 返回的数据过大" : "提交状态第 2 页 · 读取失败"
+            try check(error.localizedDescription.contains(expected) && !error.localizedDescription.contains("private"))
+        }
+    }
+    do {
+        _ = try await GitHubCI.fetch(sha:sha) { _ in throw CancellationError() }
+        throw Problem("取消读取仍返回结果")
+    } catch is CancellationError {}
+    print("PASS CI page diagnostics · source, page, read errors, cancellation, pagination drift and private fields")
     func job(_ id: Int, _ conclusion: String, workflow: Int = 77, repo: String = "org/project",
              app: Int = 99, name: String = "Test") -> [String:Any] {
         var entry = run(id,conclusion)

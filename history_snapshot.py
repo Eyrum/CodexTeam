@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import ctypes
 import errno
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -497,7 +498,7 @@ def check_directory(path, fd):
 
 
 @contextmanager
-def open_directory(path, *, lock):
+def open_directory(path, *, lock, check_on_exit=True):
     fd = os.open(path.resolve(strict=True), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         if lock:
@@ -507,7 +508,8 @@ def open_directory(path, *, lock):
                 raise ValueError("收件箱正在使用，请按 ⌘Q 退出应用或等备份、还原完成后重试") from None
         check_directory(path, fd)
         yield fd
-        check_directory(path, fd)
+        if check_on_exit:
+            check_directory(path, fd)
     finally:
         os.close(fd)
 
@@ -518,33 +520,38 @@ def check_source(source, resolved, original):
 
 
 @contextmanager
-def exclusive_source(source):
+def _locked_source(source):
     """Match InboxOwner for <inbox>/History/events.sqlite, including inbox aliases."""
     require_file(source)
     resolved = source.resolve(strict=True)
     if inbox_history(source) and source.parent.is_symlink():
         raise ValueError("History 目录不能重定向，请核对收件箱位置")
+    original = resolved.lstat()
     if not inbox_history(resolved):
-        yield resolved
+        yield resolved, partial(check_source, source, resolved, original)
         return
 
     inbox = resolved.parent.parent
-    original = resolved.stat()
-    with open_directory(inbox, lock=True):
-        check_source(source, resolved, original)
+    with open_directory(inbox, lock=True, check_on_exit=False) as fd:
+        def validate():
+            check_source(source, resolved, original)
+            check_directory(inbox, fd)
+
+        validate()
+        yield resolved, validate
+
+
+@contextmanager
+def exclusive_source(source):
+    with _locked_source(source) as (resolved, validate):
         yield resolved
-        check_source(source, resolved, original)
+        validate()
 
 
 def backup(source, directory):
-    with exclusive_source(source) as locked:
-        original = locked.stat()
-        with new_directory(directory) as staged:
-            metadata = _copy_history(locked, staged)
-            # The directory is published on context exit. The outer lock's
-            # final path check alone would leave a misleading copy on failure.
-            check_source(source, locked, original)
-        return metadata
+    with _locked_source(source) as (locked, validate):
+        with new_directory(directory, before_rename=validate) as staged:
+            return _copy_history(locked, staged)
 
 
 def closed_wal_stamp(source):
@@ -653,7 +660,7 @@ def verify(directory, *, expected_sha256=None):
     return metadata
 
 
-def publish_exclusive(fd, staged, name):
+def publish_exclusive(fd, staged, name, *, before_rename=None):
     # Darwin sys/stdio.h. Ordinary rename() may replace files and empty directories.
     # Both names are relative to the same pinned parent. Never fall back to rename().
     rename_excl = 0x00000004
@@ -663,7 +670,10 @@ def publish_exclusive(fd, staged, name):
         raise ValueError("此系统不支持排他重命名，请使用本机 macOS 文件系统") from None
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    if rename(fd, os.fsencode(staged), fd, os.fsencode(name), rename_excl) != 0:
+    staged_name, target_name = os.fsencode(staged), os.fsencode(name)
+    if before_rename is not None:
+        before_rename()
+    if rename(fd, staged_name, fd, target_name, rename_excl) != 0:
         error = ctypes.get_errno()
         if error in (errno.EEXIST, errno.ENOTEMPTY):
             raise FileExistsError("目标已存在")
@@ -673,7 +683,7 @@ def publish_exclusive(fd, staged, name):
 
 
 @contextmanager
-def new_directory(destination):
+def new_directory(destination, *, before_rename=None):
     """Publish the complete backup or restored database only if the name is still free."""
     parent = destination.parent
     with open_directory(parent, lock=inbox_history(destination / DATABASE)) as fd:
@@ -684,7 +694,15 @@ def new_directory(destination):
             staged.mkdir(mode=0o700)
             yield staged
             check_directory(parent, fd)
-            publish_exclusive(fd, staged.relative_to(Path(work).parent), destination.name)
+            relative = staged.relative_to(Path(work).parent)
+            if before_rename is None:
+                publish_exclusive(fd, relative, destination.name)
+            else:
+                def validate_publication():
+                    before_rename()
+                    check_directory(parent, fd)
+
+                publish_exclusive(fd, relative, destination.name, before_rename=validate_publication)
 
 
 def restore(directory, destination, *, expected_sha256=None):
