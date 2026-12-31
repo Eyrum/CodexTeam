@@ -9,10 +9,12 @@ extension InviteLoopback {
 
     // The integration variant runs the shipped MCP executable and Python
     // checker against this test's temporary inbox, never the user's app.
-    private static func auditInbox(_ peer: Peer, topic: Topic, expect: String, rebind: Bool = false) async throws {
+    private static func auditInbox(_ peer: Peer, topic: Topic, expect: String, rebind: Bool = false,
+                                   conflict: String? = nil) async throws {
         let args = ["Tests/check_inbox.py",topic.projectId,topic.conversationId]
         let text = try await runInboxTool(peer,topic:topic,arguments:args,rebind:rebind,expectFailure:rebind)
-        guard text.contains(expect), text.contains("PASS 本机") == !rebind else {
+        guard text.contains(expect), text.contains("PASS 本机") == !rebind,
+              conflict.map({ text.contains($0) }) ?? true else {
             throw Problem("收件箱核对结果异常，请先构建本版应用 · " + expect)
         }
         print("PASS inbox script · " + expect)
@@ -76,7 +78,8 @@ extension InviteLoopback {
         let args = ["Tests/compare_inbox.py","export",topic.projectId,topic.conversationId,side,round,file.path]
         let output = try await runInboxTool(peer,topic:topic,arguments:args)
         let json = try String(contentsOf:file,encoding:.utf8)
-        var restricted = [round,topic.projectId,topic.conversationId,peer.bindingID.uuidString,scope,"private-","retest-"]
+        var restricted = [round,topic.projectId,topic.conversationId,peer.bindingID.uuidString,scope,"private-","retest-",
+                          "conflictDirection","alsoPending"]
         for job in peer.jobs {
             restricted += [job.id.uuidString,job.repository]
             restricted += [job.prURL,job.headSHA,job.tests,job.originalDelivery?.headSHA].compactMap { $0 }
@@ -267,8 +270,12 @@ extension InviteLoopback {
         let staleRound = UUID().uuidString
         var staleFile: String?
         if audit {
-            try await auditInbox(owner,topic:topic,expect:"待发 1 · 冲突 1 · 两项重叠 1")
-            try await auditInbox(worker,topic:topic,expect:"待发 0 · 冲突 1 · 两项重叠 0")
+            let prefix = String(id.uuidString.prefix(8)) + " · "
+            try await auditInbox(owner,topic:topic,expect:"待发 1 · 冲突 1 · 两项重叠 1",
+                                 conflict:prefix + "发送冲突，请先确认对端有对应原单，再核对状态 · 同时待发")
+            try await auditInbox(worker,topic:topic,expect:"待发 0 · 冲突 1 · 两项重叠 0",
+                                 conflict:prefix + "接收冲突，请核对本机原单与对端发来的版本 · 无待发")
+            print("PASS inbox conflict direction · per-task pending and rejected sends distinguished from inbound conflicts")
             let a = try await export(owner,"A",staleRound)
             let b = try await export(worker,"B",staleRound)
             let counts = [

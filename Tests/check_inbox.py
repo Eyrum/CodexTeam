@@ -129,11 +129,34 @@ def task_labels(rows):
             for index, prefix in enumerate(prefixes, 1)]
 
 
+CONFLICT_HINTS = {
+    "inbound": "接收冲突，请核对本机原单与对端发来的版本",
+    "outbound": "发送冲突，请先确认对端有对应原单，再核对状态",
+    "both": "双向冲突，请保留双方副本，分别核对两个方向的记录",
+}
+
+
+def conflict_fields(row):
+    if "conflictDirection" not in row and "alsoPending" not in row:
+        return None  # Earlier builds only reported the aggregate overlap.
+    direction, pending = row.get("conflictDirection"), row.get("alsoPending")
+    if (row.get("sync") != "conflict" or not isinstance(direction, str) or direction not in CONFLICT_HINTS
+            or pending not in ("true", "false") or (direction != "inbound" and pending != "true")):
+        raise ValueError("冲突方向或待发标记无效，请核对本机版本和原单")
+    return CONFLICT_HINTS[direction], pending == "true"
+
+
 def recovery_details(rows):
     # dev_list is local. dev_status could refresh an outgoing job from the peer.
     details = []
     for label_id, row in zip(task_labels(rows), rows):
         fields = []
+        conflict = conflict_fields(row)
+        if conflict:
+            hint, pending = conflict
+            fields.extend([hint, "同时待发" if pending else "无待发"])
+        elif row.get("sync") == "conflict":
+            fields.append("冲突方向未知，请在双方原设备核对待发记录")
         if "replaying" in row:
             if row["replaying"] != "true" or row.get("sync") != "pending":
                 raise ValueError("补发标记与待同步状态不符，请重新核对原单")
@@ -160,7 +183,11 @@ def recovery_details(rows):
     return details
 
 
-def sync_summary(status, snapshot, sync):
+def sync_summary(status, snapshot, rows):
+    details = [item for row in rows if (item := conflict_fields(row)) is not None]
+    if details and (snapshot is None or len(details) != sum(row.get("sync") == "conflict" for row in rows)
+                    or sum(pending for _, pending in details) != snapshot.get("overlap")):
+        raise ValueError("逐单冲突方向或待发重叠数与同步摘要不一致，请等回执稳定后重试")
     if snapshot is None:
         return "旧版仅核对本机清单，无法确认绑定变化和双方同步状态"
     state = snapshot["state"]
@@ -176,8 +203,9 @@ def sync_summary(status, snapshot, sync):
         raise ValueError("本次绑定标记无效，请重新核对")
     pending, conflicts, overlap = (snapshot[key] for key in ("pending", "conflicts", "overlap"))
     if (not all(type(count) is int and count >= 0 for count in (pending, conflicts, overlap))
-            or overlap > min(pending, conflicts) or pending + conflicts - overlap != len(sync)
-            or conflicts != sum(row["sync"] == "conflict" for row in sync)):
+            or overlap > min(pending, conflicts)
+            or pending + conflicts - overlap != sum(row.get("sync") is not None for row in rows)
+            or conflicts != sum(row.get("sync") == "conflict" for row in rows)):
         raise ValueError("待发、冲突与本机待同步清单不一致，请等回执稳定后重试")
     return f"{labels[state]} · 待发 {pending} · 冲突 {conflicts} · 两项重叠 {overlap}"
 
@@ -199,7 +227,7 @@ def checked_lists(project, conversation, round_id=None):
             closed != [row for row in rows if row.get("closed") == "true"]):
         raise ValueError("筛选与全量摘要不一致，请核对两端构建号，等回执稳定后重试")
 
-    summary = sync_summary(start, before, sync)
+    summary = sync_summary(start, before, rows)
     return start, before, rows, attention, sync, closed, summary
 
 
@@ -261,7 +289,7 @@ def check(project, conversation, *, require_ready=False, expect=None, expect_rou
         print("单号前缀重复，# 后为本次本机清单行号。跨端请打开原单核对完整编号。")
     details = recovery_details(rows)
     if details:
-        print("本机原单核对 · 仅列已返回的补发标记、进度序号和轮数，回复及正文请打开原单确认")
+        print("本机原单核对 · 冲突、补发、进度序号和轮数，回复及正文请打开原单确认")
         for line in details:
             print(line)
     print(f"全部 {len(rows)} · 待我处理 {len(attention)} · 待同步 {len(sync)} · 已关闭 {len(closed)}")
