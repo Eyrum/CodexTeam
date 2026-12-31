@@ -127,6 +127,17 @@ func testHistoryStore() throws {
     try check(!original.archived && original.revision == nil && original.title == "旧任务","旧父任务默认进行中")
     let saved = try upgraded.setArchived(true,plan:original)
     try check(HistoryStore(url:old).plans() == [saved] && saved.archived,"重启保留归档")
+    try check(sqlite3_open(old.path,&handle) == SQLITE_OK,"打开父任务校验库")
+    defer { sqlite3_close(handle) }
+    func corruptPlan(_ statement: String) throws {
+        try check(sqlite3_exec(handle,statement,nil,nil,nil) == SQLITE_OK,"构造异常父任务")
+        try check((try? upgraded.plans()) == nil,"拒绝展示异常父任务列表")
+    }
+    try corruptPlan("INSERT INTO dev_plan SELECT '\(UUID().uuidString)',j FROM dev_plan")
+    try check(sqlite3_exec(handle,"DELETE FROM dev_plan WHERE id!='\(parent)'",nil,nil,nil) == SQLITE_OK,"移除错位记录")
+    try check(upgraded.plans() == [saved],"原父任务不受影响")
+    try corruptPlan(#"UPDATE dev_plan SET j=replace(j,'"projectId":"product"','"projectId":"product","projectId":"other"')"#)
+    try check((try? upgraded.setArchived(false,plan:saved)) == nil,"拒绝用旧快照恢复歧义父任务")
     try upgraded.setAlias("  后端  ",for:"device-A")
     try check(HistoryStore(url:old).alias(for:"device-A") == "后端" && upgraded.alias(for:"device-B").isEmpty,"备注随设备保留")
     try upgraded.setAlias(" ",for:"device-A")
@@ -194,7 +205,7 @@ private func testImportEvents(_ url: URL) throws {
 
 private func testPlanHistory(_ url: URL) throws {
     let db = try HistoryStore(url:url)
-    let plan = try DevPlan(title:"release",topic:Topic("test","history"))
+    var plan = try DevPlan(title:"release",topic:Topic("test","history"))
     try db.createPlan(plan)
     func snapshot() throws -> DevPlan.Progress {
         .init(children:try HistoryStore(url:url).children(of:plan),conflicts:[])
@@ -217,6 +228,26 @@ private func testPlanHistory(_ url: URL) throws {
     precondition(closed.archiveBlockers.isEmpty)
     let independent = try rejected(assign(1),member:1)
     let second = try rejected(assign(2,after:first),member:2)
+    // The UI preflight passes, then a separate connection records a dispute
+    // on the predecessor before the coordinator confirms restoration.
+    let archived = try db.setArchived(true,plan:plan)
+    try db.checkArchive(archived,archive:false)
+    let writer = try HistoryStore(url:url)
+    try writer.recordInboundConflict(first.id,in:first.scope)
+    do {
+        try db.setArchived(false,plan:archived)
+        throw Problem("恢复归档时遗漏交接历史中的新冲突")
+    } catch let issue as Problem where issue.localizedDescription.contains("请先核对同步冲突") {}
+    let reopened = try HistoryStore(url:url)
+    guard try reopened.plans() == [archived],
+          try reopened.inboundConflicts(in:first.scope) == [first.id],
+          (try? reopened.checkArchive(archived,archive:false)) == nil else {
+        throw Problem("拒绝恢复后未保留归档版本或冲突")
+    }
+    try writer.reconcileInbound(first.job,replacing:first.job,in:first.scope)
+    plan = try db.setArchived(false,plan:archived)
+    precondition(!plan.archived && plan.revision != archived.revision)
+    print("PASS archive restore guard · late predecessor conflict, restart and reconciliation")
     let last = try assign(1,after:second)
     let before = try snapshot()
     let chain = before.chains[0]
@@ -259,6 +290,16 @@ private func testPlanHistory(_ url: URL) throws {
     precondition(both.pendingChains[0].matches(second.id.uuidString) && both.pendingChains[0].matches(last.id.uuidString))
     precondition(before.archiveBlockers.map(\.id) == [last.id])
     precondition(disputed.archiveBlockers.filter(\.conflict).map(\.id) == [first.id,second.id])
+    let grouped = disputed.blockersByMember(archived:false)
+    precondition(grouped.map(\.id) == [1,2])
+    precondition(grouped.map { $0.items.map(\.id) } == [[first.id,last.id],[second.id]])
+    precondition(grouped[0].items.map(\.historical) == [true,false])
+    precondition(grouped[1].items[0].label.hasPrefix("交接历史"))
+    precondition(grouped[0].items[1].label.hasPrefix("当前单"))
+    precondition(disputed.blockersByMember(archived:true).map { $0.items.map(\.id) } == [[first.id],[second.id]])
+    precondition(before.blockersByMember(archived:true).isEmpty)
+    precondition(both.blockersByMember(archived:false).first?.items.count == 2)
+    print("PASS archive member groups · original members, history and restore conflicts")
     let blockers = both.archiveBlockers
     precondition(blockers.map(\.id) == [first.id,last.id])
     precondition(blockers[0].pending && blockers[0].conflict && !blockers[0].open)

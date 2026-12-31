@@ -20,7 +20,7 @@ import UniformTypeIdentifiers
     @State private var problem = ""
     @State private var notice = ""
 
-    private enum Filter { case all, attention, handoffs, pending, exceptions }
+    private enum Filter { case all, attention, handoffs, pending, exceptions, review, revision }
     private struct OpenJob: Identifiable {
         let id: UUID
         let target: DevPlan.Target
@@ -102,14 +102,19 @@ import UniformTypeIdentifiers
         Spacer()
         Text(current.id.uuidString.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
         if problem.isEmpty {
-            let blockers = progress.archiveBlockers.filter { !current.archived || $0.conflict }
-            if !blockers.isEmpty {
-                Menu(current.archived ? "恢复前核对（\(blockers.count)）" : "归档前核对（\(blockers.count)）") {
-                    ForEach(blockers) { item in
-                        Button(item.label) {
-                            filter = .all
-                            query = item.id.uuidString
-                            expanded = Set(progress.chains.filter { $0.matchesHistory(query) }.map(\.id))
+            let groups = progress.blockersByMember(archived:current.archived)
+            let count = groups.reduce(0) { $0 + $1.items.count }
+            if !groups.isEmpty {
+                Menu(current.archived ? "恢复前核对（\(count)）" : "归档前核对（\(count)）") {
+                    ForEach(groups) { group in
+                        Section("成员 \(group.id) · \(group.items.count) 单") {
+                            ForEach(group.items) { item in
+                                Button(item.label) {
+                                    filter = .all
+                                    query = item.id.uuidString
+                                    expanded = Set(progress.chains.filter { $0.matchesHistory(query) }.map(\.id))
+                                }
+                            }
                         }
                     }
                 }.fixedSize()
@@ -256,6 +261,8 @@ import UniformTypeIdentifiers
     @ViewBuilder private func summary(_ progress: DevPlan.Progress) -> some View {
         let attention = progress.chains.filter { reminder($0.current,progress) != nil }
         let transfers = progress.chains.filter { !$0.history.isEmpty }
+        let reviews = progress.reviewChains
+        let revisions = progress.revisionChains
         let pending = progress.pendingChains
         let exceptions = progress.exceptionChains
         let rows = switch filter {
@@ -264,22 +271,26 @@ import UniformTypeIdentifiers
         case .handoffs: transfers
         case .pending: pending
         case .exceptions: exceptions
+        case .review: reviews
+        case .revision: revisions
         }
         let visible = rows.filter { $0.matches(query) }
         HStack {
             Text("已验收 \(progress.accepted) / \(progress.total)").font(.headline)
             ProgressView(value:Double(progress.accepted),total:Double(max(1,progress.total))).tint(.teal)
-            Text("待验收 \(progress.awaitingReview)　待同步 \(pending.count)　异常 \(exceptions.count)").monospacedDigit()
+            Text("待验收 \(reviews.count)　待同步 \(pending.count)　异常 \(exceptions.count)").monospacedDigit()
         }
         if !progress.children.isEmpty {
+            Picker("范围",selection:$filter) {
+                Text("全部 \(progress.total)").tag(Filter.all)
+                Text("待处理 \(attention.count)").tag(Filter.attention)
+                Text("待验收 \(reviews.count)").tag(Filter.review)
+                Text("待回应评审 \(revisions.count)").tag(Filter.revision)
+                Text("有交接 \(transfers.count)").tag(Filter.handoffs)
+                Text("待同步 \(pending.count)").tag(Filter.pending)
+                Text("异常 \(exceptions.count)").tag(Filter.exceptions)
+            }.labelsHidden().pickerStyle(.segmented)
             HStack {
-                Picker("范围",selection:$filter) {
-                    Text("全部 \(progress.total)").tag(Filter.all)
-                    Text("待处理 \(attention.count)").tag(Filter.attention)
-                    Text("有交接 \(transfers.count)").tag(Filter.handoffs)
-                    Text("待同步 \(pending.count)").tag(Filter.pending)
-                    Text("异常 \(exceptions.count)").tag(Filter.exceptions)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 TextField("原单或接续单号前缀",text:$query).textFieldStyle(.roundedBorder)
                     .onChange(of:query) { _,text in
                         let prefix = text.trimmingCharacters(in:.whitespacesAndNewlines).uppercased()
