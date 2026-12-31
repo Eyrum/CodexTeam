@@ -3,6 +3,7 @@ import argparse
 import getpass
 import http.client
 import json
+import math
 import re
 import sys
 import warnings
@@ -88,6 +89,21 @@ def arguments(argv):
     return args
 
 
+def unique_fields(pairs):
+    # A later success must never overwrite a conflicting status in the same object.
+    fields = {}
+    for name, value in pairs:
+        require(name not in fields, "Codeup 响应含重复字段，无法确认核对结果")
+        fields[name] = value
+    return fields
+
+
+def finite_number(raw):
+    value = float(raw)
+    require(math.isfinite(value), "Codeup 响应含无效数值，无法确认核对结果")
+    return value
+
+
 def read_json(path, token, *, paged=False):
     # A direct TLS connection never follows API redirects or URLs from a report.
     conn = http.client.HTTPSConnection("openapi-rdc.aliyuncs.com", timeout=15)
@@ -102,7 +118,8 @@ def read_json(path, token, *, paged=False):
         limit = 4 * 1024 * 1024
         data = response.read(limit + 1)
         require(len(data) <= limit, "响应超过 4 MiB，无法完整核对")
-        body = json.loads(data)
+        body = json.loads(data, object_pairs_hook=unique_fields,
+                          parse_constant=finite_number, parse_float=finite_number)
         if paged:
             keys = ("x-page", "x-per-page", "x-total", "x-total-pages", "x-prev-page", "x-next-page")
             return body, {key: response.getheader(key) for key in keys}
@@ -189,37 +206,45 @@ def check_run(row, project, expected):
     return CheckRun(name, suite["id"], writer["id"], writer["type"], updated, external, created)
 
 
-def load_runs(get, root, project, expected):
+def load_runs(get, root, project, expected, *, scan=1):
     path = f"{root}/{project}/checkRuns?ref={expected}"
     runs = {}
     total = None
     for page in range(1, PAGE_LIMIT + 1):
-        items, headers = get(f"{path}&page={page}&perPage={PAGE_SIZE}", paged=True)
-        require(isinstance(items, list), "Check Run 列表格式不符")
-        raw_total = headers.get("x-total")
-        require(isinstance(raw_total, str) and re.fullmatch(r"0|[1-9][0-9]{0,9}", raw_total),
-                "缺少有效的 Check Run 总数")
-        if total is None:
-            total = int(raw_total)
-            require(total > 0, "指定仓库和提交没有可见的 Check Run")
-            require(total <= PAGE_SIZE * PAGE_LIMIT, "Check Run 超过本次核对上限")
-        pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
-        require(raw_total == str(total) and headers.get("x-total-pages") == str(pages)
-                and headers.get("x-page") == str(page) and headers.get("x-per-page") == str(PAGE_SIZE),
-                "Check Run 分页信息不完整或已变化")
-        prev, following = headers.get("x-prev-page"), headers.get("x-next-page")
-        empty = (None, "", "0")
-        require((prev in empty if page == 1 else prev == str(page - 1))
-                and (following in empty if page == pages else following == str(page + 1)),
-                "Check Run 前后页不连贯")
-        require(len(items) == min(PAGE_SIZE, total - len(runs)), "Check Run 分页条数不符")
-        for row in items:
-            run = check_run(row, project, expected)
-            require(row["id"] not in runs, "Check Run 编号重复")
-            runs[row["id"]] = run
-        if page == pages:
-            require(len(runs) == total, "Check Run 数量不完整")
-            return runs
+        page_label = f"Check Run 第 {scan} 遍 · 第 {page} 页"
+        location = page_label
+        try:
+            items, headers = get(f"{path}&page={page}&perPage={PAGE_SIZE}", paged=True)
+            require(isinstance(items, list), "Check Run 列表格式不符")
+            raw_total = headers.get("x-total")
+            require(isinstance(raw_total, str) and re.fullmatch(r"0|[1-9][0-9]{0,9}", raw_total),
+                    "缺少有效的 Check Run 总数")
+            if total is None:
+                total = int(raw_total)
+                require(total > 0, "指定仓库和提交没有可见的 Check Run")
+                require(total <= PAGE_SIZE * PAGE_LIMIT, "Check Run 超过本次核对上限")
+            pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+            require(raw_total == str(total) and headers.get("x-total-pages") == str(pages)
+                    and headers.get("x-page") == str(page) and headers.get("x-per-page") == str(PAGE_SIZE),
+                    "Check Run 分页信息不完整或已变化")
+            prev, following = headers.get("x-prev-page"), headers.get("x-next-page")
+            empty = (None, "", "0")
+            require((prev in empty if page == 1 else prev == str(page - 1))
+                    and (following in empty if page == pages else following == str(page + 1)),
+                    "Check Run 前后页不连贯")
+            require(len(items) == min(PAGE_SIZE, total - len(runs)), "Check Run 分页条数不符")
+            for index, row in enumerate(items, 1):
+                location = f"{page_label} · 页内第 {index} 项"
+                run = check_run(row, project, expected)
+                require(row["id"] not in runs, "Check Run 编号重复")
+                runs[row["id"]] = run
+            location = page_label
+            if page == pages:
+                require(len(runs) == total, "Check Run 数量不完整")
+                return runs
+        except Unverified as error:
+            # Only local counters and fixed Unverified diagnostics are printable.
+            raise Unverified(f"{location} · {error}") from None
     raise Unverified("未能完整读取 Check Run")
 
 
@@ -356,7 +381,13 @@ def verify(args, get):
     count = check_ci(ci, args, runs)
     first = ci_snapshot(ci)
     if args.checks_in:
-        require(load_runs(get, root, project, args.sha) == runs, "两次读取的 Check Run 已变化，请重新核对")
+        refreshed_runs = load_runs(get, root, project, args.sha, scan=2)
+        if refreshed_runs != runs:
+            added = len(refreshed_runs.keys() - runs.keys())
+            missing = len(runs.keys() - refreshed_runs.keys())
+            changed = sum(runs[key] != refreshed_runs[key] for key in runs.keys() & refreshed_runs.keys())
+            raise Unverified(f"两次读取的 Check Run 已变化，新增 {added} 项、缺少 {missing} 项、"
+                             f"明细变化 {changed} 项，请重新核对")
     # The same source patch can be rerun without changing the MR or its head.
     # Recheck metadata after paging, then read the original patch's CI again.
     require(snapshot() == before, "核对期间 MR、版本或基准已变化，请重新核对")

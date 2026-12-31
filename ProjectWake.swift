@@ -88,8 +88,20 @@ struct ProjectWake: Sendable {
         guard try Self.git(root,["branch","--show-current"],failure:"无法读取当前分支。") == "main" else {
             throw Problem("请先保存本地工作，再选择位于 main 分支的仓库。")
         }
-        guard try Self.git(root,["status","--porcelain","--untracked-files=normal"],failure:"无法读取工作区状态。").isEmpty else {
-            throw Problem("存在未提交的改动或未跟踪文件。请先用 git status --short 检查并保留现有工作。")
+        // A clean index can still be midway through a merge or a sequencer.
+        // Resolve the per-worktree Git directory, including linked worktrees.
+        let gitDir = try Self.git(root,["rev-parse","--absolute-git-dir"],failure:"无法定位本机 Git 工作区状态。")
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath:gitDir) else {
+            throw Problem("无法核对 Git 操作状态，请检查工作区访问权限。")
+        }
+        let operations = [("MERGE_HEAD","合并"), ("CHERRY_PICK_HEAD","拣选提交"), ("REVERT_HEAD","还原提交"),
+                          ("rebase-merge","变基"), ("rebase-apply","变基或应用补丁"),
+                          ("sequencer","批量提交操作"), ("BISECT_START","二分查找")]
+        if let operation = operations.first(where:{ entries.contains($0.0) }) {
+            throw Problem("Git \(operation.1)尚未结束，请先核对 git status，完成原操作后再检查仓库。")
+        }
+        guard try Self.git(root,["status","--porcelain","--untracked-files=normal","--ignore-submodules=none"],failure:"无法读取工作区状态。").isEmpty else {
+            throw Problem("仓库或子模块存在未提交的改动或未跟踪文件。请先用 git status --short --untracked-files=normal --ignore-submodules=none 检查并保留现有工作。")
         }
         self.directory = root
         self.origin = origin

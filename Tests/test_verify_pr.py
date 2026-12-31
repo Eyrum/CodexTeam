@@ -17,6 +17,24 @@ class TestPR(unittest.TestCase):
         self.argv = ["--upstream", "org/repo", "--fork", "owner/repo", "--author", "dev",
                      "--sha", "a"*40, "--task", self.task, "--url", "https://github.com/org/repo/pull/7"]
 
+    def test_expected_source_branch(self):
+        branch = "feature/原单-42"
+        self.pr["head"]["ref"] = branch
+        check_pr(self.pr, *self.args, source_branch=branch)
+        for actual in (None, branch.upper(), "refs/heads/" + branch, "private-value"):
+            self.pr["head"]["ref"] = actual
+            with self.subTest(actual=actual), self.assertRaisesRegex(ValueError, "来源分支") as error:
+                check_pr(self.pr, *self.args, source_branch=branch)
+            self.assertNotIn("private-value", str(error.exception))
+        del self.pr["head"]["ref"]
+        with self.assertRaisesRegex(ValueError, "来源分支"):
+            check_pr(self.pr, *self.args, source_branch=branch)
+        with patch("verify_pr.subprocess.check_output") as gh:
+            for bad in ("", "two words", "private-value\n"):
+                with self.assertRaisesRegex(ValueError, "来源分支"):
+                    main(self.argv + ["--source-branch", bad])
+            gh.assert_not_called()
+
     def test_standalone_task(self):
         task = self.task
         for body in [task, "Task\n" + task.lower() + "\n", "任务：(" + task + ")。",
@@ -28,7 +46,7 @@ class TestPR(unittest.TestCase):
                 check_pr(dict(self.pr, body=body), *self.args)
 
     def test_repeated_options_rejected_before_gh(self):
-        argv = self.argv + ["--base", "main", "--base-sha", "c"*40]
+        argv = self.argv + ["--base", "main", "--base-sha", "c"*40, "--source-branch", "feature/ui"]
         repeated = [[key, value] for key, value in zip(argv[::2], argv[1::2])]
         repeated += [["--task=private-value"], ["--sha=" + "f"*40], ["--base", "dev"]]
         with patch("verify_pr.subprocess.check_output") as gh:

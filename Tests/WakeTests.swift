@@ -45,6 +45,20 @@ func testWake() throws {
     try check((try? plan.recheck()) == nil)
     let planAfterCopy = try ProjectWake(directory:dir,job:job,topic:topic)
     try planAfterCopy.recheck()
+    // Same tree, different commit: porcelain is empty even with a pending merge.
+    try git("switch","-q","-c","fixture-merge")
+    try git("-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgSign=false",
+            "commit","--allow-empty","-qm","merge fixture")
+    try git("switch","-q","main")
+    try git("-c","user.name=Test","-c","user.email=test@example.invalid","merge","--no-ff","--no-commit","fixture-merge")
+    try check(try ProjectWake.git(dir,["status","--porcelain"]).isEmpty)
+    try expectIssue("合并尚未结束")
+    try check((try? planAfterCopy.prepareBranch()) == nil)
+    try check(try ProjectWake.git(dir,["rev-parse","MERGE_HEAD"]) == ProjectWake.git(dir,["rev-parse","fixture-merge"]))
+    try check(try ProjectWake.git(dir,["branch","--show-current"]) == "main")
+    try git("merge","--quit")
+    try planAfterCopy.recheck()
+    print("PASS wake unfinished merge · clean index, late operation and retained merge state")
     try git("remote","set-url","upstream","https://github.com/other/demo.git")
     try expectIssue("上游不匹配")
     try git("remote","set-url","upstream","https://PRIVATE_TOKEN@github.com/org/demo.git")
@@ -109,5 +123,35 @@ func testWake() throws {
     args["taskId"] = job.id.uuidString
     args["conversationId"] = "other"
     try check(!ProjectWake.allowed("dev_progress",args,plan.binding))
+    // Use a separate local fixture so no submodule clone or network is needed.
+    let parent = dir.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try FileManager.default.copyItem(at:moved,to:parent)
+    defer { try? FileManager.default.removeItem(at:parent) }
+    let child = parent.appendingPathComponent("module")
+    try FileManager.default.createDirectory(at:child,withIntermediateDirectories:false)
+    func commitFixture(_ root: URL) throws {
+        _ = try ProjectWake.git(root,["add","."])
+        _ = try ProjectWake.git(root,["-c","user.name=Test","-c","user.email=test@example.invalid",
+                                      "-c","commit.gpgSign=false","commit","-qm","fixture"])
+    }
+    _ = try ProjectWake.git(child,["init","-q","-b","main"])
+    let tracked = child.appendingPathComponent("tracked.txt")
+    try Data([1]).write(to:tracked)
+    try commitFixture(child)
+    try Data("[submodule \"module\"]\n path = module\n url = ../module\n".utf8)
+        .write(to:parent.appendingPathComponent(".gitmodules"))
+    try commitFixture(parent)
+    _ = try ProjectWake.git(parent,["config","submodule.module.ignore","all"])
+    let clean = try ProjectWake(directory:parent,job:job,topic:topic)
+    for file in [tracked,child.appendingPathComponent("untracked.txt")] {
+        try Data([2]).write(to:file)
+        try check(try ProjectWake.git(parent,["status","--porcelain"]).isEmpty)
+        try expectIssue("子模块",at:parent)
+        try check((try? clean.prepareBranch()) == nil)
+        try check(try Data(contentsOf:file) == Data([2]))
+        try check(try ProjectWake.git(parent,["branch","--show-current"]) == "main")
+        if file == tracked { try Data([1]).write(to:file) }
+    }
+    print("PASS wake submodule · ignored changes and untracked files preserved")
     print("项目唤醒检查通过")
 }
