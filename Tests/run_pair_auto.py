@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -203,6 +204,26 @@ async def run_team_roles(binary, peers, count, folder, records):
     return collect_team(records, outputs if peers else [], count, mode)
 
 
+def local_receipt(path, limit):
+    # Check the opened file, not a path that can change before the read.
+    # A stray FIFO must not hang the controller after its role timer stops.
+    invalid = "本机回执异常，请检查文件类型、大小及读取期间是否变化"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+                raise Failed(invalid)
+            raw = source.read(limit + 1)
+            current = path.lstat()
+            if (len(raw) != info.st_size or not os.path.samestat(info, current)
+                    or info.st_size != current.st_size or info.st_mtime_ns != current.st_mtime_ns):
+                raise Failed(invalid)
+            return raw
+    except OSError:
+        raise Failed(invalid) from None
+
+
 def collect_team(records, remote_records, count, mode):
     local_paths = list(records.iterdir())
     if (len(local_paths) != (1 if mode == "lan" else count + 1)
@@ -228,10 +249,7 @@ def collect_team(records, remote_records, count, mode):
 
     local = {}
     for path in local_paths:
-        if path.is_symlink() or not path.is_file():
-            raise Failed("本机多人回执文件异常")
-        with path.open("rb") as file:
-            run, slot, filename = parse(file.read(TEAM_LIMIT + 1))
+        run, slot, filename = parse(local_receipt(path, TEAM_LIMIT))
         if path.name != filename or slot in local:
             raise Failed("本机多人回执角色异常")
         local[slot] = run
@@ -256,7 +274,7 @@ def save_remote(records, raw):
     if len(local) != 1 or not 0 < len(raw) <= LIMIT:
         raise Failed("两端未各返回一份回执")
     try:
-        first = json.loads(local[0].read_bytes())
+        first = json.loads(local_receipt(local[0], LIMIT))
         second = json.loads(raw)
         run = str(UUID(first["run"])).upper()
         if first["role"] != "A" or second["role"] != "B" or first["run"] != second["run"]:

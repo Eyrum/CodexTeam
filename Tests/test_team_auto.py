@@ -89,6 +89,13 @@ class TeamAutoTests(unittest.TestCase):
             path = self.records / f"team-{self.run}-member-{slot}.json"
             self.assertEqual(path.read_bytes(), self.record(slot, count=4))
 
+    def test_oversized_coordinator_stops_member_import(self):
+        local = self.records / f"team-{self.run}-coordinator.json"
+        local.write_bytes(self.record(0).ljust(auto.TEAM_LIMIT + 1))
+        with self.assertRaisesRegex(auto.Failed, "本机回执"):
+            auto.collect_team(self.records, [self.record(1), self.record(2)], 2, "lan")
+        self.assertEqual(list(self.records.iterdir()), [local])
+
     def test_rejects_missing_duplicate_mixed_and_wrong_boot_records(self):
         coordinator = self.records / f"team-{self.run}-coordinator.json"
         coordinator.write_bytes(self.record(0))
