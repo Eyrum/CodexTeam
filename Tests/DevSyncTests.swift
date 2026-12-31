@@ -9,13 +9,19 @@ func runDevSyncTests() throws {
     }
     let first = sync.poll(now: 0)
     precondition(first.map(\.taskID) == Array(tasks.prefix(4)))
+    precondition(sync.stage(taskID:tasks[0], revision:revision) == .active(timeoutSeconds:3))
+    precondition(sync.stage(taskID:tasks[4], revision:revision) == .queued)
     precondition(sync.poll(now: 2).isEmpty)
     let second = sync.poll(now: 3)
     precondition(second.map(\.taskID) == Array(tasks[4..<8]))
+    precondition(sync.stage(taskID:tasks[0], revision:revision) == .queued)
     precondition(!sync.acknowledge(first[0]))
     precondition(sync.acknowledge(second[0]))
     precondition(sync.poll(now: 3).map(\.taskID) == [tasks[8]])
     precondition(sync.poll(now: 6).map(\.taskID) == Array(tasks.prefix(4)))
+
+    precondition(sync.stage(taskID:tasks[4], revision:revision) == nil)
+    precondition(sync.stage(taskID:tasks[0], revision:revision) == .active(timeoutSeconds:6))
 
     let task = tasks[0]
     sync = DevSync()
@@ -35,6 +41,7 @@ func runDevSyncTests() throws {
     var rebound = sync
     rebound.remoteBindingEnded()
     precondition(!rebound.matches(current))
+    precondition(rebound.stage(taskID:task, revision:revision) == .queued)
     let restarted = rebound.poll(now:214)
     precondition(restarted.count == 1 && restarted[0].revision == revision && restarted[0].id != current.id)
     precondition(!rebound.acknowledge(current) && rebound.matches(restarted[0]))
@@ -44,6 +51,9 @@ func runDevSyncTests() throws {
     sync.enqueue(taskID: task, revision: replacement)
     precondition(!sync.matches(current))
     let fresh = sync.poll(now: 213)[0]
+    precondition(sync.stage(taskID:task, revision:revision) == nil)
+    precondition(sync.stage(taskID:task, revision:replacement) == .active(timeoutSeconds:3))
+    print("PASS sync diagnostics · queue, retry, settlement, rebind and revision replacement")
     precondition(fresh.revision == replacement && fresh.id != current.id)
     precondition(!sync.acknowledge(current))
     precondition(!sync.matches(.init(taskID: UUID(), revision: replacement, id: fresh.id)))
