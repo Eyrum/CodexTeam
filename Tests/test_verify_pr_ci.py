@@ -29,7 +29,7 @@ class TestPRCI(unittest.TestCase):
         with patch("verify_pr.subprocess.check_output", side_effect=map(json.dumps, responses)) as gh, \
                 redirect_stdout(io.StringIO()) as output:
             if reject:
-                with self.assertRaises(ValueError) as issue:
+                with self.assertRaises(verify_pr.Unverified) as issue:
                     verify_pr.main(self.argv)
                 self.assertEqual(output.getvalue(), "")
                 self.assertNotIn("private-", str(issue.exception))
@@ -38,7 +38,9 @@ class TestPRCI(unittest.TestCase):
                 self.assertIn("CI", output.getvalue())
                 self.assertNotIn("private-", output.getvalue())
                 self.assertEqual(gh.call_count, len(responses))
-            return [call.args[0][-1] for call in gh.call_args_list]
+            paths = [call.args[0][-1] for call in gh.call_args_list]
+            self.assertNotIn("private-", " ".join(paths))
+            return paths
 
     def test_checks_or_status_alone_and_metadata_boundaries(self):
         pr = "repos/org/repo/pulls/7"
@@ -89,3 +91,71 @@ class TestPRCI(unittest.TestCase):
                 self.assertRaises(SystemExit):
             verify_pr.main(self.argv + ["--require-ci"])
         gh.assert_not_called()
+
+    def test_required_check_matches_app_and_name_once_across_pages(self):
+        self.argv.remove("--require-ci")
+        self.argv += ["--require-check", "17", "private-job"]
+        # The same name appears under a different app on the first page.
+        rows = [dict(self.check, id=i, app={"id": 88}) for i in range(1, 101)]
+        wanted = dict(self.check, id=101, app={"id": 17})
+        first = dict(total_count=101, check_runs=rows)
+        last = dict(total_count=101, check_runs=[wanted])
+        self.verify(self.pr, first, last, self.no_status,
+                    dict(first, check_runs=[wanted, *rows[1:]]), dict(last, check_runs=rows[:1]),
+                    self.no_status, self.pr)
+        duplicate = dict(wanted, id=1)
+        self.verify(self.pr, dict(first, check_runs=[duplicate, *rows[1:]]), last, self.no_status, reject=True)
+
+    def test_required_check_cannot_be_replaced_by_other_successes(self):
+        self.argv += ["--require-check", "1", "private-job"]
+        same_name = dict(self.statuses, statuses=[dict(self.status, context="private-job")])
+        self.verify(self.pr, self.no_checks, same_name, reject=True)
+        for fields in ({}, dict(app=None), dict(app={"id": 8}), dict(app={"id": True}),
+                       dict(app={"id": "1"}), dict(app={"id": 0}), dict(app={"id": -1}),
+                       dict(app={"id": 1}, name="private-JOB")):
+            with self.subTest(fields=fields):
+                checks = dict(self.checks, check_runs=[dict(self.check, **fields)])
+                self.verify(self.pr, checks, same_name, reject=True)
+        extra = dict(self.check, id=3, name="private-unrelated", conclusion="failure")
+        checks = dict(total_count=2, check_runs=[dict(self.check, app={"id": 1}), extra])
+        self.verify(self.pr, checks, reject=True)
+
+    def test_required_status_enables_ci_and_compares_exact_context(self):
+        self.argv.remove("--require-ci")
+        self.argv += ["--require-status", "private-status"]
+        self.verify(self.pr, self.no_checks, self.statuses, self.no_checks, self.statuses, self.pr)
+        same_name = dict(self.checks, check_runs=[dict(self.check, name="private-status")])
+        self.verify(self.pr, same_name, self.no_status, reject=True)
+        other = dict(self.statuses, statuses=[dict(self.status, context="private-Status")])
+        self.verify(self.pr, same_name, other, reject=True)
+
+    def test_all_requirements_and_app_identity_on_second_read(self):
+        self.argv += ["--require-check", "17", "private-job", "--require-check", "18", "private-job",
+                      "--require-status", "private-status", "--require-status", "private-smoke test"]
+        a, b = dict(self.check, app={"id": 17}), dict(self.check, id=3, app={"id": 18})
+        checks = dict(total_count=2, check_runs=[a, b])
+        statuses = dict(self.statuses, total_count=2, statuses=[
+            self.status, dict(self.status, id=4, context="private-smoke test")])
+        self.verify(self.pr, checks, statuses, checks, statuses, self.pr)
+        self.verify(self.pr, checks, self.statuses, reject=True)
+        self.verify(self.pr, dict(self.checks, check_runs=[a]), statuses, reject=True)
+        # Both requirements still match after the swap, but each run changed issuer.
+        swapped = dict(checks, check_runs=[dict(a, app=b["app"]), dict(b, app=a["app"])])
+        self.verify(self.pr, checks, statuses, swapped, statuses, reject=True)
+
+    def test_invalid_or_duplicate_requirements_fail_locally(self):
+        check = ["--require-check", "17", "private-job"]
+        status = ["--require-status", "private-context"]
+        invalid = [["--require-check", value, "private-job"]
+                   for value in ("0", "-1", "017", "１", "private-id", str(2**63))]
+        for args in invalid + [check * 2, status * 2, status + ["--require-status", "private-CONTEXT"],
+                               check[:2], [*check[:2], " "], [*check[:2], "private-job\n"],
+                               ["--require-status", ""], ["--require-status", "private-\tcontext"]]:
+            with self.subTest(args=args), patch("verify_pr.subprocess.check_output") as gh, \
+                    redirect_stderr(io.StringIO()) as error, redirect_stdout(io.StringIO()) as output, \
+                    self.assertRaises(SystemExit) as result:
+                verify_pr.main(self.argv + args)
+            gh.assert_not_called()
+            self.assertEqual(result.exception.code, 2)
+            self.assertEqual(output.getvalue(), "")
+            self.assertNotIn("private-", error.getvalue())
