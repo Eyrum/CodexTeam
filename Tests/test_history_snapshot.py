@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import base64
 import errno
 import fcntl
@@ -160,9 +160,10 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertNotEqual(before["sha256"], after["sha256"])
         self.assertEqual(snapshot.verify(other), after)
         for command in (["verify", str(other)], ["restore", str(other), str(self.destination)]):
-            with patch.object(snapshot, "new_directory") as stage:
+            with patch.object(snapshot, "new_directory") as stage, patch.object(snapshot, "describe") as inspect:
                 with self.assertRaisesRegex(SystemExit, "另存的 SHA-256 不一致") as error:
                     snapshot.main(command + ["--expect-sha256", before["sha256"]])
+                inspect.assert_not_called()
                 stage.assert_not_called()
                 for private in (str(other), before["sha256"], after["sha256"]):
                     self.assertNotIn(private, str(error.exception))
@@ -173,6 +174,21 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertIn("PASS verify", output.getvalue())
         self.assertIn("PASS restore", output.getvalue())
         self.assertEqual(snapshot.describe(self.destination / snapshot.DATABASE), before)
+
+    def test_duplicate_digest_never_overrides_first_selection(self):
+        saved = snapshot.backup(self.source, self.copy)["sha256"]
+        for command in (["verify", str(self.copy)], ["restore", str(self.copy), str(self.destination)]):
+            for first in (saved, "0" * 64):
+                args = command + ["--expect-sha256", first, "--expect-sha256=" + saved]
+                with patch.object(snapshot, "verify") as verify, redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as failure:
+                        snapshot.main(args)
+                    self.assertEqual(failure.exception.code, 2)
+                    verify.assert_not_called()
+                    self.assertIn("只能指定一次", err.getvalue())
+                    for private in (saved, first, str(self.copy)):
+                        self.assertNotIn(private, err.getvalue())
+        self.assertFalse(self.destination.exists())
 
     def test_invalid_expected_digest_stops_before_reading_backup(self):
         for value in ("", "f" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"):

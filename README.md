@@ -886,7 +886,7 @@ python3 -B rollback_diff.py "$work/before" "$work/after"
 python3 -B history_snapshot.py restore "$work/before" "$work/restored"
 ```
 
-若已另行保存升级前 `create` 输出的 SHA-256，可改用以下命令，避免选错一份自身校验也能通过的备份。将占位文字替换为当时保存的 64 位摘要，勿从待核对的清单中现取。摘要不符时不会创建还原目录。两种还原方式只需选一种。
+若已另行保存升级前 `create` 输出的 SHA-256，可改用以下命令，避免选错一份自身校验也能通过的备份。将占位文字替换为当时保存的 64 位摘要，勿从待核对的清单中现取。每条命令只传一次 `--expect-sha256`。重复指定会中止检查，后一个值不会覆盖前一个值。摘要不符时会在 SQLite 解析数据前停止，也不会创建还原目录。两种还原方式只需选一种。
 
 ```bash
 before_sha='替换为升级前另存的摘要'
