@@ -62,20 +62,22 @@ extension InviteLoopback {
             arguments["conversationId"] = target.conversationId
             try await callMCP(peer,name,arguments,rejection:rejection)
         }
-        func checkLists(_ topic: Topic, closedOrder: UUID? = nil) async throws {
+        func checkLists(_ topic: Topic, closedOrder: UUID? = nil, requireClosed: Bool = true) async throws {
             let count = closedOrder == nil ? 0 : 1
             let summary = "全部 \(count) · 待我处理 0 · 待同步 0 · 已关闭 \(count)"
             for peer in peers {
                 let args = [
                     "Tests/check_inbox.py",topic.projectId,topic.conversationId,
                     "--require-ready","--expect",String(count),"0","0",String(count)
-                ]
+                ] + (requireClosed ? ["--require-intake-closed"] : [])
+                let version = peer.intakeVersion
                 let prefix = closedOrder.map { String($0.uuidString.prefix(8)).lowercased() }
                 let roundArgs = prefix.map { ["--expect-rounds",$0,"questions"] } ?? []
                 let output = try await runInboxTool(peer,topic:topic,arguments:args + (prefix == nil ? [] : roundArgs + ["2"]))
                 let details = output.components(separatedBy:"\n").filter { $0.contains(" · 提问 ") }
                 let expected = closedOrder.map { ["\($0.uuidString.prefix(8)) · 进度序号 2 · 提问 2 轮 · 答复 2 轮"] } ?? []
                 guard output.contains("可信连接"), output.contains("与本机应用一致"),
+                      output.contains("本机三项接收均关闭") == requireClosed, peer.intakeVersion == version,
                       details == expected, output.contains("本机原单核对") == (closedOrder != nil),
                       output.contains("双方已绑定同一主题"), output.contains(summary),
                       output.contains("PASS 本机筛选与全量摘要一致"), ready(topic),
@@ -276,7 +278,13 @@ extension InviteLoopback {
             }
         }
         let saved = peers.map(\.jobs)
-        try await checkLists(original,closedOrder:taskID)
+        try await checkLists(original,closedOrder:taskID,requireClosed:false)
+        let openCheck = ["Tests/check_inbox.py", original.projectId, original.conversationId, "--require-intake-closed"]
+        let activeVersion = b.intakeVersion
+        let refusal = try await runInboxTool(b,topic:original,arguments:openCheck,expectFailure:true)
+        guard refusal.contains("本机接收仍开启 · 新开发单"), !refusal.contains("PASS 本机"),
+              b.intakeVersion == activeVersion, b.intake == [.development]
+        else { throw Problem("只读核对未识别已开启的新开发单，或意外改变了开关") }
         b.setIntake(.development,enabled:false,version:b.intakeVersion)
         b.setIntake(.review,enabled:true,version:b.intakeVersion)
         try await mcp(a,"context_publish",["text":"original review"])
@@ -322,9 +330,24 @@ extension InviteLoopback {
         try await mcp(a,"context_publish",["text":"blocked review"],topic:empty,rejection:"对端未开启共享评审")
         try checkIntakeHistory(closedHistory)
 
+        func intakeStamp() throws -> UUID {
+            let request = Packet(id:UUID(),kind:"dev_sync_status",text:#"{"includeIntake":"true"}"#,topic:empty)
+            var response: (Bool,String)?
+            b.submit(request) { response = ($0,$1) }
+            guard let (ok,text) = response, ok,
+                  let value = try JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
+                  let switches = value["intake"] as? [String:Any],
+                  let raw = switches["revision"] as? String, let stamp = UUID(uuidString:raw),
+                  stamp != b.intakeVersion, !text.contains(b.intakeVersion.uuidString)
+            else { throw Problem("接收状态读取标记异常") }
+            return stamp
+        }
+        let beforeToggle = try intakeStamp()
         b.setIntake(.review,enabled:true,version:b.intakeVersion)
         try await mcp(a,"context_publish",["text":"allowed review"],topic:empty)
         b.setIntake(.review,enabled:false,version:b.intakeVersion)
+        guard try intakeStamp() != beforeToggle, b.intake.isEmpty else { throw Problem("接收开关往返未更新读取标记") }
+        print("PASS inbox intake · active switch rejected, closed after rebind and toggle detected")
         try await mcp(a,"context_publish",["text":"closed review"],topic:empty,rejection:"对端未开启共享评审")
         let reviews = try b.historyStore().recent(in:empty.scope(key:key),limit:30,pending:false)
         guard reviews.filter({ $0.kind == "review" }).map(\.text) == ["allowed review"] else {

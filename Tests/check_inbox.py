@@ -99,7 +99,7 @@ def query(calls):
     return [tool_result(name, reply["result"]) for (name, _), reply in zip(calls, replies[1:])]
 
 
-def read_lists(project, conversation, round_id=None):
+def read_lists(project, conversation, round_id=None, *, include_intake=False):
     topic = dict(projectId=project, conversationId=conversation)
     # The MCP executable on disk can differ from the app still running.
     tools, start = query([("tools/list", {}), ("connection_status", {})])
@@ -110,6 +110,10 @@ def read_lists(project, conversation, round_id=None):
     if round_id and (not scoped or build < 48):
         raise ValueError("双端导出需升级本机应用和 MCP 至构建 48 或更高版本")
     probe_fields = dict(topic, roundId=round_id) if round_id else topic
+    if include_intake:
+        if not scoped:
+            raise ValueError("无法读取本机接收开关，请核对本机应用与 MCP 版本")
+        probe_fields = dict(probe_fields, includeIntake="true")
     probe = [("dev_sync_status", probe_fields)] if scoped else []
     calls = [("dev_list", topic)]
     calls += [("dev_list", dict(topic, filter=name)) for name in ("attention", "sync", "closed", "all")]
@@ -182,8 +186,26 @@ def sync_summary(status, snapshot, sync):
     return f"{labels[state]} · 待发 {pending} · 冲突 {conflicts} · 两项重叠 {overlap}"
 
 
-def checked_lists(project, conversation, round_id=None):
-    start, before, rows, attention, sync, closed, end, after, finish = read_lists(project, conversation, round_id)
+def closed_intake_revision(snapshot):
+    intake = snapshot.get("intake") if isinstance(snapshot, dict) else None
+    names = {"text": "文本任务", "review": "共享评审", "development": "新开发单"}
+    if (not isinstance(intake, dict) or set(intake) != {*names, "revision"}
+            or not all(type(intake[key]) is bool for key in names)
+            or not isinstance(intake["revision"], str)
+            or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", intake["revision"])):
+        raise ValueError("无法确认本机三项接收开关，请核对本机应用和 MCP 版本")
+    enabled = [label for key, label in names.items() if intake[key]]
+    if enabled:
+        raise ValueError("本机接收仍开启 · " + "、".join(enabled))
+    return intake["revision"]
+
+
+def checked_lists(project, conversation, round_id=None, *, include_intake=False):
+    start, before, rows, attention, sync, closed, end, after, finish = read_lists(
+        project, conversation, round_id, include_intake=include_intake)
+    # Validate both independently. In Python a malformed 0 compares equal to False.
+    if include_intake and closed_intake_revision(before) != closed_intake_revision(after):
+        raise ValueError("核对期间本机接收开关发生变化，请重新核对")
     if start != finish or not start["online"] or rows != end or before != after:
         raise ValueError("核对期间连接、主题绑定或开发单发生变化，请等回执稳定后重试")
     identifiers = [row.get("taskId") for row in rows]
@@ -242,8 +264,10 @@ def check_builds(status, expected):
         raise ValueError("无法确认本次脚本 MCP 与本机应用版本及构建号一致，请核对应用路径")
 
 
-def check(project, conversation, *, require_ready=False, expect=None, expect_rounds=None, expect_builds=None):
-    start, snapshot, rows, attention, sync, closed, summary = checked_lists(project, conversation)
+def check(project, conversation, *, require_ready=False, require_intake_closed=False,
+          expect=None, expect_rounds=None, expect_builds=None):
+    start, snapshot, rows, attention, sync, closed, summary = checked_lists(
+        project, conversation, include_intake=require_intake_closed)
     for label, side in [("本机", "local"), ("对端", "remote")]:
         info = start.get(side, {})
         print(label, info.get("version", "未知"), info.get("build", "未知"))
@@ -269,8 +293,10 @@ def check(project, conversation, *, require_ready=False, expect=None, expect_rou
     for label_id, row in zip(labels, rows):
         flags = " / ".join(row.get(key, "-") for key in ("attention", "sync", "execution", "accepted", "closed"))
         print(label_id, row["direction"], row["state"], flags)
-    if require_ready and (snapshot is None or snapshot["state"] != "ready"):
+    if (require_ready or require_intake_closed) and (snapshot is None or snapshot["state"] != "ready"):
         raise ValueError("无法确认双方已就绪，请核对可信连接、版本和主题绑定")
+    if require_intake_closed:
+        print("本机三项接收均关闭 · 文本任务、共享评审、新开发单 · 对端请在原机核对")
     counts = [len(rows), len(attention), len(sync), len(closed)]
     if expect is not None and counts != list(expect):
         raise ValueError(f"清单计数不符，预期 {list(expect)}，实际 {counts}")
@@ -285,6 +311,8 @@ if __name__ == "__main__":
     parser.add_argument("--expect-builds", action=StoreOnce, nargs=2, type=build_number, metavar=("LOCAL", "REMOTE"),
                         help="核对本机、对端构建号，并要求本次脚本 MCP 与本机应用一致")
     parser.add_argument("--require-ready", action="store_true", help="要求可信连接双方已绑定同一主题并就绪")
+    parser.add_argument("--require-intake-closed", action="store_true",
+                        help="要求双方就绪且本机主连接三项接收均关闭，仅读取开关")
     parser.add_argument("--expect", action=StoreOnce, nargs=4, type=int, metavar=("ALL", "ATTENTION", "SYNC", "CLOSED"),
                         help="要求全部、待我处理、待同步、已关闭四项计数分别符合预期")
     parser.add_argument("--expect-rounds", action="append", nargs=3, metavar=("PREFIX", "KIND", "COUNT"),
@@ -292,6 +320,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         check(args.projectId, args.conversationId, require_ready=args.require_ready, expect=args.expect,
-              expect_rounds=args.expect_rounds, expect_builds=args.expect_builds)
+              require_intake_closed=args.require_intake_closed, expect_rounds=args.expect_rounds,
+              expect_builds=args.expect_builds)
     except (ValueError, OSError, subprocess.SubprocessError, KeyError, IndexError, TypeError) as exc:
         sys.exit(f"未通过 · {exc}")

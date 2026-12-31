@@ -52,6 +52,70 @@ class TestInboxCheck(unittest.TestCase):
             with self.subTest(state=state), self.assertRaisesRegex(ValueError, "就绪"):
                 self.audit(snapshot, snapshot, trusted=state != "invitation", require_ready=True)
 
+    def test_closed_intake_and_six_closed_orders_only_probe_local_status(self):
+        status = dict(self.status, local={"build": "72"})
+        intake = dict(text=False, review=False, development=False, revision=str(uuid4()).upper())
+        probe = dict(self.sync, intake=intake)
+        rows = [dict(taskId=str(uuid4()), direction="incoming", state="completed", closed="true")
+                for _ in range(6)]
+        topic = dict(projectId="fixture", conversationId="inbox")
+        for required in (True, False):
+            snapshot = probe if required else self.sync
+            replies = [snapshot, rows, [], [], rows, rows, snapshot, status]
+            with self.subTest(required=required), patch.object(check_inbox, "query", side_effect=[
+                    ({"dev_sync_status"}, status), replies]) as query, redirect_stdout(StringIO()) as out:
+                if required:
+                    check_inbox.check("fixture", "inbox", require_intake_closed=True, expect=[6, 0, 0, 6])
+                else:
+                    check_inbox.check("fixture", "inbox", require_ready=True, expect=[6, 0, 0, 6])
+                self.assertIn("PASS", out.getvalue())
+                self.assertEqual("本机三项接收均关闭" in out.getvalue(), required)
+                self.assertNotIn(intake["revision"], out.getvalue())
+                calls = [call for batch in query.call_args_list for call in batch.args[0]]
+                expected = dict(topic, includeIntake="true") if required else topic
+                self.assertEqual([args for name, args in calls if name == "dev_sync_status"], [expected] * 2)
+                self.assertFalse(any("includeIntake" in args for name, args in calls if name != "dev_sync_status"))
+                self.assertTrue(all(name in ("tools/list", "connection_status", "dev_sync_status", "dev_list")
+                                    for name, _ in calls))
+
+    def test_closed_intake_requires_ready_stable_strict_snapshots(self):
+        intake = dict(text=False, review=False, development=False, revision=str(uuid4()))
+        ready = dict(self.sync, intake=intake)
+
+        def rejected(before, after, trusted=True):
+            status = dict(self.status, trusted=trusted)
+            values = (status, before, [], [], [], [], [], after, status)
+            with patch.object(check_inbox, "read_lists", return_value=values), redirect_stdout(StringIO()) as out:
+                with self.assertRaises(ValueError) as error:
+                    check_inbox.check("fixture", "inbox", require_intake_closed=True)
+                for private in ("PASS", "private", self.sync["revision"], intake["revision"]):
+                    self.assertNotIn(private, out.getvalue() + str(error.exception))
+
+        rejected(None, None)
+        rejected(self.sync, self.sync)
+        rejected(ready, ready, trusted=False)
+        for state in ("waiting", "unsupported", "invitation"):
+            snapshot = dict(ready, state=state)
+            rejected(snapshot, snapshot, trusted=state != "invitation")
+        # The switches may have been opened and closed again between reads.
+        rejected(ready, dict(ready, intake=dict(intake, revision=str(uuid4()))))
+        for value in (None, [], dict(intake, extra="private"), dict(intake, revision=0),
+                      dict(intake, revision="private"),
+                      dict(intake, revision=intake["revision"].replace("-", ""))):
+            snapshot = dict(ready, intake=value)
+            rejected(snapshot, snapshot)
+        for key in intake:
+            missing = dict(ready, intake={k: v for k, v in intake.items() if k != key})
+            rejected(missing, missing)
+        for key in ("text", "review", "development"):
+            for value in (True, "false", None, 0, 0.0):
+                with self.subTest(key=key, value=value):
+                    snapshot = dict(ready, intake={**intake, key: value})
+                    rejected(snapshot, snapshot)
+                    # Python dict equality alone accepts 0 and 0.0 as False.
+                    rejected(snapshot, ready)
+                    rejected(ready, snapshot)
+
     def test_uuid_identity_before_counting(self):
         task = "abcdef12-1234-4567-8000-000000000001"
         for invalid in (None, 1, "private", task.replace("-", ""), task + " ", task.upper()):

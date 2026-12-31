@@ -87,7 +87,12 @@ struct RuntimeInfo: Encodable, Equatable {
         case review = "共享评审"
         case development = "新开发单"
     }
-    @Published private(set) var intake = Set<Intake>()
+    // A local reader can detect a switch opened and closed between two
+    // probes without receiving the revision used by UI actions.
+    private var intakeReadRevision = UUID()
+    @Published private(set) var intake = Set<Intake>() {
+        didSet { if oldValue != intake { intakeReadRevision = UUID() } }
+    }
     @Published private(set) var intakeVersion = UUID()
     @Published var busy = false
     private let quota: ModelQuota
@@ -1863,7 +1868,12 @@ extension Peer {
         guard let topic else { throw Problem("请先绑定项目和主题") }
         let fields = try JSONDecoder().decode([String:String].self, from:Data(msg.text.utf8))
         if msg.kind == "dev_sync_status" {
+            struct IntakeSnapshot: Encodable {
+                let text, review, development: Bool
+                let revision: UUID
+            }
             struct Status: Encodable {
+                let intake: IntakeSnapshot?
                 let state: String
                 let revision: UUID
                 let pending, conflicts, overlap: Int
@@ -1878,7 +1888,13 @@ extension Peer {
                 guard let round = UUID(uuidString:raw) else { throw Problem("核对轮次须为 UUID") }
                 tags = try inboxTags(round:round)
             }
-            let status = Status(state:state,revision:inboxRevision,pending:pendingSync.count,
+            var switches: IntakeSnapshot?
+            if let requested = fields["includeIntake"] {
+                guard requested == "true", member == 1 else { throw Problem("仅主连接可只读核对接收开关") }
+                switches = IntakeSnapshot(text:intake.contains(.text),review:intake.contains(.review),
+                                          development:intake.contains(.development),revision:intakeReadRevision)
+            }
+            let status = Status(intake:switches,state:state,revision:inboxRevision,pending:pendingSync.count,
                                 conflicts:conflicts.count,overlap:conflicts.intersection(pendingSync.keys).count,
                                 pairTag:tags?.pair,deliveries:tags?.scopedDeliveries)
             reply(true,String(decoding:try JSONEncoder().encode(status),as:UTF8.self))
