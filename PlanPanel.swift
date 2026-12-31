@@ -102,14 +102,19 @@ import UniformTypeIdentifiers
         Spacer()
         Text(current.id.uuidString.prefix(8)).font(.caption.monospaced()).foregroundStyle(.secondary)
         if problem.isEmpty {
-            let blockers = progress.archiveBlockers.filter { !current.archived || $0.conflict }
-            if !blockers.isEmpty {
-                Menu(current.archived ? "恢复前核对（\(blockers.count)）" : "归档前核对（\(blockers.count)）") {
-                    ForEach(blockers) { item in
-                        Button(item.label) {
-                            filter = .all
-                            query = item.id.uuidString
-                            expanded = Set(progress.chains.filter { $0.matchesHistory(query) }.map(\.id))
+            let groups = progress.blockersByMember(archived:current.archived)
+            let count = groups.reduce(0) { $0 + $1.items.count }
+            if !groups.isEmpty {
+                Menu(current.archived ? "恢复前核对（\(count)）" : "归档前核对（\(count)）") {
+                    ForEach(groups) { group in
+                        Section("成员 \(group.id) · \(group.items.count) 单") {
+                            ForEach(group.items) { item in
+                                Button(item.label) {
+                                    filter = .all
+                                    query = item.id.uuidString
+                                    expanded = Set(progress.chains.filter { $0.matchesHistory(query) }.map(\.id))
+                                }
+                            }
                         }
                     }
                 }.fixedSize()
