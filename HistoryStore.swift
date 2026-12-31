@@ -336,6 +336,9 @@ final class HistoryStore {
             guard try rows("SELECT j FROM development WHERE s=? AND i=?",key,DevJob.self).first == job else {
                 throw Problem("原单已变化，请重新核对")
             }
+            guard try rows("SELECT 1 FROM development_inbound_conflict WHERE s=? AND i=? LIMIT 1",key,Int.self).isEmpty else {
+                throw Problem("请先核对同步冲突，再起草求助建议")
+            }
             _ = try run("INSERT INTO help_draft_attempt VALUES(?,?,?) ON CONFLICT DO NOTHING",
                         key + [request.questionId.uuidString])
             guard sqlite3_changes(db) == 1 else { throw Problem("本次求助已尝试起草，请手写建议或拒绝") }
