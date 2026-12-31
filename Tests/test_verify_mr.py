@@ -443,6 +443,29 @@ class TestCodeup(unittest.TestCase):
         with self.assertRaisesRegex(mr.Unverified, "基准"):
             mr.verify(args, self.responses.__getitem__)
 
+    def test_ambiguous_response_never_overwrites_failed_checks(self):
+        with patch("verify_mr.http.client.HTTPSConnection") as client:
+            conn = client.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            for data, paged, reason in [
+                (b'{"status":"private-failure","status":"PASS"}', False, "重复字段"),
+                (br'{"checkList":[{"state":"private-failure","st\u0061te":"PASS"}]}', False, "重复字段"),
+                (b'[{"conclusion":"private-failure","conclusion":"success"}]', True, "重复字段"),
+                *[(b'{"private-failure":' + value + b'}', False, "无效数值")
+                  for value in (b"NaN", b"Infinity", b"-Infinity", b"1e999")]
+            ]:
+                with self.subTest(data=data), self.assertRaisesRegex(mr.Unverified, reason) as caught:
+                    conn.reset_mock()
+                    response.read.return_value = data
+                    mr.read_json("/fixture", "private-token", paged=paged)
+                self.assertNotIn("private", str(caught.exception))
+                conn.close.assert_called_once()
+                response.getheader.assert_not_called()
+            response.read.return_value = b'[{"id":1,"time":1.5},{"id":2,"time":0.0}]'
+            self.assertEqual(mr.read_json("/fixture", "private-token"),
+                             [dict(id=1, time=1.5), dict(id=2, time=0.0)])
+
     def test_transport_does_not_follow_or_echo(self):
         with patch("verify_mr.getpass.getpass", return_value="fake-test-value"), \
                 patch("verify_mr.http.client.HTTPSConnection") as client:
