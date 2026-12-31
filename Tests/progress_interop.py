@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 APP = Path(__file__).resolve().parents[1] / "Codex Team.app/Contents/MacOS/CodexTeam"
 
@@ -38,6 +38,23 @@ def expect(proc, token):
         line = read_line(proc.stdout, deadline, "回环等待 " + token).decode()
         if token in line:
             return line
+
+
+def check_saved(path, side, task, expected, *, submitted=False):
+    # A dev_status query can repair the sender's copy. Inspect stopped stores
+    # first, including progress kept only by a new receiver with an old sender.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT j FROM development WHERE i=?", (task,)).fetchall()
+    if len(rows) != 1:
+        raise RuntimeError(f"{side} 端原单缺失或重复")
+    job = json.loads(rows[0][0])
+    if (not isinstance(job, dict) or job.get("taskId") != task
+            or job.get("incoming") is not (side == "b") or job.get("progress") != expected):
+        raise RuntimeError(f"{side} 端原单方向或进度不符")
+    if expected is not None and type(job["progress"].get("seq")) is not int:
+        raise RuntimeError(f"{side} 端进度序号无效")
+    if submitted and job.get("state") != "submitted":
+        raise RuntimeError(f"{side} 端交付状态未保存")
 
 
 def scenario(sender, receiver):
@@ -76,6 +93,12 @@ def scenario(sender, receiver):
             if not fail:
                 return json.loads(result["content"][0]["text"])
 
+        progress = None
+
+        def check_both(submitted=False):
+            check_saved(db_path("a"), "a", tid, progress if sender == APP else None, submitted=submitted)
+            check_saved(db_path("b"), "b", tid, progress, submitted=submitted)
+
         repo = "fixture/demo"
         with connected():
             tid = call("a", "dev_submit", repository=repo, text="fixture")["taskId"]
@@ -101,17 +124,20 @@ def scenario(sender, receiver):
                         time.sleep(.1)
                     else:
                         raise AssertionError("missing dev_update")
+        check_both()
         with connected():
             refreshed = call("a", "dev_status", taskId=tid)
             if receiver == sender == APP:
                 assert refreshed["progress"] == progress
-                assert call("b", "dev_progress", taskId=tid, phase="publishing",
-                            message="preparing PR")["progress"]["seq"] == 2
+                progress = call("b", "dev_progress", taskId=tid, phase="publishing",
+                                message="preparing PR")["progress"]
+                assert progress["seq"] == 2
             else:
                 assert "progress" not in refreshed
             call("b", "dev_report", taskId=tid, prURL="https://github.com/fixture/demo/pull/1",
                  headSHA="a"*40, tests="fixture")
             assert call("a", "dev_status", taskId=tid)["state"] == "submitted"
+        check_both(submitted=True)
         print("PASS", "new" if sender == APP else "legacy", "->", "new" if receiver == APP else "legacy")
 
 
