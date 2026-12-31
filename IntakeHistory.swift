@@ -5,7 +5,7 @@ import Foundation
 struct IntakeHistory {
     static let capacity = 100
 
-    enum Reason: String {
+    enum Reason: String, CaseIterable {
         case manual = "手动关闭"
         case all = "关闭全部接单"
         case unbound = "本机解除绑定"
@@ -38,7 +38,10 @@ struct IntakeHistory {
     enum Filter: Hashable {
         case all, permission(Peer.Intake), limits
 
-        func matches(_ change: Change, topic: String?) -> Bool {
+        func matches(_ change: Change, topic: String?, closedBy reason: Reason? = nil) -> Bool {
+            if let reason {
+                guard case let .closed(_, _, actual) = change, actual == reason else { return false }
+            }
             switch change {
             case .limit:
                 // A limit applies to the whole project, including the selected topic.

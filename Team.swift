@@ -104,11 +104,13 @@ struct IntakeHistoryButton: View {
     let binding: UUID
     @State private var showing = false
     @State private var filter = IntakeHistory.Filter.all
+    @State private var closeReason: IntakeHistory.Reason?
     @State private var currentOnly = false
 
     var body: some View {
         Button("授权记录") {
             filter = .all
+            closeReason = nil
             currentOnly = false
             showing = true
         }
@@ -158,7 +160,8 @@ struct IntakeHistoryButton: View {
                             Text("当前保留的记录中没有此设备在本项目的授权变更。").foregroundStyle(.secondary)
                         } else {
                             let visible = entries.filter {
-                                filter.matches($0.change,topic:currentOnly ? topic.conversationId : nil)
+                                filter.matches($0.change,topic:currentOnly ? topic.conversationId : nil,
+                                               closedBy:filter == .limits ? nil : closeReason)
                             }
                             if peer.member == 1 {
                                 Picker("变更类型",selection:$filter) {
@@ -168,8 +171,16 @@ struct IntakeHistoryButton: View {
                                     }
                                     Text("项目上限").tag(IntakeHistory.Filter.limits)
                                 }.labelsHidden().pickerStyle(.segmented)
+                                if filter != .limits {
+                                    Picker("关闭原因",selection:$closeReason) {
+                                        Text("不限").tag(nil as IntakeHistory.Reason?)
+                                        ForEach(IntakeHistory.Reason.allCases,id:\.self) { reason in
+                                            Text(reason.rawValue).tag(Optional(reason))
+                                        }
+                                    }.pickerStyle(.menu)
+                                }
                                 HStack {
-                                    Toggle("仅当前主题（含项目级调整）",isOn:$currentOnly)
+                                    Toggle(filter == .all && closeReason == nil ? "仅当前主题（含项目级调整）" : "仅当前主题",isOn:$currentOnly)
                                         .disabled(filter == .limits)
                                     Spacer()
                                     Text("\(visible.count) / \(entries.count) 条").monospacedDigit()
