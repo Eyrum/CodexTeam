@@ -61,12 +61,71 @@ class FieldChecklistTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), data)
                 self.assertEqual(path.stat().st_mtime_ns, stamp)
 
-    def lan_sheet(self, roles, responders):
+    def lan_sheet(self, roles, responders, code=None):
         n = roles - 1
         summary = (f"多机局域网 · {roles} 份角色记录一致 · 启动会话 {roles} · 请当面核实设备与各端结果\n"
                    f"模拟单回执前后 {n-1}/{n} → {n}/{n} · 成员 {n} 退出后保留 {n-1} 条连接\n"
                    f"验收回执中断期间 · 成员 {responders} 的响应记录与协调者一致\n")
+        if code:
+            summary += f"演练核对码 {code}\n"
         return self.complete.replace("| 现场项目", summary + "| 现场项目")
+
+    def check_lan_cli(self, text, expected, *args):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "private.md"
+            path.write_text(text, encoding="utf-8")
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                if expected == 2:
+                    with self.assertRaises(SystemExit) as error:
+                        check_field.main([str(path), *args])
+                    self.assertEqual(error.exception.code, 2)
+                else:
+                    self.assertEqual(check_field.main([str(path), *args]), expected)
+            output = out.getvalue() + err.getvalue()
+            self.assertNotIn("private", output)
+            self.assertNotIn(folder, output)
+            self.assertNotRegex(output, r"[a-fA-F0-9]{32}")
+            for value in args:
+                if value.startswith("lan1-"):
+                    self.assertNotIn(value, output)
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_lan_code_checks_build_and_whole_summary(self):
+        for roles, responders in [(3, "2"), (4, "1、2"), (5, "1、2、4")]:
+            with self.subTest(roles=roles):
+                code = f"lan1-72-{roles}-" + "ab09" * 8
+                sheet = self.lan_sheet(roles, responders, code)
+                args = ("--expect-lan-code", code)
+                self.check_lan_cli(sheet, 0, *args)
+                self.check_lan_cli(sheet, 0, *args, "--expect-build", "72", "--expect-lan-roles", str(roles))
+                wrong_roles = self.lan_sheet(4, "1、2", code) if roles == 3 else self.lan_sheet(3, "2", code)
+                self.check_lan_cli(wrong_roles, 1, *args)
+                self.check_lan_cli(sheet.replace("构建 72", "构建 71"), 1, *args)
+                for part in ("多机局域网", "模拟单回执前后", "响应记录"):
+                    self.check_lan_cli(sheet.replace(part, "private"), 1, *args)
+
+    def test_lan_code_rejects_wrong_round_or_misplaced_copy(self):
+        code = "lan1-72-3-" + "a" * 32
+        other = "lan1-72-3-" + "b" * 32
+        legacy = self.lan_sheet(3, "2")
+        sheet = self.lan_sheet(3, "2", code)
+        line = f"演练核对码 {code}"
+        self.check_lan_cli(legacy, 0, "--expect-lan-roles", "3", "--expect-build", "72")
+        for index, text in enumerate((legacy, sheet.replace(code, other), sheet + "\n" + line,
+                                      f"演练核对码 {other}\n" + sheet, legacy + "\n" + line,
+                                      sheet.replace(line, "private\n" + line),
+                                      sheet.replace("通过", "待验", 1))):
+            with self.subTest(index=index):
+                self.check_lan_cli(text, 1, "--expect-lan-code", code)
+
+    def test_lan_code_invalid_or_conflicting_args(self):
+        code = "lan1-72-3-" + "a" * 32
+        sheet = self.lan_sheet(3, "2", code)
+        for value in ("private-code", code[:-1], code + "0", code.replace("a" * 32, "A" * 32),
+                      code.replace("-3-", "-6-"), code.replace("72", "072"), code.replace("72", "７２")):
+            self.check_lan_cli(sheet, 2, "--expect-lan-code", value)
+        for extra in (("--expect-lan-code", code), ("--expect-build", "73"), ("--expect-lan-roles", "4")):
+            self.check_lan_cli(sheet, 2, "--expect-lan-code", code, *extra)
 
     def test_lan_roles_and_recovery(self):
         for roles, responders in [(3, "2"), (4, "1、2"), (5, "1、2、4")]:

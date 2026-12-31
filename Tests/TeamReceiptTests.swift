@@ -72,6 +72,7 @@ func testTeamReceipts() throws {
     let local = try TeamReceipt.fieldChecklist(in:root)
     require(local.contains("本机回环 · 3 份角色记录一致 · 启动会话 1 · 仍需跨机演练")
             && local.contains("1/2 → 2/2") && local.contains("成员 2 退出后保留 1 条连接"),"local checklist")
+    require(!empty.contains("演练核对码") && !local.contains("演练核对码"),"non-LAN checklist code")
     // Synthetic modes test the presentation only, not physical devices.
     for mode in ["bonjour","lan"] {
         for (index,bytes) in original.enumerated() {
@@ -84,6 +85,26 @@ func testTeamReceipts() throws {
         let sheet = try TeamReceipt.fieldChecklist(in:root)
         require(sheet.contains(mode == "lan" ? "多机局域网 · 3 份角色记录一致 · 启动会话 3 · 请当面核实"
                                            : "同机 Bonjour · 3 份角色记录一致 · 启动会话 1 · 仍需跨机演练"),"field mode")
+        if mode == "lan" {
+            let marker = "演练核对码 lan1-\(AppVersion.build)-3-"
+            let lines = sheet.split(separator:"\n").filter { $0.hasPrefix(marker) }
+            require(lines.count == 1 && lines[0].count == marker.count + 32,"LAN comparison code")
+            let baseline = try all.map { try Data(contentsOf:$0) }
+            for (old,new) in [(id.uuidString,UUID().uuidString),("BB012345","BB012346")] {
+                for (index,bytes) in baseline.enumerated() {
+                    let changed = String(decoding:bytes,as:UTF8.self).replacingOccurrences(of:old,with:new)
+                    try Data(changed.utf8).write(to:all[index])
+                }
+                let other = try TeamReceipt.fieldChecklist(in:root)
+                require(other.contains(marker) && !other.contains(lines[0]),"same roster, different exercise content")
+            }
+            for index in all.indices { try baseline[index].write(to:all[all.count-1-index]) }
+            let reordered = try TeamReceipt.fieldChecklist(in:root)
+            require(reordered == sheet,"LAN comparison depends on filenames")
+            print("PASS team field code · round and assignment changes, stable across renames")
+        } else {
+            require(!sheet.contains("演练核对码"),"Bonjour checklist code")
+        }
         for page in [empty,local,sheet] {
             require(page.contains(AppVersion.version) && page.contains("构建 \(AppVersion.build)")
                     && !page.contains(id.uuidString) && !page.contains(root.path)
