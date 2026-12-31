@@ -20,6 +20,7 @@ import history_snapshot as snapshot
 
 TASK = "AAAAAAAA-1234-4321-8000-000000000001"
 REVISION = "BBBBBBBB-1234-4321-8000-000000000002"
+DEVICE = base64.b64encode(bytes(32)).decode()
 
 
 class HistorySnapshotTests(unittest.TestCase):
@@ -41,7 +42,7 @@ class HistorySnapshotTests(unittest.TestCase):
                         (TASK, json.dumps(dict(taskId=TASK, text="private-payload"))))
         self.db.execute("INSERT INTO development_pending VALUES('scope',?,?)", (TASK, REVISION))
         self.db.execute("INSERT INTO e VALUES('scope','review','private-payload',1)")
-        self.db.execute("INSERT INTO member_alias VALUES('device','private-alias')")
+        self.db.execute("INSERT INTO member_alias VALUES(?,'private-alias')", (DEVICE,))
         self.db.commit()
 
     def test_duplicate_sync_keys_are_scoped_and_rejected(self):
@@ -90,6 +91,47 @@ class HistorySnapshotTests(unittest.TestCase):
         self.db.commit()
         with self.assertRaisesRegex(ValueError, "共享事件编号重复"):
             snapshot.backup(self.source, self.root / "duplicate")
+
+    def test_member_alias_grapheme_and_byte_limits_survive_restore(self):
+        names = [(DEVICE, "x\u0301" * 20),
+                 (base64.b64encode(bytes(range(32))).decode(), "é" + "\u0301" * 299)]
+        self.db.execute("DELETE FROM member_alias")
+        self.db.executemany("INSERT INTO member_alias VALUES(?,?)", names)
+        self.db.commit()
+        saved = snapshot.backup(self.source, self.copy)
+        self.assertEqual(saved["counts"]["member_alias"], 2)
+        self.assertEqual(snapshot.restore(self.copy, self.destination), saved)
+        with closing(sqlite3.connect(self.destination / snapshot.DATABASE)) as db:
+            self.assertCountEqual(db.execute("SELECT device,name FROM member_alias"), names)
+
+    def test_member_alias_rejects_invalid_device_or_name(self):
+        # Nonzero unused bits in the final quartet decode to the same bytes.
+        devices = [None, "private", DEVICE.encode(), DEVICE[:-2] + "B=", base64.b64encode(bytes(31)).decode()]
+        names = [None, b"private", "", " ", " private", "private\u3000", "a\nb", "a\0b",
+                 "x\u0301" * 21, "x" + "\u0301" * 300]
+        cases = [(device, "private") for device in devices] + [(DEVICE, name) for name in names]
+        for device, name in cases:
+            with self.subTest(device=device, name=name):
+                self.db.execute("UPDATE member_alias SET device=?,name=?", (device, name))
+                self.db.commit()
+                with self.assertRaisesRegex(ValueError, "成员备注") as error:
+                    snapshot.backup(self.source, self.copy)
+                self.assertNotIn("private", str(error.exception))
+                self.assertNotIn(DEVICE, str(error.exception))
+                self.assertFalse(self.copy.exists())
+
+    def test_duplicate_member_alias_rejected_even_in_old_backup(self):
+        self.db.execute("INSERT INTO member_alias VALUES(?,'private-other')", (DEVICE,))
+        self.db.commit()
+        with self.assertRaisesRegex(ValueError, "成员备注"):
+            snapshot.backup(self.source, self.copy)
+        with patch.object(snapshot, "check_member_aliases"):
+            snapshot.backup(self.source, self.copy)
+        with self.assertRaisesRegex(ValueError, "成员备注"):
+            snapshot.verify(self.copy)
+        with self.assertRaisesRegex(ValueError, "成员备注"):
+            snapshot.restore(self.copy, self.destination)
+        self.assertFalse(self.destination.exists())
 
     def test_remembered_topic_restore(self):
         device = base64.b64encode(bytes(32)).decode()
@@ -418,7 +460,8 @@ class HistorySnapshotTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.copy.iterdir()}, {"snapshot.json", "events.sqlite"})
         self.assertEqual({p.name for p in self.destination.iterdir()}, {"events.sqlite"})
         manifest = (self.copy / "snapshot.json").read_text()
-        for value in ("private-payload", "private-alias", str(self.source)):
+        self.assertEqual(out.getvalue().count("成员备注 1"), 3)
+        for value in ("private-payload", "private-alias", DEVICE, str(self.source)):
             self.assertNotIn(value, manifest + out.getvalue())
         counts = json.loads(manifest)["counts"]
         self.assertNotIn(snapshot.INBOUND, counts)
@@ -629,6 +672,7 @@ class HistorySnapshotTests(unittest.TestCase):
             snapshot.main(["restore", str(self.copy), str(self.destination)])
         self.assertEqual(output.getvalue().count("父任务 旧库未记录"), 3)
         self.assertEqual(output.getvalue().count("求助起草尝试 旧库未记录"), 3)
+        self.assertEqual(output.getvalue().count("成员备注 旧库未记录"), 3)
         restored = snapshot.describe(self.destination / snapshot.DATABASE)
         self.assertEqual(restored, snapshot.verify(self.copy))
         self.assertEqual(restored["counts"], dict(e=1, development=1, development_pending=1,

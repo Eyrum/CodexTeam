@@ -77,6 +77,9 @@ def read_records(directory, expected_sha256=None):
         events = read_events(db)
         topics = {device: fingerprint(json.loads(raw, object_pairs_hook=snapshot.unique_fields))
                   for device, raw in db.execute("SELECT device,j FROM remembered_topic")}
+        aliases = None
+        if "member_alias" in metadata["counts"]:
+            aliases = {device: fingerprint(name) for device, name in db.execute("SELECT device,name FROM member_alias")}
         attempts = None
         if "help_draft_attempt" in metadata["counts"]:
             attempts = set(db.execute("SELECT s,i,q FROM help_draft_attempt"))
@@ -102,14 +105,15 @@ def read_records(directory, expected_sha256=None):
                 jobs[key]["接收冲突"] = True
     if snapshot.digest(path) != metadata["sha256"]:
         raise ValueError("backup changed")
-    return jobs, snapshot.INBOUND in metadata["counts"], events, plans, attempts, topics
+    devices = {"记忆主题": topics, "成员备注": aliases}
+    return jobs, snapshot.INBOUND in metadata["counts"], events, plans, attempts, devices
 
 
 def compare(before, after, *, expected=(None, None)):
     if (before / snapshot.DATABASE).samefile(after / snapshot.DATABASE):
         raise ValueError("same database")
-    old, old_conflicts, old_events, old_plans, old_attempts, old_topics = read_records(before, expected[0])
-    new, new_conflicts, new_events, new_plans, new_attempts, new_topics = read_records(after, expected[1])
+    old, old_conflicts, old_events, old_plans, old_attempts, old_devices = read_records(before, expected[0])
+    new, new_conflicts, new_events, new_plans, new_attempts, new_devices = read_records(after, expected[1])
     added = len(new.keys() - old.keys())
     missing = len(old.keys() - new.keys())
     common = old.keys() & new.keys()
@@ -124,10 +128,17 @@ def compare(before, after, *, expected=(None, None)):
         affected = {(scope, task) for scope, task, _ in old_attempts ^ new_attempts} & common
         changed.update(affected)
     lines = [f"升级后新增 {added} 单 · 缺少 {missing} 单 · 原单变化 {len(changed)} 单"]
-    if old_topics != new_topics:
-        edits = sum(old_topics[k] != new_topics[k] for k in old_topics.keys() & new_topics.keys())
-        lines.append(f"记忆主题新增 {len(new_topics.keys() - old_topics.keys())} 台 · "
-                     f"缺少 {len(old_topics.keys() - new_topics.keys())} 台 · 变化 {edits} 台")
+    devices_pending = False
+    for label, left in old_devices.items():
+        right = new_devices[label]
+        if left is None or right is None:
+            lines.append(f"旧库未记录{label}，无法完整比较")
+            devices_pending = True
+        elif left != right:
+            edits = sum(left[key] != right[key] for key in left.keys() & right.keys())
+            lines.append(f"{label}新增 {len(right.keys() - left.keys())} 台 · "
+                         f"缺少 {len(left.keys() - right.keys())} 台 · 变化 {edits} 台")
+            devices_pending = True
     if attempts_unknown:
         lines.append("旧库未记录求助起草尝试，无法完整比较")
     elif old_attempts != new_attempts:
@@ -174,7 +185,7 @@ def compare(before, after, *, expected=(None, None)):
             lines.append(f"{label}变化 {count} 单")
     incomplete = attempts_unknown or plans_pending or not common or not (old_conflicts and new_conflicts)
     return bool(incomplete or unresolved or added or missing or changed or old_events != new_events
-                or old_topics != new_topics), lines
+                or devices_pending), lines
 
 
 def main(args=None):
@@ -196,7 +207,7 @@ def main(args=None):
             print("请核对另存的 SHA-256 和升级前后目录的顺序。", file=sys.stderr)
         return 2
     print(*lines, sep="\n")
-    print("待核对" if pending else "已比较的开发单、共享事件、分工交接和记忆主题记录一致", "· 未核对成员备注和实时绑定等其他记录，不能据此直接回退")
+    print("待核对" if pending else "已比较的开发单、共享事件、分工交接、记忆主题和成员备注记录一致", "· 未核对实时绑定和接收权限，不能据此直接回退")
     return int(pending)
 
 

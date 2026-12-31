@@ -76,6 +76,33 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertIn("记忆主题新增 0 台 · 缺少 0 台 · 变化 1 台", result)
         self.assertIn("原单变化 0 单", result)
 
+    def test_member_aliases_follow_devices_without_disclosing_names(self):
+        first, second, third = [base64.b64encode(bytes([i]) * 32).decode() for i in (1, 2, 3)]
+        left, right = "private-后端", "private-前端"
+
+        def save_aliases(label, rows):
+            self.db.execute("DELETE FROM member_alias")
+            self.db.executemany("INSERT INTO member_alias VALUES(?,?)", rows)
+            return self.save(label)
+
+        self.before = save_aliases("named", [(first, left), (second, right)])
+        reordered = save_aliases("reordered", [(second, right), (first, left)])
+        self.assertIn("记录一致", self.report(reordered, 0))
+        for label, rows, counts in [
+            ("renamed", [(first, left), (second, left)], (0, 0, 1)),
+            ("swapped", [(first, right), (second, left)], (0, 0, 2)),
+            ("replaced", [(third, left), (second, right)], (1, 1, 0)),
+            ("removed", [], (0, 2, 0)),
+        ]:
+            with self.subTest(label=label):
+                result = self.report(save_aliases(label, rows), 1)
+                added, missing, changed = counts
+                self.assertIn(f"成员备注新增 {added} 台 · 缺少 {missing} 台 · 变化 {changed} 台", result)
+                self.assertIn("原单变化 0 单", result)
+                self.assertNotIn("记录一致", result)
+                for device in (first, second, third):
+                    self.assertNotIn(device, result)
+
     def help_job(self):
         self.job.update(incoming=False, questions=[
             dict(questionId=q, kind="help", text="private-question") for q in (REVISION, NEXT)],
@@ -230,6 +257,8 @@ class RollbackDiffTests(unittest.TestCase):
     def test_legacy_plan_tables_unknown(self):
         self.help_job()
         self.db.execute("INSERT INTO help_draft_attempt VALUES('private-scope',?,?)", (TASK, REVISION))
+        device = base64.b64encode(bytes(32)).decode()
+        self.db.execute("INSERT INTO member_alias VALUES(?,?)", (device, "private-alias"))
         after = self.save("modern")
         for name in set(snapshot.TABLES) - snapshot.BUILD_15_TABLES:
             self.db.execute(f"DROP TABLE {name}")
@@ -239,6 +268,9 @@ class RollbackDiffTests(unittest.TestCase):
         self.assertIn("旧库未记录分工与交接", result)
         self.assertIn("旧库未记录求助起草尝试", result)
         self.assertNotIn("求助起草尝试新增", result)
+        self.assertIn("旧库未记录成员备注，无法完整比较", result)
+        self.assertNotIn("成员备注新增", result)
+        self.assertNotIn(device, result)
         old = snapshot.digest(self.before / snapshot.DATABASE)
         new = snapshot.digest(after / snapshot.DATABASE)
         pinned = self.run_cli([self.before, after, "--expect-sha256", old, new])
