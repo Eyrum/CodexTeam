@@ -125,7 +125,7 @@ if [[ "${1:-}" == "--test-e2e" ]]; then
     # Scripts look up the MCP executable relative to their own location.
     mkdir "$runner/Tests" "$runner/tmp"
     cp Tests/*.py Tests/TeamReceipt.swift Tests/run_pair.sh Tests/run_team.sh Tests/pair_auto_join.sh "$runner/Tests/"
-    cp history_snapshot.py rollback_diff.py verify.py verify_upgrade.py verify_pr.py verify_mr.py "$runner/"
+    cp history_snapshot.py rollback_diff.py team_rollback.py verify.py verify_upgrade.py verify_pr.py verify_mr.py "$runner/"
     echo "E2E · 构建规则与本机回环测试"
     flags+=(-target "$(uname -m)-apple-macos14.0")
     compile_rule_tests "$runner/rules"
