@@ -1162,7 +1162,8 @@ private struct DeviceTrustPanel: View {
         let scope: String
         if let impact = snapshot.impact, let topic = snapshot.topic {
             let events = snapshot.unconfirmedCount.map { "未确认共享事件 \($0) 条。" } ?? "无法核对未确认共享事件。"
-            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.open) 张未关闭单，\(impact.unsynced) 张待同步或有冲突。"
+            scope = "当前主题 \(topic.projectId) / \(topic.conversationId) 有 \(impact.affected) 张单需核对。"
+                + "未关闭 \(impact.open) 张，待同步或有冲突 \(impact.unsynced) 张，重叠只计一次。"
                 + events + "其他主题未检查。"
         } else {
             scope = "当前没有绑定的可信主题，无法核对该设备的未关闭单、待同步记录和未确认共享事件。"
