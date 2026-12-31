@@ -1,5 +1,6 @@
 """Independently compare a development report with GitHub. Never merge or run PR code."""
 import argparse
+from collections import Counter
 import json
 import re
 import subprocess
@@ -78,6 +79,39 @@ def read_api(path):
     return json.loads(raw, object_pairs_hook=unique_fields)
 
 
+def ci_requirements(parser, args):
+    # Expected names stay local. Never construct API paths from them or
+    # include pasted names in a diagnostic.
+    def valid_name(name):
+        return name.strip() and not re.search(r"[\x00-\x1f\x7f]", name)
+
+    checks = []
+    for app, name in args.require_check:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", app) or int(app) > 2**63 - 1:
+            parser.exit(2, "--require-check 需要无前导零的 GitHub App 正整数 ID\n")
+        if not valid_name(name):
+            parser.exit(2, "--require-check 名称为空或含控制字符\n")
+        checks.append((int(app), name))
+    if len(set(checks)) != len(checks):
+        parser.exit(2, "--require-check 的应用和检查名组合重复\n")
+    if not all(valid_name(name) for name in args.require_status):
+        parser.exit(2, "--require-status 上下文为空或含控制字符\n")
+    if len({name.casefold() for name in args.require_status}) != len(args.require_status):
+        parser.exit(2, "--require-status 的上下文重复\n")
+    return checks, args.require_status
+
+
+def check_coverage(checks, statuses, required_checks, required_statuses):
+    available = Counter((app, name) for name, _, app in checks.values())
+    contexts = {name for name, _, _ in statuses.values()}
+    for index, key in enumerate(required_checks, 1):
+        if available[key] != 1:
+            raise Unverified(f"第 {index} 项约定检查未唯一匹配，请核对 GitHub App ID、检查名称和可见权限")
+    for index, name in enumerate(required_statuses, 1):
+        if name not in contexts:
+            raise Unverified(f"第 {index} 项约定提交状态缺失，请核对上下文和可见权限")
+
+
 def ci_pages(root, sha, *, checks):
     label = "检查运行" if checks else "提交状态"
     endpoint = "check-runs?filter=latest&" if checks else "status?"
@@ -108,7 +142,13 @@ def ci_pages(root, sha, *, checks):
             if (not isinstance(name, str) or not name.strip()
                     or (stamp is not None and (not isinstance(stamp, str) or not stamp.strip()))):
                 raise Unverified(item + "名称或时间格式不符")
+            app_id = None
             if checks:
+                app = row.get("app")
+                if app is not None:
+                    app_id = app.get("id") if isinstance(app, dict) else None
+                    if type(app_id) is not int or not 0 < app_id <= 2**63 - 1:
+                        raise Unverified(item + "的 GitHub App 编号无效")
                 if row.get("head_sha") != sha:
                     raise Unverified(item + "与交付提交不符")
                 if row.get("status") != "completed" or row.get("conclusion") != "success":
@@ -118,19 +158,20 @@ def ci_pages(root, sha, *, checks):
                     raise Unverified(item + "未成功或上下文重复")
                 contexts.add(name.casefold())
             # A rerun may return the same name and outcome with a new ID.
-            records[key] = (name, stamp)
+            records[key] = (name, stamp, app_id)
         if len(records) == total:
             return records
     raise Unverified("CI 分页未完成")
 
 
-def ci_snapshot(upstream, sha):
+def ci_snapshot(upstream, sha, required_checks=(), required_statuses=()):
     sha = sha.lower()
     root = f"repos/{upstream}/commits/{sha}"
     checks = ci_pages(root, sha, checks=True)
     statuses = ci_pages(root, sha, checks=False)
     if not checks and not statuses:
         raise Unverified("未找到该提交的可见 CI 记录，请核对权限和项目要求")
+    check_coverage(checks, statuses, required_checks, required_statuses)
     return checks, statuses
 
 
@@ -148,6 +189,10 @@ def main(argv=None):
     parser = VerificationParser(description="从 GitHub 核对开发单 PR 元数据", allow_abbrev=False)
     parser.add_argument("--require-ci", action="count", default=0,
                         help="要求 head 上至少一项可见 CI 记录、全部成功且连续两次一致")
+    parser.add_argument("--require-check", action="append", nargs=2, default=[], metavar=("APP_ID", "NAME"),
+                        help="按 GitHub App 数字 ID 和完整检查名核对必需检查，可重复，自动启用 --require-ci")
+    parser.add_argument("--require-status", action="append", default=[], metavar="CONTEXT",
+                        help="按完整上下文核对必需提交状态，可重复，自动启用 --require-ci")
     for key in ("upstream", "fork", "author", "sha", "task", "url"):
         parser.add_argument("--"+key, required=True, action=StoreOnce)
     parser.add_argument("--base", action=StoreOnce, help="目标分支，默认 main")
@@ -169,14 +214,17 @@ def main(argv=None):
         parser.exit(2, "请核对上游和 PR 链接\n")
     if args.require_ci > 1:
         parser.exit(2, "--require-ci 重复，请只保留一份\n")
+    requirements = ci_requirements(parser, args)
     baseline = metadata(args, match)
-    if args.require_ci:
-        checks, statuses = ci_snapshot(args.upstream, args.sha)
-        if (checks, statuses) != ci_snapshot(args.upstream, args.sha):
+    if args.require_ci or args.require_check or args.require_status:
+        checks, statuses = ci_snapshot(args.upstream, args.sha, *requirements)
+        if (checks, statuses) != ci_snapshot(args.upstream, args.sha, *requirements):
             raise Unverified("两次读取的 CI 明细不同，请核对是否有重跑或增减")
         if metadata(args, match).lower() != baseline.lower():
             raise Unverified("核对 CI 期间基准提交已变化，请重新审查差异")
         print(f"可见 CI 两次一致且全部成功 · 检查 {len(checks)} · 提交状态 {len(statuses)}")
+        if args.require_check or args.require_status:
+            print(f"约定项目均已核对 · 检查 {len(args.require_check)} · 提交状态 {len(args.require_status)}")
     print(f"PR 元数据匹配 · head {args.sha} · base {baseline}")
     if args.source_branch is not None:
         print("PR 来源分支名与约定一致")

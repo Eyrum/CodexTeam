@@ -283,6 +283,22 @@ class PlatformCLI(unittest.TestCase):
         self.assertEqual(repeated.returncode, 2)
         self.assertIn("--require-ci 重复", repeated.stderr)
         print("PASS platform CLI · GitHub CI recheck · head, source branch and rerun")
+        # A green status cannot replace an absent check, even with the same label.
+        required = recheck + ["--require-check", "42", TOKEN, "--require-status", TOKEN]
+        check = [checks, dict(total_count=1, check_runs=[dict(run, app=dict(id=42))])]
+        status = [statuses, dict(total_count=1, sha=HEAD, state="success",
+                                 statuses=[dict(id=6, context=TOKEN, state="success")])]
+        covered = [check, status]
+        result = self.invoke(command, required, github_pr() + covered * 2 + github_pr())
+        self.checked_base(result, "约定项目均已核对")
+        self.assertIn("检查 1 · 提交状态 1", result.stdout)
+        wrong_app = [checks, dict(total_count=1, check_runs=[dict(run, app=dict(id=43))])]
+        self.rejected(self.invoke(command, required, github_pr() + [wrong_app, status]), "第 1 项约定检查")
+        self.rejected(self.invoke(command, required, github_pr() + covered + [check, ci[1]]), "第 1 项约定提交状态")
+        self.rejected(self.invoke(command, strict, github_pr() + covered + [wrong_app, status]), "CI 明细不同")
+        repeated = self.invoke(command, required + ["--require-check", "42", TOKEN], [])
+        self.assertEqual(repeated.returncode, 2)
+        print("PASS platform CLI · GitHub CI coverage · application, name and status context")
         print("PASS platform CLI · GitHub recheck")
 
     def test_codeup_delivery_ci_and_recheck(self):

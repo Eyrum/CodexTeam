@@ -649,7 +649,7 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
   --url "$PR_URL" --sha "$HEAD_SHA"
 ```
 
-`--task` 使用原单的完整 UUID（8-4-4-4-12 位十六进制数字，保留连字符，不加花括号）。选项名请写全，每项只传一次。脚本会在调用 `gh` 前拒绝重复选项、格式不符的任务编号或非 40 位的提交号。若读取失败，脚本只显示本地提示，隐藏 `gh` 的原始错误和参数值。请先在本机核对登录状态、仓库读取权限和网络。
+`--task` 使用原单的完整 UUID（8-4-4-4-12 位十六进制数字，保留连字符，不加花括号）。选项名请写全。只有 `--require-check` 和 `--require-status` 可以重复指定不同项目。脚本会在调用 `gh` 前拒绝重复参数、格式不符的任务编号或非 40 位的提交号。若读取失败，脚本只显示本地提示，隐藏 `gh` 的原始错误和参数值。请先在本机核对登录状态、仓库读取权限和网络。
 
 如果双方事先约定了来源分支，首次核对与复核时都加上 `--source-branch "$EXPECTED_BRANCH"`，填写如 `feature/ui` 的分支名。脚本区分大小写，即使提交号相同也会拒绝其他分支。省略此项时不核对来源分支名。
 
@@ -712,6 +712,17 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 数据来自 GitHub 的[检查运行](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)和[提交状态](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference)。应用按提交号读取最新结果，每类最多取 10 页，每页 100 项。超过范围或分页数据不一致时暂停在线验收。这里只能显示当前账号在上游对该 head SHA 可见的结果。请另外核实分支保护规则、合并提交上的检查以及仓库要求的其他测试。`verify_pr.py` 默认只核对 PR 元数据。
 
 交付要求 CI 全部成功时，在上面的终端核对命令中加 `--require-ci`。脚本按上游仓库和交付 head SHA 连续两次读取最新检查运行和提交状态，读取前后分别核对 PR 与基准提交。若传入 `--source-branch`，两次都要匹配约定的来源分支。两类合计至少一项，每项都须明确成功。无记录、进行中、跳过、中性、失败、两次读到不同的运行编号或结果都会暂停核对。成功摘要不列出检查名称。两次读取之间或结束后的变化可能无法发现，仍需本人核对必需检查和实际测试。
+
+**核对约定的必需项目。** 如果只看可见结果，测试任务缺席时，单独通过的文档检查也可能满足 `--require-ci`。发单人可以从团队事先核实的配置中取得 GitHub App 数字 ID、完整检查名和提交状态上下文，按需加到首次核对和验收前的复核命令中。例如项目要求一项检查和一项提交状态时，复核命令可写成
+
+```sh
+python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
+  --fork "$EXPECTED_FORK" --author "$EXPECTED_AUTHOR" --task "$TASK_ID" \
+  --url "$PR_URL" --sha "$HEAD_SHA" --base-sha "$BASE_SHA" \
+  --require-check "$APP_ID" "$CHECK_NAME" --require-status "$STATUS_CONTEXT"
+```
+
+任选一项即启用 `--require-ci` 的全部检查。每个 App ID 与检查名组合必须唯一命中，提交状态按上下文匹配。名称和上下文均区分大小写，检查和提交状态即使同名也不能互相替代。提示中的序号按同类选项的输入顺序计算。脚本不自动读取仓库保护规则，也不凭提交状态的上下文确认发布者身份。此选项只用于终端核对，不改变应用的验收设置。
 
 ### 开发单 MCP 工具
 
