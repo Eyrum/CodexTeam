@@ -166,6 +166,27 @@ private func testImportEvents(_ url: URL) throws {
     let source = "old", target = "new"
     let request = SharedEvent(id:"task",kind:"ask",text:"private-input",parent:nil)
     try db.put(request,in:source,pending:true)
+    for flag in [0,1] {
+        for payload in [#"{"id":"task","kind":"ask","text":"private"}"#,
+                        #"{"id":"wrong","kind":"ask","text":"private","text":"other"}"#] {
+            try sql("INSERT INTO e VALUES('old','wrong','\(payload)',\(flag))")
+            do {
+                _ = try flag == 1 ? db.unconfirmed("wrong",in:source) : db.get("wrong",in:source)
+                throw Problem("损坏的回执记录被当作有效或不存在")
+            } catch let issue as Problem where issue.localizedDescription.contains("共享事件") &&
+                !issue.localizedDescription.contains("private") {}
+            try sql("DELETE FROM e WHERE s='old' AND i='wrong'")
+        }
+    }
+    let pendingResult = SharedEvent(id:"task:result",kind:"result",text:"private-output",parent:request.id)
+    try db.put(pendingResult,in:source,pending:true)
+    guard (try? db.finish(request,result:pendingResult.text,in:source)) == nil,
+          try db.unconfirmed(request.id,in:source) == request,
+          try db.unconfirmed(pendingResult.id,in:source) == pendingResult else {
+        throw Problem("未确认的结果不应确认原单")
+    }
+    try sql("DELETE FROM e WHERE s='old' AND i='task:result'")
+    print("PASS receipt storage · mismatched keys, duplicate fields and pending result rollback")
     try db.finish(request,result:"private-output",in:source)
     let ended = try DevJob(request:["repository":"org/test","text":"closed"]).received().changing("reject")
     try db.saveJob(ended,in:source)

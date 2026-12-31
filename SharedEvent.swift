@@ -7,6 +7,15 @@ struct SharedEvent: Codable, Equatable, Sendable {
     let text: String
     let parent: String?
     var review: String? = nil
+
+    // Bind a recovery query to the stored request without resending its text.
+    // A fixed order and explicit nulls distinguish parent and review references.
+    func receiptTag(request: UUID, scope: String, key: Data) throws -> Data {
+        let fields: [String?] = ["CodexTeam/receipt/1", scope, request.uuidString, id, kind, text, parent, review]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return Data(HMAC<SHA256>.authenticationCode(for: try encoder.encode(fields), using: SymmetricKey(data:key)))
+    }
 }
 
 struct Topic: Codable, Equatable, Sendable {
@@ -71,7 +80,7 @@ extension HistoryStore {
         if let parent {
             guard let item = try get(parent, in: scope) else { throw Problem("当前主题找不到引用的任务") }
             if item.id != review { rows.append(item) }
-            if let result = try get(parent + ":result", in: scope) { rows.append(result) }
+            if let result = try confirmedResult(for:item, in:scope) { rows.append(result) }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

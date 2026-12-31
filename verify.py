@@ -373,8 +373,24 @@ with tempfile.TemporaryDirectory() as temp:
             assert job("a","dev_status",taskId=task)["state"]=="blocked"
         if legacy.get("TEAM_V070"):
             close_pair()
-            a,b=connect("compat",legacy=str(Path(legacy["TEAM_V070"]).resolve()))
-            assert "codeupMRV1" not in status("a")["remote"]["capabilities"]
+            previous = str(Path(legacy["TEAM_V070"]).resolve())
+            a,b=connect("compat",legacy=previous)
+            capabilities = status("a")["remote"]["capabilities"]
+            assert "codeupMRV1" not in capabilities and "receiptMatchV1" not in capabilities
+            reviews = {side: result(scoped(side, "context_publish", "混合版本评审", topic="compat"))
+                       for side in ("a", "b")}
+            close_pair()
+            # Simulate a lost reply on each sender, only in stopped test inboxes.
+            for side, reply in reviews.items():
+                identifier = reply.splitlines()[0].split("=")[1]
+                with sqlite3.connect(root/side/"History"/"events.sqlite") as db:
+                    change = db.execute("UPDATE e SET p=1 WHERE i=? AND p=0", (identifier,))
+                    assert change.rowcount == 1
+            a,b=connect("compat",legacy=previous)
+            for side, reply in reviews.items():
+                identifier = reply.splitlines()[0].split("=")[1]
+                assert result(scoped(side, "receipt_recover", topic="compat", parentTaskId=identifier)) == reply
+            print("PASS legacy receipts · recovery in both directions with build 29", flush=True)
             assert status("a")["mcp"] == offline["mcp"]  # Only the remote Mac differs.
             assert status("b")["mcp"]["state"] == "different"
             assert scoped("a","dev_submit","禁止降级",topic="compat",repository="codeup:demo/group/project")["isError"]

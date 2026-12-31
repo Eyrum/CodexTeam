@@ -19,6 +19,7 @@ struct Packet: Codable, Sendable {
     var syncBinding: UUID?
     var syncRevision: UUID?
     var syncNeedsReview: Bool?
+    var receiptTag: Data?
 
     static var hello: Packet {
         Packet(id: UUID(), kind: "hello", text: "1",
@@ -32,7 +33,7 @@ struct Packet: Codable, Sendable {
 }
 
 struct RuntimeInfo: Encodable, Equatable {
-    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1", "devPRReviewV1", "codeupMRV1"]
+    static let supported = TopicInvites.capabilities + ["developmentV1", "progress_v1", "deviceTrustV1", "trustedRetryV1", "discoveryV1", "topicResumeV1", "legacyImportV1", "devSyncV1", "devLifecycleV1", "devClarificationV1", "devHelpV1", "devPRReviewV1", "codeupMRV1", "receiptMatchV1"]
     static let local = RuntimeInfo(hello: .hello)
     let version: String?
     let build: String?
@@ -139,6 +140,7 @@ struct RuntimeInfo: Encodable, Equatable {
     @Published private(set) var remoteInfo: RuntimeInfo?
     @Published var lastMCPQuery: (check: MCPVersionCheck, time: Date)?
     var supportsHistory: Bool { remoteInfo?.capabilities.contains("sharedHistoryV1") == true }
+    private var supportsReceiptMatch: Bool { remoteInfo?.capabilities.contains("receiptMatchV1") == true }
     @Published private(set) var jobs = [DevJob]()
     var supportsDevelopment: Bool { remoteInfo?.capabilities.contains("developmentV1") == true }
     var supportsProgress: Bool { remoteInfo?.capabilities.contains("progress_v1") == true }
@@ -1184,6 +1186,7 @@ struct RuntimeInfo: Encodable, Equatable {
             return
         }
         let original: SharedEvent
+        var outgoing = msg
         do {
             try validate(msg)
             if msg.kind.hasPrefix("dev_") {
@@ -1195,8 +1198,13 @@ struct RuntimeInfo: Encodable, Equatable {
             guard pending.isEmpty else { throw Problem("请等待上次结果") }
             if msg.kind == "recover" {
                 guard let db, let scope, let ref = msg.parentTaskId,
-                      let saved = try db.unconfirmed(ref, in: scope) else { throw Problem("本主题没有该待确认事件") }
+                      let saved = try db.unconfirmed(ref, in: scope),
+                      ["ask","delegate","review"].contains(saved.kind) else { throw Problem("本主题没有该待确认事件") }
                 original = saved
+                outgoing = Packet(id:msg.id, kind:"recover", text:"", topic:msg.topic, parentTaskId:ref)
+                if supportsReceiptMatch {
+                    outgoing.receiptTag = try saved.receiptTag(request:msg.id, scope:scope, key:secret)
+                }
             } else {
                 guard ["ask","delegate","review"].contains(msg.kind),
                       !msg.text.isEmpty, msg.text.utf8.count <= 6000 else { throw Problem("内容限 6000 字节") }
@@ -1219,8 +1227,8 @@ struct RuntimeInfo: Encodable, Equatable {
                 reply(ok, prefix + text)
             } catch { reply(false, original.id + " · " + error.localizedDescription) }
         }
-        record("发出 · \(msg.kind) · \(msg.text)")
-        send(msg)
+        record("发出 · \(outgoing.kind) · \(outgoing.text)")
+        send(outgoing)
         DispatchQueue.main.asyncAfter(deadline: .now() + 125) { [weak self] in
             self?.pending.removeValue(forKey: msg.id)?(false, "等待超时，结果未知")
         }
@@ -1314,9 +1322,15 @@ struct RuntimeInfo: Encodable, Equatable {
                 guard let db, let scope, let ref = msg.parentTaskId,
                       let saved = try db.get(ref, in: scope), acceptingEvent(saved.kind)
                 else { throw Problem("对端没有对应记录或未开启相应接单权限") }
+                if supportsReceiptMatch || msg.receiptTag != nil {
+                    guard let tag = msg.receiptTag,
+                          try saved.receiptTag(request:id, scope:scope, key:secret) == tag else {
+                        throw Problem("双方原始请求不一致，未取回回执。请核对原设备和备份")
+                    }
+                }
                 let text: String
                 if saved.kind == "review" { text = "评审已发布" }
-                else if let result = try db.get(ref + ":result", in: scope) { text = result.text }
+                else if let result = try db.confirmedResult(for:saved, in:scope) { text = result.text }
                 else { throw Problem("未找到已完成的结果，不会重新执行") }
                 send(Packet(id: id, kind: "ok", text: text, topic: topic))
             } catch { send(Packet(id: id, kind: "error", text: error.localizedDescription)) }
@@ -1334,7 +1348,7 @@ struct RuntimeInfo: Encodable, Equatable {
                     if let existing = try db.get(id.uuidString, in: scope) {
                         guard existing == msg.event else { throw Problem("事件 ID 冲突") }
                         if msg.kind == "review" { send(Packet(id: id, kind: "ok", text: "评审已发布", topic: topic)); return }
-                        guard let cached = try db.get(id.uuidString + ":result", in: scope) else {
+                        guard let cached = try db.confirmedResult(for:existing, in:scope) else {
                             throw Problem("已有接单记录，未取得结果，不重复执行")
                         }
                         send(Packet(id: id, kind: "ok", text: cached.text, topic: topic))

@@ -824,6 +824,7 @@ python3 verify_pr.py --upstream Eyrum/CodexTeam --base main \
 - `team_ask` 或 `task_delegate` 接受 `text`、可选的 `reviewId` 和 `parentTaskId`。成功时返回 `taskId` 和答复。
 - `conversation_history` 读取本机当前主题下已确认的记录。指定 `reviewId` 或 `parentTaskId` 时优先精确查找，再按本地入库顺序补充最多 12 条最近记录，整体限 48000 字节，跨范围或缺失引用会报错。
 - `receipt_recover` 用 `parentTaskId` 传入原未确认 ID，包括未确认的评审 ID。对端需开启对应的「文本任务」或「共享评审」。
+- 双方的 `connection_status` 能力列表均有 `receiptMatchV1` 时，取回前还会核对原请求的类型、正文、父任务和评审引用。核对只发送本次查询的校验值，不重发原文。如果同一编号的请求不一致，或结果没有正确关联原任务，保留未确认状态，不重新执行或扣次。请先核对两端原设备和备份。与旧版连接时仍可按编号取回，无法自动比对双方原文。
 
 在 A 的 Codex 桌面会话中要求「用 context_publish 发布我批准的这段评审，projectId=CodexTeam，conversationId=login-review，text=R1 有条件通过」。在 B 的桌面会话中要求「使用 conversation_history，projectId=CodexTeam，conversationId=login-review，找到 R1，再通过 task_delegate 带上同一项目、主题和 R1 的 reviewId 复核原结论」。
 

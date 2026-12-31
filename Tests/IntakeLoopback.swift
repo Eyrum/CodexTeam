@@ -438,8 +438,9 @@ extension InviteLoopback {
             try await wait("intake binding") { a.lifecycleBinding != nil && b.lifecycleBinding != nil }
             precondition(b.intake.isEmpty)
         }
+        @discardableResult
         func send(_ kind: String, _ text: String = "sample", reference: String? = nil,
-                  ok: Bool, contains expected: String = "") async throws {
+                  ok: Bool, contains expected: String = "") async throws -> String {
             let packet = Packet(id:UUID(),kind:kind,text:text,topic:a.topic,parentTaskId:reference)
             let (success, response) = await withCheckedContinuation { c in
                 a.submit(packet) { c.resume(returning:($0,$1)) }
@@ -447,6 +448,7 @@ extension InviteLoopback {
             guard success == ok, expected.isEmpty || response.contains(expected) else {
                 throw Problem("intake \(kind) · \(response)")
             }
+            return response
         }
 
         set(.text)
@@ -521,6 +523,34 @@ extension InviteLoopback {
         precondition(b.jobs.isEmpty)
 
         set(.text)
+        // Both permissions are open. Each fixture changes one field on the receiving side.
+        func rejectReceipt(_ kind: String = "ask", remoteKind: String? = nil, text: String = "saved",
+                           parent: String? = nil, reviewID: String? = nil, resultKind: String = "result",
+                           resultParent: String? = nil, resultReview: String? = nil) async throws {
+            let id = UUID().uuidString
+            let original = SharedEvent(id:id,kind:kind,text:"saved",parent:nil)
+            let remote = SharedEvent(id:id,kind:remoteKind ?? kind,text:text,parent:parent,review:reviewID)
+            try outbox.put(original,in:scope,pending:true)
+            try inbox.put(remote,in:scope,pending:false)
+            if remote.kind != "review" {
+                try inbox.put(SharedEvent(id:id + ":result",kind:resultKind,text:"private-receipt",
+                                          parent:resultParent ?? id,review:resultReview),in:scope,pending:false)
+            }
+            let error = try await send("recover",reference:id,ok:false)
+            guard !error.contains("private-"), try outbox.unconfirmed(id,in:scope) == original,
+                  try outbox.get(id + ":result",in:scope) == nil else {
+                throw Problem("不匹配的回执泄漏内容或改写待确认历史")
+            }
+        }
+        try await rejectReceipt("review",text:"private-review")
+        try await rejectReceipt(remoteKind:"delegate")
+        try await rejectReceipt(text:"private-question")
+        try await rejectReceipt(parent:task)
+        try await rejectReceipt(reviewID:review)
+        try await rejectReceipt(resultKind:"review")
+        try await rejectReceipt(resultParent:task)
+        try await rejectReceipt(resultReview:review)
+        print("PASS receipt match · conflicting originals and unrelated results stay unconfirmed")
         let stale = b.intakeVersion
         set(.review,false)
         b.setIntake(.review,enabled:true,version:stale)
